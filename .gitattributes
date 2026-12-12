@@ -1,0 +1,5 @@
+# keep line endings stable across machines
+* text=auto eol=lf
+# third-party files are stored byte-for-byte
+vendor/* -text
+*.png binary

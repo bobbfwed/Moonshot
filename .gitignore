@@ -1,3 +1,9 @@
+# briefs and end-of-task reports
+.claude/
+
+# mockups, sketches and throwaway screenshots
+explore/
+
 # temporary browser profiles and screenshots made by automated checks
 _edge/
 *.tmp.png
