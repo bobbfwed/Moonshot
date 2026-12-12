@@ -1,0 +1,9 @@
+# temporary browser profiles and screenshots made by automated checks
+_edge/
+*.tmp.png
+
+# tooling
+node_modules/
+*.log
+.DS_Store
+Thumbs.db

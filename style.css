@@ -1,0 +1,351 @@
+:root {
+  --bg: #0B1020;
+  --bg2: #131A2B;
+  --panel: rgba(27, 34, 51, 0.85);
+  --border: rgba(255, 255, 255, 0.08);
+  --text: #F4F1EA;
+  --muted: #9AA6C0;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --coral: #FF5A5F;
+  --teal: #2EC4B6;
+  --amber: #FFBF3C;
+  --violet: #7B6CF6;
+  --green: #3DDC84;
+  --grey: #7D879C;
+  --pad: 10px;
+  --btn: 44px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: radial-gradient(ellipse at 50% 40%, var(--bg2), var(--bg) 70%);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+  touch-action: none;
+  overscroll-behavior: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+#view {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  outline: none;
+}
+
+.hidden { display: none !important; }
+
+/* ---------- drag (slingshot) overlay ---------- */
+#drag {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+}
+#drag line { stroke: var(--text); stroke-width: 1.25; stroke-dasharray: 4 4; opacity: 0.7; }
+#drag circle { fill: none; stroke: var(--text); stroke-width: 1.25; opacity: 0.8; }
+#drag #drag-tip { fill: var(--text); stroke: none; }
+
+/* ---------- HUD ---------- */
+#hud {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+#hud button, #hud .modal { pointer-events: auto; }
+
+.panel, .chip, .btn {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+}
+
+.chip {
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.chip.title {
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  font-size: 12px;
+  color: var(--text);
+}
+
+#topbar {
+  position: absolute;
+  top: var(--pad);
+  left: var(--pad);
+  right: var(--pad);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.right-group { display: flex; align-items: center; gap: 6px; }
+
+#players { display: flex; gap: 6px; }
+.pchip {
+  position: relative;
+  padding: 0 9px 0 12px;
+  transition: opacity 0.3s;
+}
+.pchip::before {
+  content: "";
+  position: absolute;
+  left: 0; top: 6px; bottom: 6px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--c);
+}
+.pchip.me { border-color: var(--c); }
+.pchip.out { opacity: 0.38; }
+.pchip.flash { animation: flash 0.5s ease-out; }
+@keyframes flash { 0% { background: rgba(255, 90, 95, 0.55); } 100% { background: var(--panel); } }
+.pips { display: flex; gap: 4px; }
+.pip { width: 8px; height: 8px; border-radius: 50%; border: 1.25px solid var(--c); }
+.pip.on { background: var(--c); }
+.ammo { display: flex; gap: 3px; margin-left: 4px; }
+.ammo i {
+  width: 8px; height: 8px;
+  transform: rotate(45deg);
+  border: 1.25px solid var(--muted);
+  opacity: 0.5;
+}
+.ammo i.on { background: var(--text); border-color: var(--text); opacity: 1; }
+/* "No rock to throw": the empty rock pips blink. */
+.pchip.noammo .ammo i { animation: noammo 0.9s steps(2, jump-none) 1; }
+@keyframes noammo {
+  0%, 100% { border-color: var(--coral); opacity: 1; box-shadow: 0 0 6px var(--coral); }
+  50% { border-color: var(--muted); opacity: 0.5; box-shadow: none; }
+}
+.pchip .tag { color: var(--muted); font-size: 10px; letter-spacing: 0.1em; }
+
+.stat { gap: 6px; font-size: 14px; }
+.ico {
+  width: 20px; height: 20px;
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.ico .fill { fill: var(--text); stroke: none; }
+.ico .join { stroke-linejoin: round; }
+.ico.big { width: 64px; height: 64px; stroke-width: 1.5; }
+#flying .ico { stroke: var(--muted); }
+#flying .ico .fill { fill: var(--coral); }
+
+.ring { width: 24px; height: 24px; transform: rotate(-90deg); }
+.ring circle { fill: none; stroke-width: 3; }
+.ring .track { stroke: rgba(255, 255, 255, 0.12); }
+.ring .arc { stroke: var(--text); stroke-dasharray: 94.25; stroke-dashoffset: 0; }
+#timer.low .arc { stroke: var(--coral); }
+#timer-n { min-width: 3.4ch; text-align: right; }
+
+.btn {
+  width: var(--btn);
+  height: var(--btn);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 14px;
+  padding: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.btn:hover { border-color: rgba(255, 255, 255, 0.22); }
+.btn:active { background: rgba(44, 54, 78, 0.95); }
+.btn .q { font-size: 18px; font-weight: 700; }
+.btn.wide { width: auto; min-width: 112px; padding: 0 18px; letter-spacing: 0.14em; }
+.btn.primary { border-color: var(--coral); color: var(--text); background: rgba(255, 90, 95, 0.18); }
+
+/* ---------- radar ---------- */
+#radar-wrap {
+  position: absolute;
+  left: var(--pad);
+  bottom: var(--pad);
+  width: 196px;
+  height: 196px;
+  padding: 4px;
+}
+#radar { width: 100%; height: 100%; display: block; }
+
+/* ---------- power gauge ---------- */
+#gauge {
+  position: absolute;
+  right: var(--pad);
+  top: 64px;
+  bottom: 70px;
+  max-height: 330px;
+  margin: auto 0;
+  width: 104px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 8px 8px 8px;
+  opacity: 0.55;
+  transition: opacity 0.15s;
+}
+#gauge.live { opacity: 1; }
+.g-head { color: var(--muted); font-size: 10px; letter-spacing: 0.16em; }
+.g-body { flex: 1; width: 100%; display: flex; gap: 6px; margin: 6px 0; min-height: 0; }
+.g-labels { position: relative; flex: 1; font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; }
+.g-labels span { position: absolute; right: 0; transform: translateY(50%); }
+.z-drop { color: var(--amber); }
+.z-orbit { color: var(--coral); }
+.z-esc { color: var(--grey); }
+.g-bar {
+  position: relative;
+  width: 14px;
+  border-radius: 3px;
+  overflow: visible;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+}
+.g-bar .zone { position: absolute; left: 0; right: 0; opacity: 0.38; }
+.g-bar .zone.drop { background: var(--amber); }
+.g-bar .zone.orbit { background: var(--coral); }
+.g-bar .zone.esc { background: var(--grey); }
+.g-bar .fill { position: absolute; left: 3px; right: 3px; bottom: 0; height: 0; background: var(--text); opacity: 0.85; border-radius: 1px; }
+.g-bar .tick { position: absolute; left: -4px; right: -4px; height: 1px; background: var(--text); opacity: 0.55; transition: all 0.1s; }
+/* Ring detent: the ring-speed tick lights up while the drag sits in it. */
+#gauge.detent .g-bar .tick { left: -9px; right: -9px; height: 3px; margin-bottom: -1px; opacity: 1; background: var(--coral); box-shadow: 0 0 8px var(--coral); }
+#gauge.detent .g-num { color: var(--text); }
+.g-bar .marker {
+  position: absolute;
+  left: -6px; right: -6px;
+  height: 2px;
+  bottom: 0;
+  background: var(--text);
+  box-shadow: 0 0 6px rgba(244, 241, 234, 0.6);
+}
+.g-num { font-size: 16px; font-variant-numeric: tabular-nums; text-align: center; }
+.g-num small { color: var(--muted); font-size: 9px; margin-left: 2px; }
+#gauge.drop .g-num { color: var(--amber); }
+#gauge.orbit .g-num { color: var(--coral); }
+#gauge.escape .g-num { color: var(--grey); }
+#gauge.cancel .g-num { color: var(--muted); }
+#gauge.empty { animation: shake 0.3s; }
+@keyframes shake { 0%, 100% { transform: translateX(0); } 30% { transform: translateX(-4px); } 60% { transform: translateX(4px); } }
+
+/* ---------- turn buttons ---------- */
+#turn {
+  position: absolute;
+  right: var(--pad);
+  bottom: var(--pad);
+  display: flex;
+  gap: 6px;
+}
+
+#status {
+  position: absolute;
+  left: 50%;
+  top: 58px;
+  transform: translateX(-50%);
+  color: var(--muted);
+  letter-spacing: 0.16em;
+  font-size: 11px;
+  height: 28px;
+}
+
+/* ---------- modal panels ---------- */
+.modal {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 16px 18px;
+  min-width: 260px;
+}
+#help .row { display: flex; align-items: center; gap: 12px; height: 26px; color: var(--muted); }
+#help .key {
+  display: inline-block;
+  min-width: 52px;
+  text-align: center;
+  padding: 2px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 11px;
+}
+#help .btn { margin-top: 10px; width: 100%; }
+
+#end { text-align: center; min-width: 280px; }
+.end-title { font-size: 30px; font-weight: 700; letter-spacing: 0.2em; }
+.end-title.win { color: var(--green); }
+.end-title.lose { color: var(--coral); }
+.end-sub { color: var(--muted); margin: 4px 0 12px; letter-spacing: 0.1em; }
+.end-stats { display: flex; justify-content: center; gap: 22px; margin-bottom: 14px; }
+.end-stats div { display: flex; flex-direction: column; align-items: center; }
+.end-stats small { color: var(--muted); font-size: 10px; letter-spacing: 0.14em; }
+.end-stats b { font-size: 20px; font-variant-numeric: tabular-nums; }
+.end-buttons { display: flex; gap: 8px; justify-content: center; }
+
+/* ---------- hit flash ---------- */
+#hud.hurt { box-shadow: inset 0 0 80px rgba(255, 90, 95, 0.45); }
+
+/* ---------- rotate overlay ---------- */
+#rotate {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  background: var(--bg);
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--muted);
+  letter-spacing: 0.2em;
+}
+@media (orientation: portrait) and (max-width: 700px) {
+  #rotate { display: flex; }
+}
+
+/* ---------- small screens (phone landscape) ---------- */
+@media (max-height: 500px), (max-width: 900px) {
+  :root { --pad: 6px; }
+  .chip { height: 34px; padding: 0 7px; }
+  .chip.title { font-size: 10px; letter-spacing: 0.12em; }
+  #players { gap: 4px; }
+  .pchip { padding: 0 6px 0 9px; }
+  .pip { width: 7px; height: 7px; }
+  .pips { gap: 3px; }
+  .ammo i { width: 7px; height: 7px; }
+  .pchip .tag { display: none; }
+  .stat { font-size: 12px; }
+  .ring { width: 20px; height: 20px; }
+  .right-group { gap: 4px; }
+  #radar-wrap { width: 138px; height: 138px; }
+  /* Clear gap under the top bar (40 px) and above the turn buttons (50 px). */
+  #gauge { top: 56px; bottom: 60px; width: 96px; padding: 6px; }
+  .g-labels { font-size: 11px; }
+  .g-head { font-size: 9px; }
+  .g-num { font-size: 15px; }
+  #status { top: 46px; }
+  .modal { padding: 12px 14px; }
+  #help .row { height: 23px; }
+  .end-title { font-size: 24px; }
+}
+@media (max-width: 720px) {
+  .chip.title { display: none; }
+}
