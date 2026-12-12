@@ -1,4 +1,4 @@
-Required Notice: Copyright 2026 Brandon Nimon
+Required Notice: Copyright 2026 Brandon Nimon (https://github.com/bobbfwed/Moonshot)
 
 # License
 
