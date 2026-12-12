@@ -1,0 +1,140 @@
+# Moonshot: plan
+
+The design, the decisions made so far, the open questions and the build order. Read this before
+changing anything, and keep it up to date when a decision is made. The technical design (files,
+messages, lag handling) is in `docs/DESIGN.md`.
+
+## 1. The game in short
+
+Two to eight players walk on a small world and throw rocks at each other under real
+inverse-square gravity. A slow throw drops nearby. A throw at about ring speed circles the world
+at head height and keeps coming back. A faster one flies out and returns to where it was thrown.
+Too fast and the rock is lost, to come back later as a meteor. Rocks are a limited supply that
+must be picked up. Empty seats can be filled by computer players.
+
+What the owner asked for, and what every decision is measured against:
+- Multiplayer first: fun because other people are in the same physics.
+- Easy to understand by watching, hard to master. Little reading.
+- Technical, with depth and real decisions. Not a party game, not cute.
+- Playable on a PC and on a phone held sideways, hosted on GitHub Pages with no server.
+- Unique: not a copy of an existing game.
+
+## 2. Decisions
+
+Decisions by the owner are marked (owner). The rest are the maintainer's and may be overruled.
+
+### 2026-12-12
+- (owner) Moonshot is the game to build. The other concepts and toys in the parent folder are
+  kept, not discarded.
+- (owner) Online play by room code, each player on his own device, no game server.
+- (owner) Code, lobby, chat and conventions are taken from the owner's earlier games where they
+  fit (`C:\Apps\No Receipt No Mercy`, `C:\Apps\Factory Spaghetti`), and the licence is the same:
+  PolyForm Noncommercial 1.0.0 with a Required Notice crediting Brandon Nimon.
+- (owner) The same relay (TURN) account as the two earlier online games is used.
+- (owner) Commits are authored as Brandon Nimon <bnimon@gmail.com>. Commit after every round of
+  changes. Push after each significant update, so the owner can try the latest version on his
+  phone while away.
+- (owner) The first version with working online play, lobby and chat is 0.1.00.
+- (owner) While the owner is away: build his list first, then add what play-testing shows makes
+  the game more fun; write every such decision here with its reason so it can be undone.
+- (owner) Worlds a host can choose: a set of sizes and gravities (a small fast moon, the standard
+  world, a large slow planet), and a world with a moon of its own. Not chosen for now: a spinning
+  world, a world with thick air.
+- (owner) Terrain and obstacles, all four kinds: mountains and passes; cover (boulders and
+  walls); craters and trenches; hazard ground (lava, ice, dust).
+- (owner) Knockouts: both modes, the host chooses. Last One Standing (rounds, lives, knocked-out
+  players watch) and Respawn (back in after a few seconds, most hits wins).
+- (owner) Extra moves and options: jump (a real ballistic hop), catch (a timed catch of an
+  incoming rock), teams (2 against 2), and up to 8 players.
+- (owner) Rocks come in a few kinds found on the ground, not one type.
+- (owner) Sound: effects made in code, with a volume setting and a mute. No music.
+- Players are kept in step by snapshots from the host, not by replaying identical steps as the
+  earlier games do: this is a real-time physics game, and rocks follow exact gravity, so each
+  browser can carry them forward along their orbits between snapshots. Reason: lockstep would
+  need every browser to compute floating-point physics identically and would stall on one slow
+  player.
+- The 3D library three.js (version 0.149, MIT) is used for drawing, as a file under `vendor/`.
+  The earlier game Towers and Tunnels wrote its own renderer for speed with hundreds of workers;
+  Moonshot draws a few dozen objects, so a library costs nothing that matters and saves much.
+
+## 3. Design of what is still to be built
+
+These are the maintainer's working designs for the owner's choices. Numbers are starting points
+to be tuned by matches between computer players and then by people.
+
+### 3.1 Worlds
+A world is data, not code: radius, surface gravity, a list of terrain features, ground zones,
+cover objects, an optional moon, a palette, and how many players it suits. The host picks one in
+the lobby; a seed varies the details. Planned presets:
+
+| World | Radius | Feel | Terrain | Players |
+|---|---|---|---|---|
+| Standard | 10 | the game as first built | gentle hills, a few boulders | 2-4 |
+| Pebble | 7 | fast orbits, nowhere to hide | craters | 2-3 |
+| Giant | 16 | slow orbits, long walks, room for a crowd | mountain ranges with passes | 4-8 |
+| Rift | 10 | deep trenches to shelter in | trenches, walls | 2-4 |
+| Cinder | 12 | lava seas shape where anyone can go | lava, ridges | 2-6 |
+| Frost | 12 | sliding on ice | ice plains, dust, boulders | 2-6 |
+| Twin | 10 plus a moon | the moon bends long shots | light terrain | 2-4 |
+
+### 3.2 Terrain
+- Height is a function of direction from the world's centre, built from a short list of
+  features that every browser evaluates the same way: mountains and ridges (raised), craters
+  (a bowl with a rim) and trenches (sunk, along an arc). No big tables to send.
+- A rock lands where it meets the ground. A throw leaves the hand 1.2 above the ground the
+  thrower stands on, so high ground throws over things and low ground throws into rims. A ring
+  shot is blocked by any peak taller than its path: rings must be threaded through passes.
+- Walking follows the ground. Slopes slow a walker; only cover, lava and cliffs stop him.
+  Computer players find their way on a coarse grid of the world.
+- Hazard ground: lava cannot be walked on, and a rock that lands in it is lost (it comes back
+  as a meteor). Ice: a walker keeps his momentum and slides. Dust: walking is slow and a rock
+  lands half buried, taking a moment to dig out.
+- Cover: boulders and walls stop rocks and walkers.
+
+### 3.3 Game modes
+- Last One Standing: rounds, three lives, first to three round wins. Knocked-out players watch.
+- Respawn: no knock-out. A hit player returns after 3 seconds at a safe spot. Most hits when the
+  clock ends, or first to a target.
+- Teams: two teams. A team-mate's rock still hurts, so rings need care.
+- Eight players on the worlds that suit them; six rocks per seat as now.
+
+### 3.4 Moves
+- Jump: hold the jump button to charge, release to leap along the way you face. In the air the
+  jumper is a body under gravity like a rock: he cannot turn, walk or dodge, and lands where the
+  ground meets him.
+- Catch: the catch button opens a short window (about a quarter of a second). A rock arriving in
+  the window is caught and carried. A miss roots the player for most of a second.
+
+### 3.5 Rock kinds
+Plain rocks are the majority. A few special kinds are told apart by shape and colour, with no
+text: a heavy rock that knocks the target back; a splitter that becomes three after a moment in
+flight; a mine that arms where it lands. A host setting turns the special kinds off.
+
+### 3.6 Sound
+Effects made in code (throw, flight past, impact, hit, pick-up, warning, countdown, menu), with
+a volume setting and a mute, as in the earlier games.
+
+## 4. Build order and status
+
+One release per push. Every commit message ends with the release it belongs to.
+
+| Step | What | Release | Status |
+|---|---|---|---|
+| 0 | The single-device toy, published | 0.0.01 | done, pushed |
+| 1 | Multiplayer-ready core: host and client parts, 2-4 seats, rounds and matches, solo play through the same path with simulated lag | 0.0.02 | in progress |
+| 2 | Online play: connections, relay, room codes, menu, lobby, chat, lost-connection handling | 0.1.00 | next |
+| 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon | 0.1.01 on | planned |
+| 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | | planned |
+| 5 | Moves and rocks: jump, catch, the special rock kinds | | planned |
+| 6 | Sound effects, settings, phone pass, install as an app | | planned |
+| 7 | Rejoining, the host handing over when he leaves, tuning by many matches | | planned |
+
+## 5. Open questions for the owner
+
+None are blocking. Each has the answer being used until the owner says otherwise.
+
+- Should the release tags (`v0.0.01` and later) be pushed to GitHub? Used for now: tags are made
+  locally and not pushed.
+- The licence in the earlier games covers "the dialogue, the drawings, the sounds"; Factory
+  Spaghetti licenses its content separately under CC BY-NC-SA. Used for now: one licence for
+  everything, as in No Receipt, No Mercy.
