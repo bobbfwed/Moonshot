@@ -1,3 +1,4 @@
+/* Moonshot's page styles: the dark instrument look, the HUD, panels and the phone layout. */
 :root {
   --bg: #0B1020;
   --bg2: #131A2B;
@@ -33,6 +34,8 @@ html, body {
   -webkit-tap-highlight-color: transparent;
 }
 
+#app { position: fixed; inset: 0; }
+
 #view {
   position: fixed;
   inset: 0;
@@ -46,6 +49,7 @@ html, body {
 .hidden { display: none !important; }
 
 /* ---------- drag (slingshot) overlay ---------- */
+.drag-layer { position: fixed; inset: 0; pointer-events: none; z-index: 2; }
 #drag {
   position: fixed;
   inset: 0;
@@ -116,6 +120,9 @@ html, body {
   background: var(--c);
 }
 .pchip.me { border-color: var(--c); }
+#hud .pchip { pointer-events: auto; cursor: pointer; }
+/* The player the camera follows while you watch. */
+.pchip.watch { border-color: var(--text); box-shadow: inset 0 -2px 0 var(--c); }
 .pchip.out { opacity: 0.38; }
 .pchip.flash { animation: flash 0.5s ease-out; }
 @keyframes flash { 0% { background: rgba(255, 90, 95, 0.55); } 100% { background: var(--panel); } }
@@ -136,7 +143,11 @@ html, body {
   0%, 100% { border-color: var(--coral); opacity: 1; box-shadow: 0 0 6px var(--coral); }
   50% { border-color: var(--muted); opacity: 0.5; box-shadow: none; }
 }
-.pchip .tag { color: var(--muted); font-size: 10px; letter-spacing: 0.1em; }
+/* Round wins: short bars after a thin divider. */
+.wins { display: flex; gap: 2px; margin-left: 3px; padding-left: 5px; border-left: 1px solid var(--border); align-items: center; }
+.wins b { width: 3px; height: 11px; border-radius: 1px; background: rgba(255, 255, 255, 0.14); }
+.wins b.on { background: var(--text); }
+.pchip .tag { color: var(--muted); font-size: 10px; letter-spacing: 0.1em; margin-left: 3px; }
 
 .stat { gap: 6px; font-size: 14px; }
 .ico {
@@ -158,6 +169,8 @@ html, body {
 .ring .arc { stroke: var(--text); stroke-dasharray: 94.25; stroke-dashoffset: 0; }
 #timer.low .arc { stroke: var(--coral); }
 #timer-n { min-width: 3.4ch; text-align: right; }
+#rtt small { color: var(--muted); font-size: 9px; letter-spacing: 0.14em; }
+#rtt span { min-width: 3ch; text-align: right; }
 
 .btn {
   width: var(--btn);
@@ -289,15 +302,33 @@ html, body {
 }
 #help .btn { margin-top: 10px; width: 100%; }
 
-#end { text-align: center; min-width: 280px; }
+#round-end, #match-end { text-align: center; min-width: 280px; }
+#help .version { margin-top: 8px; color: var(--muted); font-size: 10px; text-align: right; letter-spacing: 0.08em; }
+
+/* ---------- countdown ---------- */
+#count {
+  position: absolute;
+  left: 50%;
+  top: 36%;
+  transform: translate(-50%, -50%);
+  text-align: center;
+  pointer-events: none;
+}
+.count-label { color: var(--muted); font-size: 11px; letter-spacing: 0.24em; }
+.count-n { font-size: 72px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; text-shadow: 0 2px 18px rgba(11, 16, 32, 0.9); }
+
+/* ---------- round tally ---------- */
+.tally { display: flex; flex-direction: column; gap: 6px; margin: 2px auto 14px; width: max-content; }
+.t-row { display: flex; align-items: center; gap: 10px; opacity: 0.6; }
+.t-row.win { opacity: 1; }
+.t-row .swatch { width: 10px; height: 10px; border-radius: 2px; background: var(--c); }
+.t-row .wins { border-left: none; padding-left: 0; gap: 3px; }
+.t-row .wins b { width: 5px; height: 13px; }
+.t-row .t-n { color: var(--muted); min-width: 2ch; text-align: right; }
 .end-title { font-size: 30px; font-weight: 700; letter-spacing: 0.2em; }
 .end-title.win { color: var(--green); }
 .end-title.lose { color: var(--coral); }
 .end-sub { color: var(--muted); margin: 4px 0 12px; letter-spacing: 0.1em; }
-.end-stats { display: flex; justify-content: center; gap: 22px; margin-bottom: 14px; }
-.end-stats div { display: flex; flex-direction: column; align-items: center; }
-.end-stats small { color: var(--muted); font-size: 10px; letter-spacing: 0.14em; }
-.end-stats b { font-size: 20px; font-variant-numeric: tabular-nums; }
 .end-buttons { display: flex; gap: 8px; justify-content: center; }
 
 /* ---------- hit flash ---------- */
@@ -345,6 +376,9 @@ html, body {
   .modal { padding: 12px 14px; }
   #help .row { height: 23px; }
   .end-title { font-size: 24px; }
+  .count-n { font-size: 54px; }
+  .wins b { height: 9px; }
+  .tally { margin-bottom: 10px; gap: 4px; }
 }
 @media (max-width: 720px) {
   .chip.title { display: none; }

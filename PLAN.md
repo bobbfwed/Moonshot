@@ -121,8 +121,8 @@ One release per push. Every commit message ends with the release it belongs to.
 | Step | What | Release | Status |
 |---|---|---|---|
 | 0 | The single-device toy, published | 0.0.01 | done, pushed |
-| 1 | Multiplayer-ready core: host and client parts, 2-4 seats, rounds and matches, solo play through the same path with simulated lag | 0.0.02 | in progress |
-| 2 | Online play: connections, relay, room codes, menu, lobby, chat, lost-connection handling | 0.1.00 | next |
+| 1 | Multiplayer-ready core: host and client parts, 2-4 seats, rounds and matches, solo play through the same path with simulated lag | 0.0.02 | done, pushed |
+| 2 | Online play: connections, relay, room codes, menu, lobby, chat, lost-connection handling | 0.1.00 | in progress |
 | 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon | 0.1.01 on | planned |
 | 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | | planned |
 | 5 | Moves and rocks: jump, catch, the special rock kinds | | planned |

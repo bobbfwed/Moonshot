@@ -1,113 +1,16 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<meta name="theme-color" content="#0B1020">
-<title>Moonshot (toy)</title>
-<link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#0B1020">
+  <title>Moonshot</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="src/style.css">
 </head>
 <body>
-<canvas id="view" aria-label="Moonshot planet view"></canvas>
-
-<svg id="drag" class="hidden" aria-hidden="true">
-  <line id="drag-line" x1="0" y1="0" x2="0" y2="0"></line>
-  <circle id="drag-origin" cx="0" cy="0" r="7"></circle>
-  <circle id="drag-tip" cx="0" cy="0" r="4"></circle>
-</svg>
-
-<div id="hud">
-  <div id="topbar">
-    <div class="chip title">MOONSHOT</div>
-    <div id="players"></div>
-    <div class="right-group">
-      <div class="chip stat" id="flying" title="rocks in flight">
-        <svg viewBox="0 0 24 24" class="ico"><ellipse cx="12" cy="12" rx="10" ry="4.5" transform="rotate(-20 12 12)"></ellipse><circle cx="12" cy="12" r="3.2" class="fill"></circle></svg>
-        <span id="flying-n">0</span>
-      </div>
-      <div class="chip stat" id="timer" title="round time">
-        <svg viewBox="0 0 36 36" class="ring"><circle cx="18" cy="18" r="15" class="track"></circle><circle cx="18" cy="18" r="15" class="arc" id="timer-arc"></circle></svg>
-        <span id="timer-n">180</span>
-      </div>
-      <button class="btn" id="btn-restart" title="restart (R)" aria-label="restart">
-        <svg viewBox="0 0 24 24" class="ico"><path d="M19 12a7 7 0 1 1-2.05-4.95"></path><path d="M19 4.5v4h-4" class="join"></path></svg>
-      </button>
-      <button class="btn" id="btn-pause" title="pause (P)" aria-label="pause">
-        <svg viewBox="0 0 24 24" class="ico" id="ico-pause"><path d="M9 6v12M15 6v12"></path></svg>
-        <svg viewBox="0 0 24 24" class="ico hidden" id="ico-play"><path d="M8 5.5l11 6.5-11 6.5z" class="join"></path></svg>
-      </button>
-      <button class="btn" id="btn-help" title="help (H)" aria-label="help"><span class="q">?</span></button>
-    </div>
-  </div>
-
-  <div id="radar-wrap" class="panel">
-    <canvas id="radar"></canvas>
-  </div>
-
-  <div id="gauge" class="panel">
-    <div class="g-head">PWR</div>
-    <div class="g-body">
-      <div class="g-labels">
-        <span class="z-esc">ESCAPE</span>
-        <span class="z-orbit">ORBIT</span>
-        <span class="z-drop">DROP</span>
-      </div>
-      <div class="g-bar" id="g-bar">
-        <div class="zone drop" id="z-drop"></div>
-        <div class="zone orbit" id="z-orbit"></div>
-        <div class="zone esc" id="z-esc"></div>
-        <div class="tick" id="g-circ" title="ring speed"></div>
-        <div class="fill" id="g-fill"></div>
-        <div class="marker" id="g-marker"></div>
-      </div>
-    </div>
-    <div class="g-num"><span id="g-speed">--</span><small>u/s</small></div>
-  </div>
-
-  <div id="turn">
-    <button class="btn" id="btn-left" title="turn view (Q)" aria-label="turn view left">
-      <svg viewBox="0 0 24 24" class="ico"><path d="M8 7a8 8 0 1 1-2.5 7"></path><path d="M4 4.5l4 2.5-1 4.5" class="join"></path></svg>
-    </button>
-    <button class="btn" id="btn-right" title="turn view (E)" aria-label="turn view right">
-      <svg viewBox="0 0 24 24" class="ico"><path d="M16 7a8 8 0 1 0 2.5 7"></path><path d="M20 4.5l-4 2.5 1 4.5" class="join"></path></svg>
-    </button>
-  </div>
-
-  <div id="status" class="chip hidden"></div>
-
-  <div id="help" class="panel modal hidden">
-    <div class="row"><span class="key">TAP</span><span>walk there</span></div>
-    <div class="row"><span class="key">DRAG</span><span>pull back, release: throw</span></div>
-    <div class="row"><span class="key">LEN</span><span>drag length = power</span></div>
-    <div class="row"><span class="key">WASD</span><span>walk</span></div>
-    <div class="row"><span class="key">Q E</span><span>turn view</span></div>
-    <div class="row"><span class="key">ESC</span><span>cancel throw</span></div>
-    <button class="btn wide" id="btn-help-close">OK</button>
-  </div>
-
-  <div id="end" class="panel modal hidden">
-    <div class="end-title" id="end-title">WIN</div>
-    <div class="end-sub" id="end-sub">1st of 4</div>
-    <div class="end-stats">
-      <div><small>HITS</small><b id="end-hits">0</b></div>
-      <div><small>LIVES</small><b id="end-lives">0</b></div>
-      <div><small>TIME</small><b id="end-time">0</b></div>
-    </div>
-    <div class="end-buttons">
-      <button class="btn wide hidden" id="btn-watch">WATCH</button>
-      <button class="btn wide primary" id="btn-again">AGAIN</button>
-    </div>
-  </div>
-</div>
-
-<div id="rotate">
-  <svg viewBox="0 0 48 48" class="ico big"><rect x="15" y="6" width="18" height="30" rx="3"></rect><path d="M8 40a18 18 0 0 0 26 2" ></path><path d="M30 38l4 4-5 2" class="join"></path></svg>
-  <div>ROTATE</div>
-</div>
-
-<script src="vendor/three.min.js"></script>
-<script src="sim.js"></script>
-<script src="game.js"></script>
+  <div id="app"><noscript>Moonshot needs JavaScript.</noscript></div>
+  <script src="vendor/three.min.js"></script>
+  <script type="module" src="src/main.js"></script>
 </body>
 </html>

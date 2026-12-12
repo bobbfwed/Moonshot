@@ -1,0 +1,12 @@
+{
+  "name": "moonshot",
+  "version": "0.0.2",
+  "private": true,
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "type": "module",
+  "description": "Throw rocks at your friends around a tiny planet under real orbital gravity. One player hosts; friends join by room code.",
+  "scripts": {
+    "test": "node --test",
+    "serve": "node tools/serve.mjs"
+  }
+}

@@ -1,0 +1,763 @@
+// The three.js scene: planet, players, rocks with trails, meteor warnings, the dotted aiming path,
+// hit and landing rings, and the camera. It draws the client's view of the game (see
+// src/net/client.js) and never changes it. three.js is loaded as a classic script (global THREE).
+// The frame loop creates no objects: every vector, matrix and colour it needs is made once here.
+import { C, R0, predictPath, launchState } from '../sim/index.js';
+
+const THREE = globalThis.THREE;
+
+/** View tuning (drawing and the camera only; physics tuning is in src/sim/constants.js). */
+export const VIEW = Object.freeze({
+  FOV: 55,
+  CAM_HEIGHT: 11,           // camera height above the surface under it... (units)
+  CAM_BACK: 10,             // ...and how far behind the player
+  CAM_LOOK_AHEAD: 4.5,      // look-at point ahead of the player on the surface
+  CAM_LOOK_UP: 0.8,         // look-at point height
+  CAM_FOLLOW: 6,            // 1/s smoothing of the camera "up"
+  CAM_AUTO_TURN: 0.9,       // rad/s max auto-turn toward walking direction
+  CAM_KEY_TURN: 1.6,        // rad/s manual turn (Q/E, buttons)
+  TRAIL_POINTS: 90,         // samples per rock trail
+  TRAIL_SAMPLE: 1 / 30,     // s between trail samples (90 x 1/30 = 3 s)
+  TRAIL_BRIGHT: 0.55,
+  PATH_EVERY: 2,            // predicted path: store every 2nd sim step
+  PATH_DOT_EVERY: 0.1,      // s of flight between predicted-path dots
+  PATH_DOT_SIZE: 0.11,      // dot radius (units)
+  // Wide, short screens (phone landscape) get a closer camera.
+  SHORT_H: 480,             // CSS px height at or below which the short framing applies fully
+  TALL_H: 700,              // ...and at or above which the desktop framing applies
+  CAM_SHORT: { height: 7.2, back: 7.6, ahead: 4.2, up: 1.1, fov: 50 },
+  QUALITY_CHECK_EVERY: 2,   // s between render-scale adjustments
+  SLOW_FRAME_MS: 26,        // average frame time above which render scale drops
+  FAST_FRAME_MS: 15,        // ...and below which it may rise again
+  MAX_ROCKS: 64,
+});
+
+export const SEAT_HEX = [0xFF5A5F, 0x2EC4B6, 0xFFBF3C, 0x7B6CF6];
+export const SEAT_CSS = ['#FF5A5F', '#2EC4B6', '#FFBF3C', '#7B6CF6'];
+export const OUTCOME_HEX = { land: 0xFFBF3C, orbit: 0xFF5A5F, escape: 0x8A93A8 };
+export const OUTCOME_CSS = { land: '#FFBF3C', orbit: '#FF5A5F', escape: '#8A93A8' };
+const METEOR_HEX = 0xFF7A3C;
+
+/** True if WebGL is drawn by a software stand-in (SwiftShader, llvmpipe): fill-rate bound. */
+function softwareGl() {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl');
+    const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
+    const name = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : '';
+    if (gl && gl.getExtension('WEBGL_lose_context')) gl.getExtension('WEBGL_lose_context').loseContext();
+    return /swiftshader|llvmpipe|software|basic render/i.test(name);
+  } catch { return false; }
+}
+
+/** Terrain depth below R (visual only; the simulation's surface is the sphere r = R). */
+function terrainDepth(x, y, z) {
+  const a = Math.sin(x * 3.1 + 1.3) * Math.sin(y * 2.7 + 0.4) * Math.sin(z * 3.3 + 2.1);
+  const b = Math.sin(x * 7.3 + y * 2.1 + 0.7) * Math.sin(z * 6.1 - y * 3.3 + 1.9);
+  return 0.03 + 0.02 * a + 0.01 * b;
+}
+
+/**
+ * Builds the scene on a canvas. Returns the renderer's interface (see the end of this function).
+ * Throws if WebGL is unavailable.
+ */
+export function createRenderer(canvas) {
+  const SOFTWARE_GL = softwareGl();
+  const DEVICE_DPR = Math.min(2, window.devicePixelRatio || 1);
+  // MSAA only where it is cheap and visible: hardware GL at a low pixel ratio.
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: !SOFTWARE_GL && DEVICE_DPR < 1.5, powerPreference: 'high-performance' });
+  // Render scale adapts to frame time (see adaptQuality); starts at the device ratio.
+  let renderDpr = SOFTWARE_GL ? 1 : DEVICE_DPR;
+  renderer.setPixelRatio(renderDpr);
+  renderer.setClearColor(0x0B1020, 1);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(VIEW.FOV, 1, 0.1, 1200);
+  scene.add(new THREE.HemisphereLight(0x8a9bc4, 0x0b1020, 0.55));
+  scene.add(new THREE.AmbientLight(0x1b2233, 0.5));
+  const keyLight = new THREE.DirectionalLight(0xfff1e0, 0.95);
+  const rimLight = new THREE.DirectionalLight(0x2EC4B6, 0.35);
+  scene.add(keyLight, keyLight.target, rimLight, rimLight.target);
+
+  // Reusable temporaries (no allocation in the frame loop).
+  const tA = new THREE.Vector3(), tB = new THREE.Vector3(), tC = new THREE.Vector3();
+  const tD = new THREE.Vector3(), tE = new THREE.Vector3(), tS = new THREE.Vector3();
+  const tM = new THREE.Matrix4();
+  const tQ = new THREE.Quaternion();
+  const tEuler = new THREE.Euler();
+  const Z_AXIS = new THREE.Vector3(0, 0, 1);
+  const Y_AXIS = new THREE.Vector3(0, 1, 0);
+  const tColor = new THREE.Color();
+  const dotColor = new THREE.Color();
+
+  // ---- Planet, grid, atmosphere, stars ------------------------------------------------------
+  // Fixed crater centres for slightly darker patches.
+  const CRATERS = [[0.3, 0.8, 0.5], [-0.7, 0.2, 0.6], [0.5, -0.6, -0.6], [-0.2, -0.9, 0.3],
+    [0.9, 0.1, -0.4], [-0.5, 0.5, -0.7], [0.1, 0.3, -0.95]].map((c) => new THREE.Vector3().fromArray(c).normalize());
+
+  (function buildPlanet() {
+    const geo = new THREE.IcosahedronGeometry(C.R, 7);
+    const pos = geo.attributes.position;
+    const v = new THREE.Vector3();
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).normalize();
+      v.multiplyScalar(C.R - terrainDepth(v.x, v.y, v.z));
+      pos.setXYZ(i, v.x, v.y, v.z);
+    }
+    geo.computeVertexNormals();
+    // Per-face colour: slate base with small facet variation and darker craters.
+    const colors = new Float32Array(pos.count * 3);
+    const base = new THREE.Color(0x2B3550);
+    const c = new THREE.Color();
+    const cen = new THREE.Vector3();
+    for (let f = 0; f < pos.count; f += 3) {
+      cen.set(0, 0, 0);
+      for (let k = 0; k < 3; k++) { v.fromBufferAttribute(pos, f + k); cen.add(v); }
+      cen.normalize();
+      const n = Math.sin(cen.x * 41.3 + cen.y * 17.1) * Math.sin(cen.z * 29.7 - cen.x * 11.3);
+      let shade = 0.92 + 0.12 * n;
+      for (let k = 0; k < CRATERS.length; k++) {
+        const d = cen.dot(CRATERS[k]);
+        if (d > 0.985) shade *= 0.78;
+        else if (d > 0.975) shade *= 1.12; // crater rim
+      }
+      c.copy(base).multiplyScalar(shade);
+      for (let k = 0; k < 3; k++) { colors[(f + k) * 3] = c.r; colors[(f + k) * 3 + 1] = c.g; colors[(f + k) * 3 + 2] = c.b; }
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    scene.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true })));
+  })();
+
+  // Faint latitude/longitude guide lines (instrument look).
+  (function buildGrid() {
+    const pts = [];
+    const r = C.R + 0.03;
+    const seg = 96;
+    for (let lat = -60; lat <= 60; lat += 30) {
+      const phi = lat * Math.PI / 180;
+      for (let i = 0; i < seg; i++) {
+        const a0 = i / seg * Math.PI * 2, a1 = (i + 1) / seg * Math.PI * 2;
+        pts.push(r * Math.cos(phi) * Math.cos(a0), r * Math.sin(phi), r * Math.cos(phi) * Math.sin(a0));
+        pts.push(r * Math.cos(phi) * Math.cos(a1), r * Math.sin(phi), r * Math.cos(phi) * Math.sin(a1));
+      }
+    }
+    for (let lon = 0; lon < 180; lon += 30) {
+      const th = lon * Math.PI / 180;
+      for (let i = 0; i < seg; i++) {
+        const a0 = i / seg * Math.PI * 2, a1 = (i + 1) / seg * Math.PI * 2;
+        pts.push(r * Math.cos(a0) * Math.cos(th), r * Math.sin(a0), r * Math.cos(a0) * Math.sin(th));
+        pts.push(r * Math.cos(a1) * Math.cos(th), r * Math.sin(a1), r * Math.cos(a1) * Math.sin(th));
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    scene.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x9AA6C0, transparent: true, opacity: 0.07, depthWrite: false })));
+  })();
+
+  // Thin atmosphere rim: fresnel glow on a slightly larger sphere.
+  (function buildAtmosphere() {
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { color: { value: new THREE.Color(0x4FA8FF) } },
+      vertexShader: 'varying vec3 vN; varying vec3 vV;' +
+        'void main(){ vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalize(normalMatrix * normal);' +
+        ' vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }',
+      fragmentShader: 'uniform vec3 color; varying vec3 vN; varying vec3 vV;' +
+        'void main(){ float f = 1.0 - abs(dot(vN, vV)); float a = pow(f, 4.0) * 0.85;' +
+        ' gl_FragColor = vec4(color * a, a); }',
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    scene.add(new THREE.Mesh(new THREE.SphereGeometry(C.R * 1.07, 64, 48), mat));
+  })();
+
+  (function buildStars() {
+    let s = 987654321;
+    const r = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+    for (const layer of [{ n: 900, size: 1.2, color: 0x8F9AB5 }, { n: 220, size: 2.2, color: 0xE6EAF5 }]) {
+      const arr = new Float32Array(layer.n * 3);
+      for (let i = 0; i < layer.n; i++) {
+        const z = 2 * r() - 1, ph = 2 * Math.PI * r(), q = Math.sqrt(1 - z * z);
+        arr[i * 3] = 500 * q * Math.cos(ph); arr[i * 3 + 1] = 500 * q * Math.sin(ph); arr[i * 3 + 2] = 500 * z;
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+      scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: layer.color, size: layer.size, sizeAttenuation: false })));
+    }
+  })();
+
+  // ---- Shared geometries ----------------------------------------------------------------------
+  const discGeo = new THREE.CircleGeometry(1, 24);                 // faces +z
+  const flatDiscGeo = new THREE.CircleGeometry(1, 24).rotateX(-Math.PI / 2); // faces +y
+  const ringGeo = new THREE.RingGeometry(0.86, 1, 48);            // faces +z
+  const flatRingGeo = new THREE.RingGeometry(0.86, 1, 48).rotateX(-Math.PI / 2);
+  const rockGeo = new THREE.DodecahedronGeometry(C.ROCK_RADIUS, 0);
+  const shadowMaterial = (opacity) => new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity, depthWrite: false });
+
+  // ---- Players: a pawn (base plate + capsule), one light band, two "ammo" rings that light up
+  // per carried rock, and a flat direction notch on the base. No limbs, no faces. ---------------
+  const notchGeo = (() => {
+    const s = new THREE.Shape();
+    s.moveTo(0, 0.24); s.lineTo(0.16, 0); s.lineTo(-0.16, 0); s.closePath();
+    // Shape lies in XY pointing +y; lay it flat pointing +z.
+    return new THREE.ShapeGeometry(s).rotateX(Math.PI / 2);
+  })();
+  const pawnBaseGeo = new THREE.CylinderGeometry(0.44, 0.48, 0.12, 20);
+  const pawnBodyGeo = new THREE.CapsuleGeometry(0.3, 0.68, 4, 12);   // 0.68 + 2 x 0.3 = 1.28 tall
+  const bandGeo = new THREE.TorusGeometry(0.305, 0.03, 4, 20).rotateX(Math.PI / 2);
+  const xBarGeo = new THREE.BoxGeometry(1.0, 0.06, 0.14);
+
+  /** One seat's pawn. */
+  function makePlayerView(i) {
+    const color = SEAT_HEX[i];
+    const g = new THREE.Group();
+    const mat = new THREE.MeshLambertMaterial({ color, emissive: color, emissiveIntensity: 0.12 });
+    const baseMat = new THREE.MeshLambertMaterial({ color: new THREE.Color(color).multiplyScalar(0.55) });
+    const base = new THREE.Mesh(pawnBaseGeo, baseMat);
+    base.position.y = 0.06;
+    g.add(base);
+    const body = new THREE.Mesh(pawnBodyGeo, mat);
+    body.position.y = 0.12 + 0.64;          // stands on the base; top at 1.4
+    g.add(body);
+    const light = new THREE.MeshBasicMaterial({ color: 0xF4F1EA, side: THREE.DoubleSide });
+    const band = new THREE.Mesh(bandGeo, light);
+    band.position.y = 1.08;
+    g.add(band);
+    // Ammo rings: bright when holding a rock, dark when empty.
+    const ammoOff = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(0.35) });
+    const ammo = [];
+    for (let k = 0; k < C.MAX_CARRY; k++) {
+      const m = new THREE.Mesh(bandGeo, ammoOff);
+      m.position.y = 0.5 + k * 0.16;
+      g.add(m);
+      ammo.push(m);
+    }
+    const marker = new THREE.Mesh(notchGeo, light);
+    marker.position.set(0, 0.125, 0.47);
+    g.add(marker);
+    const shadow = new THREE.Mesh(flatDiscGeo, shadowMaterial(0.5));
+    shadow.scale.setScalar(0.62);
+    shadow.position.y = 0.04;
+    g.add(shadow);
+    const ring = new THREE.Mesh(flatRingGeo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.65, depthWrite: false }));
+    ring.scale.setScalar(0.78);
+    ring.position.y = 0.05;
+    g.add(ring);
+    // Knocked-out marker: a flat grey X.
+    const xMat = new THREE.MeshBasicMaterial({ color: 0x6B7590 });
+    const xg = new THREE.Group();
+    const bar1 = new THREE.Mesh(xBarGeo, xMat);
+    const bar2 = new THREE.Mesh(xBarGeo, xMat);
+    bar1.rotation.y = Math.PI / 4; bar2.rotation.y = -Math.PI / 4;
+    xg.add(bar1, bar2);
+    xg.position.y = 0.06;
+    xg.visible = false;
+    g.add(xg);
+    g.visible = false;
+    scene.add(g);
+    return { group: g, base, body, band, ammo, ammoOn: -1, ammoLit: light, ammoOff, marker, ring, out: xg };
+  }
+  const playerViews = [0, 1, 2, 3].map(makePlayerView);
+
+  /** Orients a group so its local +y is `up` and local +z is `fwd` (unit THREE vectors). */
+  function orient(obj, up, fwd) {
+    tC.crossVectors(up, fwd).normalize();      // local +x
+    tM.makeBasis(tC, up, fwd);
+    obj.quaternion.setFromRotationMatrix(tM);
+  }
+
+  // ---- Rocks (one view per rock slot), trails, warnings ---------------------------------------
+  const trailBlend = { transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, vertexColors: true };
+  // All rock bodies are one instanced mesh, all rock shadows another (2 draw calls).
+  const rockInst = new THREE.InstancedMesh(rockGeo, new THREE.MeshLambertMaterial({ color: 0xffffff, emissive: 0x161b28 }), VIEW.MAX_ROCKS);
+  rockInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  rockInst.frustumCulled = false;
+  const rockShadowInst = new THREE.InstancedMesh(discGeo, shadowMaterial(0.42), VIEW.MAX_ROCKS);
+  rockShadowInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  rockShadowInst.frustumCulled = false;
+  rockInst.setColorAt(0, new THREE.Color(0xffffff));   // creates the instanceColor buffer
+  scene.add(rockInst, rockShadowInst);
+  const GROUND_ROCK = new THREE.Color(0x6C758B);
+  let colorsDirty = true;
+
+  /** One rock slot's trail and meteor warning. */
+  function makeRockView(k) {
+    const tg = new THREE.BufferGeometry();
+    const tp = new Float32Array((VIEW.TRAIL_POINTS + 1) * 3);
+    const tc = new Float32Array((VIEW.TRAIL_POINTS + 1) * 3);
+    tg.setAttribute('position', new THREE.BufferAttribute(tp, 3));
+    tg.setAttribute('color', new THREE.BufferAttribute(tc, 3));
+    tg.setDrawRange(0, 0);
+    const trail = new THREE.Line(tg, new THREE.LineBasicMaterial(trailBlend));
+    trail.frustumCulled = false;
+    // Meteor warning: pulsing ring on the ground and a thin vertical beam.
+    const warn = new THREE.Group();
+    const wring = new THREE.Mesh(flatRingGeo, new THREE.MeshBasicMaterial({ color: METEOR_HEX, transparent: true, opacity: 0.9, depthWrite: false }));
+    wring.position.y = 0.06;
+    const wring2 = new THREE.Mesh(flatRingGeo, new THREE.MeshBasicMaterial({ color: METEOR_HEX, transparent: true, opacity: 0.35, depthWrite: false }));
+    wring2.position.y = 0.06;
+    const bg = new THREE.BufferGeometry();
+    bg.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, C.METEOR_START_ALT, 0], 3));
+    const beam = new THREE.Line(bg, new THREE.LineBasicMaterial({ color: METEOR_HEX, transparent: true, opacity: 0.5 }));
+    warn.add(wring, wring2, beam);
+    warn.visible = false;
+    scene.add(trail, warn);
+    return {
+      trail, tp, tc,
+      hist: new Float32Array(VIEW.TRAIL_POINTS * 3), head: 0, count: 0, lastSample: -1,
+      warn, wring, wring2, spin: 1.5 + (k % 5) * 0.6,
+      rx: k * 1.7, ry: k * 0.9, rz: k * 2.3,
+      sx: 0.85 + 0.3 * ((k * 37) % 10) / 10, sy: 0.8 + 0.3 * ((k * 53) % 10) / 10,
+      colorKey: -2,
+    };
+  }
+  const rockViews = [];
+  const ensureRockViews = (n) => { while (rockViews.length < Math.min(n, VIEW.MAX_ROCKS)) rockViews.push(makeRockView(rockViews.length)); };
+
+  // Predicted path (aiming): a faint 1 px line plus a row of bright dots (one every
+  // PATH_DOT_EVERY seconds) that read on both planet and sky.
+  const PATH_MAX = Math.ceil(C.PREDICT_TIME / C.DT / VIEW.PATH_EVERY) + 4;
+  const pathPos = new Float32Array(PATH_MAX * 3);
+  const pathCol = new Float32Array(PATH_MAX * 3);
+  const pathGeo = new THREE.BufferGeometry();
+  pathGeo.setAttribute('position', new THREE.BufferAttribute(pathPos, 3));
+  pathGeo.setAttribute('color', new THREE.BufferAttribute(pathCol, 3));
+  pathGeo.setDrawRange(0, 0);
+  const pathLine = new THREE.Line(pathGeo, new THREE.LineBasicMaterial(trailBlend));
+  pathLine.frustumCulled = false;
+  pathLine.visible = false;
+  const DOT_STRIDE = Math.max(1, Math.round(VIEW.PATH_DOT_EVERY / (C.DT * VIEW.PATH_EVERY)));
+  const DOT_MAX = Math.ceil(PATH_MAX / DOT_STRIDE) + 2;
+  const pathDots = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1), new THREE.MeshBasicMaterial({ color: 0xffffff }), DOT_MAX);
+  pathDots.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  pathDots.frustumCulled = false;
+  pathDots.setColorAt(0, new THREE.Color(0xffffff));
+  pathDots.count = 0;
+  pathDots.visible = false;
+  // Landing marker: bold ring, translucent fill, pulsing outer ring.
+  const boldRingGeo = new THREE.RingGeometry(0.62, 1, 48);
+  const landRing = new THREE.Mesh(boldRingGeo, new THREE.MeshBasicMaterial({ color: OUTCOME_HEX.land, transparent: true, opacity: 1, depthWrite: false, side: THREE.DoubleSide }));
+  const landFill = new THREE.Mesh(discGeo, new THREE.MeshBasicMaterial({ color: OUTCOME_HEX.land, transparent: true, opacity: 0.22, depthWrite: false, side: THREE.DoubleSide }));
+  const landRing2 = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: OUTCOME_HEX.land, transparent: true, opacity: 0.5, depthWrite: false, side: THREE.DoubleSide }));
+  landRing.visible = false; landFill.visible = false; landRing2.visible = false;
+  scene.add(pathLine, pathDots, landFill, landRing, landRing2);
+
+  // Walk target marker (your colour).
+  const walkMarker = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: SEAT_HEX[0], transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide }));
+  walkMarker.scale.setScalar(0.4);
+  walkMarker.visible = false;
+  scene.add(walkMarker);
+
+  // Expanding rings for hits and landings (small pool).
+  const fx = [];
+  for (let i = 0; i < 10; i++) {
+    const m = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending }));
+    m.visible = false;
+    scene.add(m);
+    fx.push({ mesh: m, age: 0, life: 0, size: 1 });
+  }
+  let fxNext = 0;
+
+  /** Starts an expanding ring on the surface below point p. */
+  function spawnFx(p, hex, size, life) {
+    const f = fx[fxNext]; fxNext = (fxNext + 1) % fx.length;
+    tA.set(p[0], p[1], p[2]).normalize();
+    f.mesh.position.copy(tA).multiplyScalar(C.R + 0.08);
+    f.mesh.quaternion.setFromUnitVectors(Z_AXIS, tA);
+    f.mesh.material.color.setHex(hex);
+    f.age = 0; f.life = life; f.size = size;
+    f.mesh.visible = true;
+  }
+
+  /** Places a +z-facing flat object on the surface at unit direction (x, y, z). */
+  function placeOnSurface(obj, x, y, z, lift) {
+    tA.set(x, y, z).normalize();
+    obj.position.copy(tA).multiplyScalar(C.R + lift);
+    obj.quaternion.setFromUnitVectors(Z_AXIS, tA);
+  }
+
+  // ---- Camera ---------------------------------------------------------------------------------
+  const cam = { up: new THREE.Vector3(0, 1, 0), fwd: new THREE.Vector3(0, 0, 1), init: false, seat: -1 };
+  // Current camera framing (set by resize() from VIEW and the screen shape).
+  const frame3 = { height: VIEW.CAM_HEIGHT, back: VIEW.CAM_BACK, ahead: VIEW.CAM_LOOK_AHEAD, up: VIEW.CAM_LOOK_UP };
+  let viewW = 1, viewH = 1;
+
+  /** Follows a player: smooth up vector, forward kept tangent, auto-turn on tap-walks, manual turn. */
+  function updateCamera(pl, dt, turn) {
+    tA.fromArray(pl.u);
+    if (!cam.init) {
+      cam.up.copy(tA);
+      cam.fwd.fromArray(pl.facing);
+      cam.init = true;
+    }
+    cam.up.lerp(tA, 1 - Math.exp(-dt * VIEW.CAM_FOLLOW)).normalize();
+    // Keep forward tangent (parallel transport as the player walks).
+    cam.fwd.addScaledVector(cam.up, -cam.fwd.dot(cam.up));
+    if (cam.fwd.lengthSq() < 1e-8) cam.fwd.set(1, 0, 0).addScaledVector(cam.up, -cam.up.x);
+    cam.fwd.normalize();
+    // Turn smoothly toward the walking direction on tap-walks.
+    if (pl.moveDir && pl.target) {
+      tB.fromArray(pl.moveDir);
+      tC.crossVectors(cam.fwd, tB);
+      const ang = Math.atan2(tC.dot(cam.up), cam.fwd.dot(tB));
+      const maxTurn = VIEW.CAM_AUTO_TURN * dt * Math.min(1, Math.abs(ang) * 1.5);
+      cam.fwd.applyAxisAngle(cam.up, Math.max(-maxTurn, Math.min(maxTurn, ang)));
+    }
+    if (turn) cam.fwd.applyAxisAngle(cam.up, turn * VIEW.CAM_KEY_TURN * dt);
+
+    camera.position.copy(cam.up).multiplyScalar(C.R + frame3.height).addScaledVector(cam.fwd, -frame3.back);
+    tB.copy(cam.up).multiplyScalar(C.R + frame3.up).addScaledVector(cam.fwd, frame3.ahead);
+    camera.up.copy(cam.up);
+    camera.lookAt(tB);
+    // Key light from the upper left of the view, rim light from behind the planet.
+    tC.crossVectors(cam.fwd, cam.up); // right
+    keyLight.position.copy(camera.position).addScaledVector(tC, -14).addScaledVector(cam.up, 18);
+    rimLight.position.copy(cam.up).multiplyScalar(10).addScaledVector(cam.fwd, 30);
+  }
+
+  // ---- Scene update -----------------------------------------------------------------------------
+  /** Pawns from the view's players. */
+  function updatePlayers(view, clock) {
+    for (let i = 0; i < playerViews.length; i++) {
+      const v = playerViews[i];
+      const pl = view.players[i];
+      if (!pl) { v.group.visible = false; continue; }
+      v.group.visible = true;
+      tA.fromArray(pl.u);
+      tB.fromArray(pl.facing);
+      v.group.position.copy(tA).multiplyScalar(C.R);
+      orient(v.group, tA, tB);
+      const blink = pl.invuln > 0 && Math.floor(clock * 14) % 2 === 0;
+      v.body.visible = pl.alive && !blink;
+      v.base.visible = pl.alive;
+      v.band.visible = pl.alive && !blink;
+      v.marker.visible = pl.alive;
+      v.out.visible = !pl.alive;
+      v.ring.material.opacity = pl.alive ? 0.65 : 0.2;
+      const lit = pl.alive ? pl.carried : 0;
+      if (v.ammoOn !== lit) {
+        v.ammoOn = lit;
+        for (let k = 0; k < v.ammo.length; k++) v.ammo[k].material = k < lit ? v.ammoLit : v.ammoOff;
+      }
+      for (let k = 0; k < v.ammo.length; k++) v.ammo[k].visible = pl.alive && !blink;
+      // Aiming: the notch grows.
+      v.marker.scale.setScalar(pl.aiming ? 1.6 : 1);
+    }
+  }
+
+  /** Copies one slot's trail history into another (a provisional rock handed to the host's). */
+  function moveTrail(from, to) {
+    const a = rockViews[from], b = rockViews[to];
+    if (!a || !b) return;
+    b.hist.set(a.hist); b.head = a.head; b.count = a.count; b.lastSample = a.lastSample;
+    a.count = 0; a.head = 0; a.trail.geometry.setDrawRange(0, 0);
+  }
+
+  /** Rock bodies, shadows, trails and meteor warnings from the view's rocks. */
+  function updateRocks(view, dt, clock) {
+    const n = VIEW.TRAIL_POINTS;
+    const rocks = view.rocks;
+    const count = Math.min(rocks.length, VIEW.MAX_ROCKS);
+    ensureRockViews(count);
+    for (let i = 0; i < view.handoffs.length; i += 2) moveTrail(view.handoffs[i], view.handoffs[i + 1]);
+    for (let k = 0; k < count; k++) {
+      const rock = rocks[k];
+      const rv = rockViews[k];
+      const p = rock.p;
+      if (rock.mode === 'flying') {
+        rv.rx += dt * rv.spin; rv.ry += dt * rv.spin * 0.7;
+        tEuler.set(rv.rx, rv.ry, rv.rz);
+        tQ.setFromEuler(tEuler);
+        tA.set(p[0], p[1], p[2]);
+        tS.set(rv.sx, rv.sy, 1);
+        tM.compose(tA, tQ, tS);
+        rockInst.setMatrixAt(k, tM);
+        const hex = rock.meteor ? METEOR_HEX : (rock.owner >= 0 ? SEAT_HEX[rock.owner] : 0xffffff);
+        if (rv.colorKey !== hex) { rv.colorKey = hex; tColor.setHex(hex); rockInst.setColorAt(k, tColor); colorsDirty = true; }
+        // Ground shadow shrinks away with altitude.
+        const r = Math.hypot(p[0], p[1], p[2]);
+        const alt = r - C.R;
+        if (alt < 6) {
+          tA.multiplyScalar(1 / r);
+          tB.copy(tA).multiplyScalar(C.R + 0.05);
+          tQ.setFromUnitVectors(Z_AXIS, tA);
+          tS.setScalar(0.34 * (1 - alt / 6) + 0.02);
+          tM.compose(tB, tQ, tS);
+        } else tM.makeScale(0, 0, 0);
+        rockShadowInst.setMatrixAt(k, tM);
+        // Trail samples on host time.
+        if (rv.count === 0 || view.time - rv.lastSample >= VIEW.TRAIL_SAMPLE || view.time < rv.lastSample) {
+          rv.hist[rv.head * 3] = p[0]; rv.hist[rv.head * 3 + 1] = p[1]; rv.hist[rv.head * 3 + 2] = p[2];
+          rv.head = (rv.head + 1) % n;
+          rv.count = Math.min(rv.count + 1, n);
+          rv.lastSample = view.time;
+        }
+        tColor.setHex(hex);
+        const cnt = rv.count;
+        for (let j = 0; j < cnt; j++) {
+          const idx = (rv.head - cnt + j + n) % n;
+          rv.tp[j * 3] = rv.hist[idx * 3]; rv.tp[j * 3 + 1] = rv.hist[idx * 3 + 1]; rv.tp[j * 3 + 2] = rv.hist[idx * 3 + 2];
+          const f = VIEW.TRAIL_BRIGHT * Math.pow((j + 1) / (cnt + 1), 1.6);
+          rv.tc[j * 3] = tColor.r * f; rv.tc[j * 3 + 1] = tColor.g * f; rv.tc[j * 3 + 2] = tColor.b * f;
+        }
+        rv.tp[cnt * 3] = p[0]; rv.tp[cnt * 3 + 1] = p[1]; rv.tp[cnt * 3 + 2] = p[2];
+        rv.tc[cnt * 3] = tColor.r * VIEW.TRAIL_BRIGHT; rv.tc[cnt * 3 + 1] = tColor.g * VIEW.TRAIL_BRIGHT; rv.tc[cnt * 3 + 2] = tColor.b * VIEW.TRAIL_BRIGHT;
+        rv.trail.geometry.setDrawRange(0, cnt + 1);
+        rv.trail.geometry.attributes.position.needsUpdate = true;
+        rv.trail.geometry.attributes.color.needsUpdate = true;
+        rv.trail.visible = true;
+        rv.warn.visible = false;
+      } else {
+        if (rv.count) { rv.count = 0; rv.head = 0; rv.trail.geometry.setDrawRange(0, 0); }
+        rv.trail.visible = false;
+        if (rock.mode === 'ground') {
+          tA.set(p[0], p[1], p[2]).normalize();
+          tB.copy(tA).multiplyScalar(C.R + 0.12);
+          tEuler.set(rv.rx, rv.ry, rv.rz);
+          tQ.setFromEuler(tEuler);
+          tS.set(rv.sx, rv.sy, 1);
+          tM.compose(tB, tQ, tS);
+          rockInst.setMatrixAt(k, tM);
+          if (rv.colorKey !== -1) { rv.colorKey = -1; rockInst.setColorAt(k, GROUND_ROCK); colorsDirty = true; }
+          tB.copy(tA).multiplyScalar(C.R + 0.04);
+          tQ.setFromUnitVectors(Z_AXIS, tA);
+          tS.setScalar(0.42);
+          tM.compose(tB, tQ, tS);
+          rockShadowInst.setMatrixAt(k, tM);
+          rv.warn.visible = false;
+        } else if (rock.mode === 'incoming' && rock.mp) {
+          tM.makeScale(0, 0, 0);
+          rockInst.setMatrixAt(k, tM);
+          rockShadowInst.setMatrixAt(k, tM);
+          rv.warn.visible = true;
+          tA.fromArray(rock.mp);
+          rv.warn.position.copy(tA).multiplyScalar(C.R);
+          rv.warn.quaternion.setFromUnitVectors(Y_AXIS, tA);
+          const urgency = 1 - Math.max(0, rock.timer) / C.METEOR_DELAY;
+          const pulse = 0.5 + 0.5 * Math.sin(clock * (6 + 10 * urgency));
+          rv.wring.scale.setScalar(0.9 + 0.15 * pulse);
+          rv.wring.material.opacity = 0.5 + 0.5 * pulse;
+          rv.wring2.scale.setScalar(0.9 + 2.2 * (1 - urgency));
+        } else {
+          // Held (shown by the ammo rings), lost, or an unused slot.
+          tM.makeScale(0, 0, 0);
+          rockInst.setMatrixAt(k, tM);
+          rockShadowInst.setMatrixAt(k, tM);
+          rv.warn.visible = false;
+        }
+      }
+    }
+    for (let k = count; k < rockViews.length; k++) { rockViews[k].trail.visible = false; rockViews[k].warn.visible = false; }
+    rockInst.count = count;
+    rockShadowInst.count = count;
+    rockInst.instanceMatrix.needsUpdate = true;
+    rockShadowInst.instanceMatrix.needsUpdate = true;
+    if (colorsDirty) { rockInst.instanceColor.needsUpdate = true; colorsDirty = false; }
+  }
+
+  // The aim shown with a dotted path: { u, dir, speed } or null; recomputed only when it changes.
+  const lastAim = { speed: -1, dx: 0, dy: 0, dz: 0, ux: 0, uy: 0, uz: 0, outcome: 'land', count: 0 };
+  /** The dotted predicted path and landing marker for an aim (yours, or a watched bot's). */
+  function updateAimPath(aim, clock) {
+    if (!aim) {
+      pathLine.visible = false; pathDots.visible = false;
+      landRing.visible = false; landRing2.visible = false; landFill.visible = false;
+      lastAim.speed = -1;   // force a fresh prediction next time
+      return;
+    }
+    const d = aim.dir, u = aim.u;
+    const same = Math.abs(aim.speed - lastAim.speed) < 1e-4 && d[0] === lastAim.dx && d[1] === lastAim.dy && d[2] === lastAim.dz &&
+      Math.abs(u[0] - lastAim.ux) + Math.abs(u[1] - lastAim.uy) + Math.abs(u[2] - lastAim.uz) < 1e-5;
+    if (!same) {
+      lastAim.speed = aim.speed; lastAim.dx = d[0]; lastAim.dy = d[1]; lastAim.dz = d[2];
+      lastAim.ux = u[0]; lastAim.uy = u[1]; lastAim.uz = u[2];
+      const ls = launchState(u, d, aim.speed);
+      const res = predictPath(ls.p, ls.v, { duration: C.PREDICT_TIME, sampleEvery: VIEW.PATH_EVERY, out: pathPos });
+      lastAim.outcome = res.outcome;
+      lastAim.count = res.count;
+      tColor.setHex(OUTCOME_HEX[res.outcome] || 0xffffff);
+      for (let j = 0; j < res.count; j++) {
+        const f = 1 - 0.8 * j / Math.max(1, res.count - 1);
+        pathCol[j * 3] = tColor.r * f; pathCol[j * 3 + 1] = tColor.g * f; pathCol[j * 3 + 2] = tColor.b * f;
+      }
+      pathGeo.setDrawRange(0, res.count);
+      pathGeo.attributes.position.needsUpdate = true;
+      pathGeo.attributes.color.needsUpdate = true;
+      // Dots: one every PATH_DOT_EVERY seconds, fading toward the end of the 12 s.
+      let nd = 0;
+      tQ.identity();
+      for (let j = DOT_STRIDE; j < res.count && nd < DOT_MAX; j += DOT_STRIDE) {
+        const f = 1 - 0.65 * j / Math.max(1, res.count - 1);
+        tA.set(pathPos[j * 3], pathPos[j * 3 + 1], pathPos[j * 3 + 2]);
+        tS.setScalar(VIEW.PATH_DOT_SIZE * (0.75 + 0.25 * f));
+        tM.compose(tA, tQ, tS);
+        pathDots.setMatrixAt(nd, tM);
+        dotColor.setRGB(tColor.r * f, tColor.g * f, tColor.b * f);
+        pathDots.setColorAt(nd, dotColor);
+        nd++;
+      }
+      pathDots.count = nd;
+      pathDots.instanceMatrix.needsUpdate = true;
+      if (pathDots.instanceColor) pathDots.instanceColor.needsUpdate = true;
+      const lc = OUTCOME_HEX[res.outcome] || 0xffffff;
+      landRing.material.color.setHex(lc); landRing2.material.color.setHex(lc); landFill.material.color.setHex(lc);
+      if (res.landPoint) {
+        placeOnSurface(landRing, res.landPoint[0], res.landPoint[1], res.landPoint[2], 0.09);
+        placeOnSurface(landFill, res.landPoint[0], res.landPoint[1], res.landPoint[2], 0.08);
+        placeOnSurface(landRing2, res.landPoint[0], res.landPoint[1], res.landPoint[2], 0.08);
+        landRing.visible = true; landRing2.visible = true; landFill.visible = true;
+      } else { landRing.visible = false; landRing2.visible = false; landFill.visible = false; }
+    }
+    pathLine.visible = true;
+    pathDots.visible = true;
+    landRing.scale.setScalar(0.7);
+    landFill.scale.setScalar(0.7);
+    const ph = (clock * 1.5) % 1;
+    landRing2.scale.setScalar(0.7 + 0.8 * ph);
+    landRing2.material.opacity = 0.6 * (1 - ph);
+  }
+
+  /** Effect rings age and fade; the walk marker follows your walk target. */
+  function updateFx(dt, me, showMarker) {
+    for (const f of fx) {
+      if (!f.mesh.visible) continue;
+      f.age += dt;
+      const k = f.age / f.life;
+      if (k >= 1) { f.mesh.visible = false; continue; }
+      f.mesh.scale.setScalar(f.size * (0.4 + 1.2 * k));
+      f.mesh.material.opacity = 0.9 * (1 - k);
+    }
+    if (showMarker && me && me.alive && me.target) {
+      placeOnSurface(walkMarker, me.target[0], me.target[1], me.target[2], 0.08);
+      walkMarker.visible = true;
+    } else walkMarker.visible = false;
+  }
+
+  // ---- Screen geometry (input uses these) -------------------------------------------------------
+  const projOut = { x: 0, y: 0 };
+  /** Projects a world point to CSS pixels (into out {x, y}). */
+  function toScreen(v, out) {
+    tE.copy(v).project(camera);
+    out.x = (tE.x + 1) * 0.5 * viewW;
+    out.y = (1 - tE.y) * 0.5 * viewH;
+    return out;
+  }
+
+  /**
+   * Slingshot mapping: the throw goes opposite to the drag. Finds the tangent-plane direction at
+   * the player's hand whose on-screen image points the way the (reversed) drag points, by
+   * inverting the 2x2 map from the tangent basis (forward f, right r) to screen pixels.
+   * Writes a unit vector into `out`.
+   */
+  function dragToDir(u, dx, dy, out) {
+    tA.fromArray(u);                                          // up
+    tB.copy(cam.fwd).addScaledVector(tA, -cam.fwd.dot(tA)).normalize(); // forward (tangent)
+    tC.crossVectors(tB, tA).normalize();                      // right
+    tD.copy(tA).multiplyScalar(R0);                           // hand
+    toScreen(tD, projOut); const hx = projOut.x, hy = projOut.y;
+    tD.addScaledVector(tB, 1); toScreen(tD, projOut); const fx_ = projOut.x - hx, fy_ = projOut.y - hy;
+    tD.copy(tA).multiplyScalar(R0).addScaledVector(tC, 1); toScreen(tD, projOut); const rx = projOut.x - hx, ry = projOut.y - hy;
+    const det = fx_ * ry - fy_ * rx;
+    let a, b;
+    if (Math.abs(det) < 1e-6) { a = -dy; b = dx; }           // degenerate view: fall back
+    else {
+      const sx = -dx, sy = -dy;                               // throw = opposite of drag
+      a = (sx * ry - sy * rx) / det;
+      b = (fx_ * sy - fy_ * sx) / det;
+    }
+    tD.copy(tB).multiplyScalar(a).addScaledVector(tC, b).normalize();
+    out[0] = tD.x; out[1] = tD.y; out[2] = tD.z;
+    return out;
+  }
+
+  const raycaster = new THREE.Raycaster();
+  const planetSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), C.R);
+  const ndc = new THREE.Vector2();
+  /** The surface point under screen pixel (x, y), as a unit vector in `out`; false if the sky. */
+  function pickSurface(x, y, out) {
+    ndc.set(x / viewW * 2 - 1, -(y / viewH) * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    if (!raycaster.ray.intersectSphere(planetSphere, tA)) return false;
+    tA.normalize();
+    out[0] = tA.x; out[1] = tA.y; out[2] = tA.z;
+    return true;
+  }
+
+  // ---- Size and quality ---------------------------------------------------------------------------
+  /** Matches the drawing buffer and camera framing to the canvas size. */
+  function resize() {
+    viewW = canvas.clientWidth || window.innerWidth || 1;
+    viewH = canvas.clientHeight || window.innerHeight || 1;
+    renderer.setPixelRatio(renderDpr);
+    renderer.setSize(viewW, viewH, false);
+    // Framing: desktop values on tall screens, a closer camera on short ones.
+    const k = Math.max(0, Math.min(1, (VIEW.TALL_H - viewH) / (VIEW.TALL_H - VIEW.SHORT_H)));
+    const sh = VIEW.CAM_SHORT;
+    frame3.height = VIEW.CAM_HEIGHT + (sh.height - VIEW.CAM_HEIGHT) * k;
+    frame3.back = VIEW.CAM_BACK + (sh.back - VIEW.CAM_BACK) * k;
+    frame3.ahead = VIEW.CAM_LOOK_AHEAD + (sh.ahead - VIEW.CAM_LOOK_AHEAD) * k;
+    frame3.up = VIEW.CAM_LOOK_UP + (sh.up - VIEW.CAM_LOOK_UP) * k;
+    camera.fov = VIEW.FOV + (sh.fov - VIEW.FOV) * k;
+    camera.aspect = viewW / viewH;
+    camera.updateProjectionMatrix();
+  }
+
+  // Adaptive render scale: if frames are slow on average, render fewer pixels; if they are fast
+  // again, step back up (never above the device ratio, max 2).
+  const DPR_STEPS = [1, 1.25, 1.5, 2];   // never below 1: blur costs more than it saves
+  let qualityTimer = 0, frameMsAvg = 16;
+  function adaptQuality(dtMs) {
+    frameMsAvg = frameMsAvg * 0.95 + Math.min(200, dtMs) * 0.05;
+    qualityTimer += dtMs / 1000;
+    if (qualityTimer < VIEW.QUALITY_CHECK_EVERY) return;
+    qualityTimer = 0;
+    let i = DPR_STEPS.indexOf(renderDpr);
+    if (i < 0) i = DPR_STEPS.length - 1;
+    let next = renderDpr;
+    if (frameMsAvg > VIEW.SLOW_FRAME_MS && i > 0) next = DPR_STEPS[i - 1];
+    else if (frameMsAvg < VIEW.FAST_FRAME_MS && i < DPR_STEPS.length - 1 && DPR_STEPS[i + 1] <= DEVICE_DPR) next = DPR_STEPS[i + 1];
+    if (next !== renderDpr) {
+      renderDpr = next;
+      renderer.setPixelRatio(renderDpr);
+      renderer.setSize(viewW, viewH, false);
+    }
+  }
+
+  const api = {
+    camera,
+    cam,
+    VIEW,
+    get renderScale() { return renderDpr; },
+    get drawCalls() { return renderer.info.render.calls; },
+    get width() { return viewW; },
+    get height() { return viewH; },
+    /** The outcome of the aim path last drawn ('land' | 'orbit' | 'escape'). */
+    get aimOutcome() { return lastAim.outcome; },
+    /** The aim path last drawn, for the radar: Float32Array of xyz and its point count. */
+    path: { pos: pathPos, get count() { return pathLine.visible ? lastAim.count : 0; } },
+    /** A rock slot's trail history, for the radar. */
+    trail: (k) => rockViews[k],
+    resize,
+    adaptQuality,
+    dragToDir,
+    pickSurface,
+    toScreen,
+    spawnFx,
+    /** Starts following another player: the camera starts from their facing. */
+    follow(seat) { if (seat !== cam.seat) { cam.seat = seat; cam.init = false; } },
+    /**
+     * Draws one frame. opts: { dt, clock, followSeat, turn, aim: {u, dir, speed} | null,
+     * mySeat, showMarker, frozen }
+     */
+    draw(view, opts) {
+      const pl = view.players[opts.followSeat] || view.players[0];
+      if (pl) updateCamera(pl, opts.dt, opts.turn);
+      updatePlayers(view, opts.clock);
+      updateRocks(view, opts.frozen ? 0 : opts.dt, opts.clock);
+      updateAimPath(opts.aim, opts.clock);
+      updateFx(opts.dt, view.players[opts.mySeat], opts.showMarker);
+      if (opts.mySeat >= 0 && walkMarker.material.color.getHex() !== SEAT_HEX[opts.mySeat]) walkMarker.material.color.setHex(SEAT_HEX[opts.mySeat]);
+      renderer.render(scene, camera);
+    },
+  };
+  return api;
+}

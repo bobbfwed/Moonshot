@@ -3,3 +3,5 @@
 # third-party files are stored byte-for-byte
 vendor/* -text
 *.png binary
+# Windows batch files need Windows line endings
+*.bat text eol=crlf
