@@ -343,6 +343,14 @@ Release 0.1.00, the end of a round as one sequence:
   look. One pip per round win needed, so "who is winning and how far from the match" is read
   at a glance; the top bar shows the round and the pips during play.
 
+With 0.1.00 the owner also asked (2026-12-13):
+- (owner) The README gets screenshots and carries no status and no development notes; the
+  README of his game Factory Spaghetti is the model (a description, a picture at the top, the
+  link to play, more pictures for desktop and phone, what the game does, how to run it, the
+  licence). Pictures live in `docs/screens/`.
+- (owner) The changelog is to be kept up after 0.1.00: every release gets an entry saying what
+  a player will notice, in the form of Factory Spaghetti's (New, Better, Fixed).
+
 ## 4. Build order and status
 
 One release per push. Every commit message ends with the release it belongs to.
