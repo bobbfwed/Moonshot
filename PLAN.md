@@ -158,8 +158,36 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
 - Computer players after the change: hard beats normal 70.5%, normal beats easy 79.0% (at the
   top of the 65-80% aimed for; to watch). A player standing still lasts about 124 seconds
   against three easy ones and 61 against normal.
-- Known rough edge, to try on a real phone: holding Jump while a second finger throws lost 1
-  to 3 throws in 10 in a long scripted check, and none when run alone.
+- (Settled in 0.0.08: the scripted check that lost throws while Jump was held was at fault,
+  not the game.)
+
+### The room survives its host (0.0.08), decided while building it
+- The heir is the guest on the lowest seat; with no seated guest, the first watcher who joined.
+- A copy of the match goes to the heir every 2 seconds (7 KB with 4 seats, 15 KB with 8 on the
+  giant world; half a millisecond to pack). The world is never sent: it is rebuilt from its seed.
+- After a take-over the match's clock is set back 3 seconds ("NEW HOST" countdown) and nothing
+  moves meanwhile. Measured: a host who leaves on purpose, everyone back in under 2 seconds
+  over the internet; a host whose page dies, about 12 seconds.
+- The old host's seat is played by a computer player until he comes back; he comes back as an
+  ordinary player, not as the host. Anyone not back when the countdown ends gets a computer
+  player keeping his seat.
+- The heir takes over only when the broker says the old host's address is gone, or when the
+  page answering there cannot prove it is the room.
+- After taking over, the new host tries to claim the plain room code: often at first, then
+  every 30 seconds, giving up after 5 minutes with one notice ("New players cannot join by
+  code right now").
+- Rejoin after a reload is offered for 10 minutes and forgotten when the player leaves on
+  purpose or the room is gone.
+- The hand-over on closing a page uses the browser's "page hidden for good" event only, and is
+  best effort: a phone that does not let the messages out falls back to the 12-second path.
+- Known limits, accepted: the heir holds what a host holds (he is trusted like a host);
+  anyone who knows a room code can sit on that code once it is free, so newcomers by code
+  reach him (joining by code has always meant trusting whoever holds it), though nobody
+  already in the room follows him; a room member can slow others' return by a few seconds by
+  crowding the heir's waiting address.
+- The scripted "Jump held while another finger throws" failures of 0.0.07 were the check's
+  fault (its player had no rock left in hand), not the game's. The check is fixed.
+- Sound loudness by distance now uses the size and gravity of the world being played.
 
 ## 3. Design of what is still to be built
 
@@ -259,7 +287,11 @@ One release per push. Every commit message ends with the release it belongs to.
 | 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | 0.0.06 | done, pushed |
 | 5 | Moves and rocks: jump, catch, the special rock kinds; joystick controls | 0.0.07 | done, pushed |
 | 6 | Sound effects, settings, install as an app (done, 0.0.04); a pass on real phones (open) | 0.0.04 | mostly done |
-| 7 | The room survives its host (another player's browser takes over the match; a Rejoin button after a reload), tuning by many matches | 0.0.08 | in progress |
+| 7 | The room survives its host (another player's browser takes over the match; a Rejoin button after a reload), tuning by many matches | 0.0.08 | done, pushed |
+| 8 | Feel and feedback, from play-testing (maintainer's additions under the owner's "add what makes it more fun") | 0.0.09 | planned |
+
+Everything the owner listed is now built. What stands between this and 0.1.00 is the pass on
+real phones (step 6), which needs the owner, and fixing what it finds.
 
 ## 5. Open questions for the owner
 

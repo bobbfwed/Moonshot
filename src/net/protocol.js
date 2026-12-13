@@ -3,7 +3,10 @@
 // holding only the fields it knows, with the right types and ranges, or null. Nothing here
 // throws.
 //
-//   client -> host   hello {v, name, token, spectate}     (reliable; token only when there is one)
+//   client -> host   hello {v, name, token, spectate}     (reliable; token only when there is one: the room
+//                                                         token, src/net/roomcode.js)
+//                    knock {gid, nonce, addr}             before anything else, from a page that holds a key for
+//                                                         the room: prove you are the room (src/net/knock.js)
 //                    cmd {seq, seat, type, target | dir, power | charge | at}   one command (reliable);
 //                                                         types: walk, stop, aim, throw, jump {charge 0..1},
 //                                                         catch {at: the host step the press was at, by
@@ -25,15 +28,33 @@
 //                    kick {i}                             removes the person on seat i
 //                    start {}                             starts the match (when allowed)
 //                    toLobby {}                           ends the match: everyone back to the lobby
-//   host -> client   welcome {v, ok, you, lobby, rules, started, chat, away, owner}
-//                      or {v, ok: false, why}  (why: 'full', 'version', 'kicked')
-//                    lobby {you, seats, cfg, botsFill, started, can, why, watchers, owner}
+//   host -> client   proof {mac} / not-room {}            the answer to a knock (src/net/knock.js)
+//                    welcome {v, ok, you, lobby, rules, started, chat, away, owner, gid, key}   gid, key: your
+//                                                         link key in this room (keep it; knock with it)
+//                      or {v, ok: false, why}  (why: 'full', 'version', 'kicked'; 'not-host' from an heir
+//                                               who has not taken the room over: try elsewhere)
+//                    lobby {you, seats, cfg, botsFill, started, can, why, watchers, owner, gen, heir,
+//                           next, heirYou}       gen: the room's generation (how many times its host
+//                                                changed); heir: the seat of the guest who takes over
+//                                                if the host goes (-1: none, or a watcher); next: the
+//                                                heir's own address, where the room goes then ('': none;
+//                                                the only address a guest ever tries besides his host's);
+//                                                heirYou: it is you
 //                    start {you, rules, seats, n}         the match begins (also: a restart); n: its number
-//                    snap {k, a, at, z, s, n}             snapshot (fast lane, of match n): host step k, the
+//                    snap {k, a, at, z, s, n, w?}         snapshot (fast lane, of match n): host step k, the
 //                                                         last command number applied from you (a)
 //                                                         and the step it took effect (at), the
 //                                                         host's dropped time in ms (z), and the
-//                                                         snapshot itself (s; see src/sim/snapshot.js)
+//                                                         snapshot itself (s; see src/sim/snapshot.js);
+//                                                         w: ms until a new host's "NEW HOST" hold ends
+//                                                         (nothing moves until then; 0 or absent: none)
+//                    ckpt {ck}                            to the heir only: everything a new host needs
+//                                                         (src/net/checkpoint.js); never shown or logged
+//                    handover {gen, addr}                 the room moves to `addr` as generation `gen`: the
+//                                                         host is leaving on purpose (the heir takes over at
+//                                                         once), or a host left alone found his heir hosting;
+//                                                         taken only for the current generation + 1 and the
+//                                                         next address the host announced
 //                    ev {k, e}                            the events of step k (reliable)
 //                    pong {c, h, z}                       answer to ping: your time c, host time h ms
 //                    chat {line}                          one chat line (a person's, or the room's own)
@@ -51,13 +72,23 @@ import {
   LEVEL_IDS, DEFAULT_LEVEL, DEFAULT_RULES, ROCK_KINDS,
 } from '../sim/index.js';
 import { CHAT_RAW_MAX } from './chat.js';
+import { GID_RE, KEY_RE, NONCE_RE, MAC_RE } from './knock.js';
 
 /**
  * Bumped whenever a message changes shape; host and client must match. 2: lobby, chat, tokens.
  * 3: worlds, modes, teams, levels, 8 seats; snapshot version 2. 4 (0.0.07): jump, catch and swap
- * commands, their events, rock kinds, the special-rocks setting; snapshot version 3.
+ * commands, their events, rock kinds, the special-rocks setting; snapshot version 3. 6 (0.0.08):
+ * the room outlives its host: the generation, the heir and his address, checkpoints, the hand-over,
+ * the hold, room tokens in the hello. 7 (0.0.08): the link key in the welcome (gid, key), the knock and
+ * its answers (proof, not-room). 5 and 6 were versions of 0.0.08 never published.
  */
-export const PROTOCOL = 4;
+export const PROTOCOL = 7;
+/** The highest generation a message may carry (a counter, not a limit on hand-overs). */
+export const GEN_MAX = 1e6;
+/** Longest address (a PeerJS id or a channel name; see src/net/transports.js). */
+const ADDR_RE = /^moonshot-v1-[A-Za-z0-9_-]{1,64}$/;
+/** The longest "NEW HOST" hold a snapshot may announce (ms). */
+const HOLD_MAX_MS = 60000;
 /** Longest player name in a message (names are cleaned to 14 characters; see src/net/chat.js). */
 export const NAME_MAX = 16;
 /** Player colours to choose from (src/render/render.js PALETTE_CSS). */
@@ -111,11 +142,14 @@ export const hello = ({ name = '', spectate = false, token = '' } = {}) => {
   if (token) m.token = String(token).slice(0, TOKEN_MAX);
   return m;
 };
-export const welcome = ({ you, lobby, rules, started, chat = [], away = false, owner = false }) => ({ t: 'welcome', v: PROTOCOL, ok: true, you, lobby, rules, started, chat, away, owner });
+export const welcome = ({ you, lobby, rules, started, chat = [], away = false, owner = false, gid = '', key = '' }) => ({ t: 'welcome', v: PROTOCOL, ok: true, you, lobby, rules, started, chat, away, owner, gid, key });
+export const knockMsg = (gid, nonce, addr) => ({ t: 'knock', gid, nonce, addr });
 export const refuse = (why) => ({ t: 'welcome', v: PROTOCOL, ok: false, why });
-export const lobbyMsg = (lobby, you, owner = false) => ({ t: 'lobby', you, owner, ...lobby });
+export const lobbyMsg = (lobby, you, owner = false, heirYou = false) => ({ t: 'lobby', you, owner, heirYou, ...lobby });
 export const startMsg = ({ you, rules, seats, n = 0 }) => ({ t: 'start', you, rules, seats, n });
-export const snapMsg = (k, a, at, z, s, n = 0) => ({ t: 'snap', k, a, at, z, s, n });
+export const snapMsg = (k, a, at, z, s, n = 0, w = 0) => (w > 0 ? { t: 'snap', k, a, at, z, s, n, w: Math.ceil(w) } : { t: 'snap', k, a, at, z, s, n });
+export const ckptMsg = (ck) => ({ t: 'ckpt', ck });
+export const handoverMsg = (gen, addr) => ({ t: 'handover', gen, addr });
 export const evMsg = (k, e) => ({ t: 'ev', k, e });
 export const ping = (c) => ({ t: 'ping', c });
 export const pong = (c, h, z) => ({ t: 'pong', c, h, z });
@@ -181,6 +215,7 @@ function fromClient(m) {
       }
       return h;
     }
+    case 'knock': return typeof m.gid === 'string' && GID_RE.test(m.gid) && typeof m.nonce === 'string' && NONCE_RE.test(m.nonce) && typeof m.addr === 'string' && ADDR_RE.test(m.addr) ? { t: 'knock', gid: m.gid, nonce: m.nonce, addr: m.addr } : null;
     case 'cmd': return checkCommand(m);
     case 'ping': return isNum(m.c, -1e15, 1e15) ? { t: 'ping', c: m.c } : null;
     case 'bye': return { t: 'bye' };
@@ -263,12 +298,15 @@ function fromHost(m) {
       if (!isInt(m.you, -1, LOBBY_SEATS_MAX - 1) || !lobby) return null;
       const chat = [];
       if (Array.isArray(m.chat)) for (const l of m.chat.slice(-CHAT_LINES_MAX)) { const c = checkChatLine(l); if (c) chat.push(c); }
-      return { t: 'welcome', v: m.v, ok: true, you: m.you, lobby, rules: makeRules(m.rules), started: m.started === true, chat, away: m.away === true, owner: m.owner === true };
+      // The link key: this player's public id and secret key in this room (only on his own link).
+      const gid = typeof m.gid === 'string' && GID_RE.test(m.gid) ? m.gid : '';
+      const key = gid && typeof m.key === 'string' && KEY_RE.test(m.key) ? m.key : '';
+      return { t: 'welcome', v: m.v, ok: true, you: m.you, lobby, rules: makeRules(m.rules), started: m.started === true, chat, away: m.away === true, owner: m.owner === true, gid: key ? gid : '', key };
     }
     case 'lobby': {
       const lobby = checkLobby(m);
       if (!lobby || !isInt(m.you, -1, LOBBY_SEATS_MAX - 1)) return null;
-      return { t: 'lobby', you: m.you, owner: m.owner === true, ...lobby };
+      return { t: 'lobby', you: m.you, owner: m.owner === true, heirYou: m.heirYou === true, ...lobby };
     }
     case 'chat': {
       const line = checkChatLine(m.line);
@@ -283,8 +321,14 @@ function fromHost(m) {
       if (!isInt(m.k, 0, 2 ** 40) || !isInt(m.a, 0, MAX_SEQ) || !isInt(m.at, -1, 2 ** 40) || !isNum(m.z, 0, 1e12)) return null;
       const s = decodeSnapshot(m.s);
       if (!s || s[1] !== m.k) return null;
-      return { t: 'snap', k: m.k, a: m.a, at: m.at, z: m.z, s, n: isInt(m.n, 0, MAX_SEQ) ? m.n : 0 };
+      return { t: 'snap', k: m.k, a: m.a, at: m.at, z: m.z, s, n: isInt(m.n, 0, MAX_SEQ) ? m.n : 0, w: isInt(m.w, 0, HOLD_MAX_MS) ? m.w : 0 };
     }
+    // A checkpoint is only kept on arrival; it is checked field by field when it is used (a new
+    // host is built from it by HostSession.fromCheckpoint, which refuses anything malformed).
+    case 'ckpt': return isObj(m.ck) && isInt(m.ck.gen, 0, GEN_MAX - 1) ? { t: 'ckpt', ck: m.ck } : null;
+    case 'proof': return typeof m.mac === 'string' && MAC_RE.test(m.mac) ? { t: 'proof', mac: m.mac } : null;
+    case 'not-room': return { t: 'not-room' };
+    case 'handover': return isInt(m.gen, 1, GEN_MAX) && typeof m.addr === 'string' && ADDR_RE.test(m.addr) ? { t: 'handover', gen: m.gen, addr: m.addr } : null;
     case 'ev': {
       if (!isInt(m.k, 0, 2 ** 40) || !Array.isArray(m.e) || m.e.length > MAX_EVENTS) return null;
       const e = [];
@@ -336,6 +380,9 @@ function checkLobby(l) {
     seats, cfg, botsFill: l.botsFill === true, started: l.started === true,
     can: l.can === true, why: START_WHY.includes(l.why) ? l.why : '',
     watchers: isInt(l.watchers, 0, 64) ? l.watchers : 0,
+    gen: isInt(l.gen, 0, GEN_MAX) ? l.gen : 0,
+    heir: isInt(l.heir, -1, LOBBY_SEATS_MAX - 1) ? l.heir : -1,
+    next: typeof l.next === 'string' && ADDR_RE.test(l.next) ? l.next : '',
   };
 }
 

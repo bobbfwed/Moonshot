@@ -462,6 +462,9 @@ input, textarea { -webkit-user-select: text; user-select: text; touch-action: ma
 .btn.big .ico { width: 24px; height: 24px; }
 .btn.big small { margin-left: auto; color: var(--muted); font-size: 11px; letter-spacing: 0.06em; }
 #btn-host { border-color: var(--coral); background: rgba(255, 90, 95, 0.16); }
+/* Rejoin (0.0.08): the room this page was in a moment ago, above everything else. */
+.btn.big.rejoin { border-color: var(--teal); background: rgba(46, 196, 182, 0.24); font-weight: 600; }
+.btn.big.rejoin .ico { stroke: var(--teal); }
 .join-box { display: flex; flex-direction: column; gap: 5px; }
 .join-row { display: flex; gap: 8px; }
 .code-in { flex: 1; height: 56px; text-transform: uppercase; letter-spacing: 0.4em; font-size: 22px; text-align: center; font-variant-numeric: tabular-nums; }

@@ -37,13 +37,38 @@
 // drops the missed time instead of racing through it, and counts the dropped ms in `dropped`,
 // which every snapshot and pong carries so players can keep their clocks right. Nothing here reads
 // the wall clock or sets a timer: lobby timeouts are checked in update() against `clock`.
+//
+// The room outlives its host (0.0.08). The room has a generation (`gen`: 0 as opened, one more for
+// each new host; a counter only). The host names one connected person as the heir: the guest on
+// the lowest seat, or, with no seated guest, the watcher who came first; only someone with an
+// address of his own (his PeerJS id or tab channel, `conn.remote`; see src/net/transports.js) can be
+// the heir, and that address is announced in every lobby message as the room's next one. The heir
+// gets a checkpoint (src/net/checkpoint.js) on the reliable lane at once on any lobby change,
+// about every HANDOVER.CKPT_MS during a match (or after new chat lines), and a final one when the
+// host leaves on purpose (handOver(): the final checkpoint to the heir, then 'handover' to everyone,
+// naming the next generation and the heir's address). The heir builds a new host from his last
+// checkpoint (HostSession.fromCheckpoint) and hosts at his own address; everyone else joins it with
+// his room token and gets his seat back. A match carried over waits HANDOVER.HOLD_MS first (the
+// "NEW HOST" hold): its clock is set back so nothing moves until everyone is back.
+//   const h = HostSession.fromCheckpoint(ck, { clock, lobbyAfterMs })
+//   host.handOver()                 leaving on purpose; false (and the room closes) with no heir
+//   host.moveTo(addr)               a host left alone found his heir hosting at addr (the address he
+//                                   announced last, host.lastNext): everyone still here is sent there
+//   host.checkpoint()               what the heir is sent (other players' room tokens: never show it)
+//   host.setAddresses([...])        the addresses this host holds now (its own id, the code once claimed):
+//                                   a knock is answered with a proof only for one of these
+// The knock (src/net/knock.js): every player welcomed gets a link key (gid, key) on his own link; the
+// host keeps them all (KEYS_MAX) and they travel in the checkpoint. A page coming back knocks first
+// and is told nothing unless this host can prove it is the room.
 import { C, createMatch, step, setSeatKind, snapshot, makeRules, modeOf, WORLD_INFO, isWorldId, DEFAULT_LEVEL, isLevel } from '../sim/index.js';
 import {
-  PROTOCOL, PALETTE_SIZE, RANDOM_WORLD, checkFromClient, welcome, refuse, lobbyMsg, startMsg, snapMsg, evMsg, pong, bye, chatMsg, nope,
-  awayMsg,
+  PROTOCOL, PALETTE_SIZE, RANDOM_WORLD, GEN_MAX, checkFromClient, welcome, refuse, lobbyMsg, startMsg, snapMsg, evMsg, pong, bye, chatMsg, nope,
+  awayMsg, ckptMsg, handoverMsg,
 } from './protocol.js';
 import { cleanName, cleanChatText, defaultName, ChatRateLimit, CHAT_KEEP } from './chat.js';
 import { Emitter } from './emitter.js';
+import { CKPT_VERSION, packState, cleanCheckpoint } from './checkpoint.js';
+import { answerKnock, randomHex } from './knock.js';
 
 export const TICK_MS = 1000 / C.TICK_HZ;
 /** Steps between snapshots: 8 steps at 120 Hz is 15 a second. */
@@ -64,6 +89,16 @@ export const LOBBY = Object.freeze({
   // same token: the person's page noticed its link had died and came back before the host noticed.
   // (Players ping several times a second, so a live connection is never this quiet.)
   STALE_MS: 3000,
+});
+
+/** The most link keys a host keeps (the oldest go first). */
+const KEYS_MAX = 64;
+
+/** Handing the room over (ms). */
+export const HANDOVER = Object.freeze({
+  CKPT_MS: 2000,          // a checkpoint to the heir this often during a match (and at once on a lobby change)
+  HOLD_MS: 3000,          // a match carried over by a new host stands still this long ("NEW HOST")
+  HOLD_SNAP_MS: 100,      // snapshots during the hold (no steps run, so none would go otherwise)
 });
 
 /** A seat with nobody on it. A seat keeps its team and its computer player's level whoever sits there. */
@@ -91,10 +126,15 @@ export class HostSession extends Emitter {
    * @param {number} [o.lobbyAfterMs=0] after a match ends, everyone goes back to the lobby this
    *   long later (0: never by itself; solo play offers "again" instead)
    * @param {string} [o.level]       every seat's computer player level to start with (default normal)
+   * @param {number} [o.gen=0]       the room's generation (see the top of this file)
    */
-  constructor({ clock, seats = 4, seed = 1, rules = null, botsFill = true, lobbyAfterMs = 0, level = DEFAULT_LEVEL }) {
+  constructor({ clock, seats = 4, seed = 1, rules = null, botsFill = true, lobbyAfterMs = 0, level = DEFAULT_LEVEL, gen = 0 }) {
     super();
     this.clock = clock;
+    /** The room's generation: how many times its host has changed. */
+    this.gen = Math.max(0, Math.min(GEN_MAX, Math.floor(gen) || 0));
+    /** The next address this host announced last (its heir's), '' if none yet: kept after the heir goes. */
+    this.lastNext = '';
     this.seed = seed >>> 0;
     this.rules = makeRules(rules);
     /** The world chosen in the lobby: a world id, or RANDOM_WORLD (picked at the start). */
@@ -124,7 +164,42 @@ export class HostSession extends Emitter {
     /** The last CHAT_KEEP chat lines, oldest first. */
     this.chat = [];
     this._chatId = 0;
-    this.stats = { steps: 0, snaps: 0, bad: 0, refusedCmds: 0, refused: 0, errors: 0 };
+    this.stats = { steps: 0, snaps: 0, bad: 0, refusedCmds: 0, refused: 0, errors: 0, ckpts: 0, ckptBytes: 0, ckptMaxBytes: 0 };
+    this._joinNo = 0;
+    /** The heir (a peer), as of the last lobby; the one the last checkpoint went to; chat it has. */
+    this._heir = null;
+    this._ckHeir = null;
+    this._ckChat = 0;
+    this._ckAt = -1e12;
+    this._ckDirty = false;
+    /** During a new host's hold: the step the match stands at until host time reaches it; else -1. */
+    this._holdTick = -1;
+    this._holdSnapAt = -1e12;
+    /** Link keys given out: gid -> { key, token }, and token -> gid (a player keeps his key in this room). */
+    this.keys = new Map();
+    this._gidOf = new Map();
+    /** The addresses this host holds now (set by the page: its own id, the code once claimed). */
+    this.addresses = [];
+  }
+
+  /** The addresses this host holds now: only a knock that dialled one of them is answered with a proof. */
+  setAddresses(list) {
+    this.addresses = Array.isArray(list) ? list.filter((a) => typeof a === 'string' && a) : [];
+  }
+
+  /** This player's link key (the same again for the same room token), made on his first welcome. */
+  _linkKey(token) {
+    const known = token ? this._gidOf.get(token) : null;
+    if (known && this.keys.has(known)) return { gid: known, key: this.keys.get(known).key };
+    const gid = randomHex(8), key = randomHex(16);
+    this.keys.set(gid, { key, token: token || '' });
+    if (token) this._gidOf.set(token, gid);
+    while (this.keys.size > KEYS_MAX) {
+      const [old, e] = this.keys.entries().next().value;
+      this.keys.delete(old);
+      if (e.token && this._gidOf.get(e.token) === old) this._gidOf.delete(e.token);
+    }
+    return { gid, key };
   }
 
   /** The host's time in ms: the match's simulation time (see the top of this file). */
@@ -140,7 +215,9 @@ export class HostSession extends Emitter {
   accept(conn, { owner = false } = {}) {
     const now = this.clock();
     const peer = { conn, seat: -1, name: '', token: '', spectate: false, helloed: false, owner: !!owner, ack: 0, ackTick: -1, lastSeq: 0,
-      tokens: CMD_BURST, tokenT: now, msgTokens: MSG_BURST, msgT: now, chatRate: new ChatRateLimit(), lastHeard: now };
+      tokens: CMD_BURST, tokenT: now, msgTokens: MSG_BURST, msgT: now, chatRate: new ChatRateLimit(), lastHeard: now, joinNo: ++this._joinNo,
+      // The player's own address (his PeerJS id, or his tab's channel): announced if he is the heir.
+      addr: typeof conn.remote === 'string' && /^moonshot-v1-[A-Za-z0-9_-]{1,64}$/.test(conn.remote) ? conn.remote : '' };
     this.peers.set(conn, peer);
     conn.onmessage = (m) => this._onMessage(peer, m);
     conn.onclose = () => this._onClose(peer, 'lost');
@@ -178,11 +255,29 @@ export class HostSession extends Emitter {
     return '';
   }
 
+  /**
+   * The heir: the connected guest on the lowest seat; with no seated guest, the watcher who came
+   * first; null when there is nobody. Only someone with an address of his own can be the heir (the
+   * room goes there if the host goes).
+   */
+  _heirPeer() {
+    let best = null, bestKey = Infinity;
+    for (const p of this.peers.values()) {
+      if (!p.helloed || p.owner || !p.conn.open || !p.addr) continue;
+      const seated = p.seat >= 0 && this.seats[p.seat] && this.seats[p.seat].peer === p;
+      const key = seated ? p.seat : 1000 + p.joinNo;
+      if (key < bestKey) { bestKey = key; best = p; }
+    }
+    return best;
+  }
+
   /** What the lobby shows: who sits where, the settings, and whether the match can start. */
   lobby() {
     const why = this.startWhy();
     let watchers = 0;
     for (const p of this.peers.values()) if (p.helloed && p.seat < 0) watchers++;
+    const heir = this._heir = this._heirPeer();
+    if (heir) this.lastNext = heir.addr;
     return {
       seats: this.seats.map((s, i) => this._seatView(s, i)),
       cfg: {
@@ -195,6 +290,9 @@ export class HostSession extends Emitter {
       can: !why,
       why,
       watchers,
+      gen: this.gen,
+      heir: heir && heir.seat >= 0 ? heir.seat : -1,
+      next: heir ? heir.addr : '',
     };
   }
 
@@ -226,11 +324,17 @@ export class HostSession extends Emitter {
     peer.lastHeard = this.clock();
     const m = checkFromClient(raw);
     if (!m) { this.stats.bad++; return; }
-    // Before the hello only pings are answered (the fast lane may overtake the hello).
-    if (!peer.helloed && m.t !== 'hello' && m.t !== 'ping') { this.stats.refused++; return; }
+    // Before the hello only a knock and pings are answered (the fast lane may overtake the hello).
+    if (!peer.helloed && m.t !== 'hello' && m.t !== 'ping' && m.t !== 'knock') { this.stats.refused++; return; }
     try {
       switch (m.t) {
         case 'hello': this._hello(peer, m); break;
+        case 'knock':
+          // Once per link, before the hello: a proof if this host is the room at the address dialled.
+          if (peer.helloed || peer.knocked) { this.stats.refused++; break; }
+          peer.knocked = true;
+          peer.conn.send(answerKnock({ knock: m, keys: this.keys, addresses: this.addresses }));
+          break;
         case 'cmd': this._command(peer, m); break;
         case 'ping': peer.conn.sendFast(pong(m.c, this.hostTime(), this.dropped)); break;
         case 'bye': case 'leave': this._drop(peer); break;
@@ -292,8 +396,17 @@ export class HostSession extends Emitter {
     // his seat whose old connection has gone quiet (it died without the host noticing yet).
     const now = this.clock();
     const stale = (s) => s.kind === 'human' && s.peer && s.peer !== peer && !s.owner && now - s.peer.lastHeard >= LOBBY.STALE_MS;
-    const kept = peer.token && !m.spectate ? this.seats.findIndex((s) => s.token === peer.token
-      && ((!s.peer && (s.kind === 'human' || (s.kind === 'bot' && this.started))) || stale(s))) : -1;
+    const mine = (s) => s.token === peer.token && ((!s.peer && (s.kind === 'human' || (s.kind === 'bot' && this.started))) || stale(s));
+    // The owner's own player goes back to the seat marked as the owner's (a new host after a
+    // hand-over); others look first for a person's seat waiting for them, then for a computer player
+    // keeping one (tabs of one browser share a token: after a hand-over a guest still coming back
+    // goes to his own waiting seat, not to the one a computer player keeps for the old host).
+    let kept = -1;
+    if (peer.owner) kept = this.seats.findIndex((s) => s.owner && s.kind === 'human' && !s.peer);
+    if (kept < 0 && peer.token && !m.spectate) {
+      kept = this.seats.findIndex((s) => s.kind === 'human' && mine(s));
+      if (kept < 0) kept = this.seats.findIndex((s) => mine(s));
+    }
     if (kept >= 0) {
       const old = this.seats[kept].peer;
       if (old) {
@@ -314,10 +427,11 @@ export class HostSession extends Emitter {
       if (seat >= 0) this._seatPeer(peer, seat);
     }
     peer.helloed = true;
-    peer.conn.send(welcome({ you: peer.seat, lobby: this.lobby(), rules: this.rules, started: this.started, chat: this.chat, away: this.away, owner: peer.owner }));
+    const lk = this._linkKey(peer.token);
+    peer.conn.send(welcome({ you: peer.seat, lobby: this.lobby(), rules: this.rules, started: this.started, chat: this.chat, away: this.away, owner: peer.owner, gid: lk.gid, key: lk.key }));
     this._lobbyChanged();
-    if (this.started) peer.conn.sendFast(snapMsg(this.state.tick, 0, -1, this.dropped, snapshot(this.state), this.matchNo));
-    if (!peer.owner || back) this._system(back ? `${this._nameOf(peer)} is back` : peer.seat < 0 ? `${this._nameOf(peer)} joined · watching` : `${this._nameOf(peer)} joined`);
+    if (this.started) peer.conn.sendFast(snapMsg(this.state.tick, 0, -1, this.dropped, snapshot(this.state), this.matchNo, this._holdLeft()));
+    if (!peer.owner) this._system(back ? `${this._nameOf(peer)} is back` : peer.seat < 0 ? `${this._nameOf(peer)} joined · watching` : `${this._nameOf(peer)} joined`);
   }
 
   /** Puts a peer on a seat (open, a kept one, or a computer player's mid-match). */
@@ -377,6 +491,8 @@ export class HostSession extends Emitter {
   _onClose(peer, why) {
     if (!this.peers.delete(peer.conn)) return;
     if (!peer.helloed) return;
+    // (Told to the page: a host left by every guest at once may be the one whose link went.)
+    const hadHeir = !!this._heir;
     const seat = peer.seat;
     const name = this._nameOf(peer);
     const s = seat >= 0 ? this.seats[seat] : null;
@@ -395,13 +511,158 @@ export class HostSession extends Emitter {
       }
     } else if (why !== 'kicked') this._system(`${name} left`);
     this._lobbyChanged();
+    this.emit('dropped', { why, seat, heir: hadHeir });
   }
 
   /** Tells everyone (each with their own seat) and anyone listening here that the lobby changed. */
   _lobbyChanged() {
     const lobby = this.lobby();
-    for (const p of this.peers.values()) if (p.helloed) p.conn.send(lobbyMsg(lobby, p.seat, p.owner));
+    const heir = this._heir;
+    for (const p of this.peers.values()) if (p.helloed) p.conn.send(lobbyMsg(lobby, p.seat, p.owner, p === heir));
     this.emit('lobby', lobby);
+    // The heir is told at once what changed (a new heir gets everything).
+    this._sendCheckpoint();
+  }
+
+  // ---- Handing the room over ------------------------------------------------------------------------
+
+  /**
+   * Everything a new host needs to carry on (see src/net/checkpoint.js): the seats with their
+   * tokens, the settings, the chat lines after `chatAfter`, removed players' tokens, the match
+   * number, the lobby/started flags and the simulation's full state. Holds other players' tokens:
+   * only for the heir.
+   */
+  checkpoint({ chatAfter = 0, heirSeat = -1, final = false } = {}) {
+    return {
+      v: CKPT_VERSION, gen: this.gen, heirSeat, final,
+      seed: this.seed, level: this._level, botsFill: this.botsFill, seatCount: this.seatCount, worldChoice: this.worldChoice, rules: this.rules,
+      seats: this.seats.map((s) => ({ kind: s.kind, name: s.name, color: s.color, ready: !!s.ready, token: s.token || '', auto: !!s.auto, owner: !!s.owner, team: s.team, level: s.level })),
+      banned: [...this._banned],
+      // Every link key given out, so the heir can prove himself to everyone who comes back.
+      keys: [...this.keys].map(([gid, e]) => [gid, e.key, e.token]),
+      chat: this.chat.filter((l) => l.id > chatAfter),
+      chatId: this._chatId,
+      started: this.started,
+      matchNo: this.matchNo || 0,
+      endIn: this.started && this._matchEndAt >= 0 ? Math.max(0, this.lobbyAfterMs - (this.clock() - this._matchEndAt)) : -1,
+      state: this.started && this.state ? packState(this.state) : null,
+    };
+  }
+
+  /** A checkpoint to the heir now (if there is one). `final`: the host is leaving on purpose. */
+  _sendCheckpoint(final = false) {
+    const heir = this._heir;
+    if (!heir || !heir.conn.open || !this.peers.has(heir.conn)) return false;
+    // A new heir gets the whole chat; the same heir only the lines since the last checkpoint.
+    if (heir !== this._ckHeir) { this._ckHeir = heir; this._ckChat = 0; }
+    const before = heir.conn.sent || 0;
+    heir.conn.send(ckptMsg(this.checkpoint({ chatAfter: this._ckChat, heirSeat: heir.seat, final })));
+    const bytes = (heir.conn.sent || 0) - before;
+    this._ckChat = this._chatId;
+    this._ckAt = this.clock();
+    this._ckDirty = false;
+    this.stats.ckpts++;
+    this.stats.ckptBytes = bytes;
+    this.stats.ckptMaxBytes = Math.max(this.stats.ckptMaxBytes, bytes);
+    return true;
+  }
+
+  /**
+   * The host leaves on purpose: the heir gets a final checkpoint, everyone is told where the room
+   * goes ('handover': the next generation, at the heir's address) and disconnected. With no heir the
+   * room just closes. Returns true if the room was handed over.
+   */
+  handOver() {
+    this._heir = this._heirPeer();
+    if (!this._heir) { this.close(); return false; }
+    this._sendCheckpoint(true);
+    this._moveAll(this._heir.addr);
+    this.handedOver = true;
+    return true;
+  }
+
+  /**
+   * A host left by every guest found the room going on at the next address he himself announced
+   * (his heir took over): anyone still linked to him is told to go there, and the room here ends.
+   * Refused (false) for any other address.
+   */
+  moveTo(addr) {
+    if (!addr || addr !== this.lastNext) return false;
+    this._moveAll(addr);
+    this.handedOver = true;
+    return true;
+  }
+
+  /** 'handover' (next generation, `addr`) to every guest, then each link is closed. */
+  _moveAll(addr) {
+    const msg = handoverMsg(this.gen + 1, addr);
+    for (const p of [...this.peers.values()]) {
+      if (p.owner) continue; // the host's own player goes with the page
+      if (p.helloed) p.conn.send(msg);
+      p.conn.close();
+      this.peers.delete(p.conn);
+    }
+  }
+
+  /** Ms left of a new host's hold (0 when none). */
+  _holdLeft() {
+    return this._holdTick >= 0 ? Math.max(0, this._holdTick * TICK_MS - this.hostTime()) : 0;
+  }
+
+  /**
+   * A new host carrying on from a checkpoint (see the top of this file). The heir keeps his seat
+   * and becomes the owner (his own player says hello with { owner: true }); the old host's seat is
+   * a computer player holding his token (mid-match), or in the lobby kept for him like anyone who
+   * dropped out (opened if he left on purpose); everyone else's seat waits for them. A match carried
+   * over stands still for HANDOVER.HOLD_MS; then anyone not back gets a computer player keeping his
+   * seat. Throws if the checkpoint is malformed.
+   * @param {Object} ck   the last checkpoint the heir was sent
+   * @param {Object} o    { clock, lobbyAfterMs }
+   */
+  static fromCheckpoint(ck, { clock, lobbyAfterMs = 0 } = {}) {
+    const c = cleanCheckpoint(ck);
+    const h = new HostSession({ clock, seats: c.seatCount, seed: c.seed, rules: c.rules, botsFill: c.botsFill, lobbyAfterMs, level: c.level, gen: c.gen + 1 });
+    h.worldChoice = c.worldChoice;
+    h.seatCount = c.seatCount;
+    h._banned = new Set(c.banned);
+    for (const [gid, key, token] of c.keys) { h.keys.set(gid, { key, token }); if (token) h._gidOf.set(token, gid); }
+    h.chat = c.chat.slice(-CHAT_KEEP);
+    h._chatId = Math.max(c.chatId, ...h.chat.map((l) => l.id), 0);
+    h.matchNo = c.matchNo;
+    const now = clock();
+    const heir = c.heirSeat;
+    const oldOwners = [];
+    h.seats = c.seats.map((s, i) => {
+      const seat = { ...openSeat(s.team, s.level), ...s, peer: null, dropAt: -1 };
+      if (seat.kind !== 'human') { seat.owner = false; return seat; }
+      if (i === heir) { seat.owner = true; seat.ready = true; return seat; }
+      if (seat.owner) oldOwners.push(i);
+      seat.owner = false;
+      seat.ready = false;
+      if (!c.started) seat.dropAt = now;
+      return seat;
+    });
+    if (c.started) {
+      h.started = true;
+      h.state = c.state;
+      // The old host's seat: a computer player keeping it for him (he may come back as a guest).
+      for (const i of oldOwners) {
+        setSeatKind(h.state, i, 'bot');
+        h._reseat(i, { kind: 'bot', name: h.seats[i].name, color: h.seats[i].color, token: h.seats[i].token });
+      }
+      // The match's clock is set back by the hold: no step runs until host time reaches its step.
+      h._holdTick = h.state.tick;
+      h._zero = now + HANDOVER.HOLD_MS - h.state.tick * TICK_MS;
+      h.dropped = 0;
+      h._matchEndAt = c.endIn >= 0 ? now + HANDOVER.HOLD_MS - Math.max(0, lobbyAfterMs - c.endIn) : -1;
+    } else if (c.final) {
+      for (const i of oldOwners) h._reseat(i, {});
+    }
+    // The seats as they stand at the start of the match may be fewer than the setting (no fill).
+    if (!h.started) while (h.seats.length < h.seatCount) h.seats.push(openSeat(h.seats.length % 2, h._level));
+    const name = heir >= 0 && h.seats[heir] ? h.seats[heir].name || defaultName(heir) : 'A watcher';
+    h._system(`${name} is the host now`);
+    return h;
   }
 
   // ---- Lobby requests ----------------------------------------------------------------------------
@@ -567,6 +828,7 @@ export class HostSession extends Emitter {
   }
 
   _addLine(line) {
+    this._ckDirty = true;
     line.id = ++this._chatId;
     this.chat.push(line);
     if (this.chat.length > CHAT_KEEP) this.chat.splice(0, this.chat.length - CHAT_KEEP);
@@ -638,6 +900,7 @@ export class HostSession extends Emitter {
     if (!this.started) return false;
     this.started = false;
     this.state = null;
+    this._holdTick = -1;
     this._queue.length = 0;
     this._owners.length = 0;
     this._matchEndAt = -1;
@@ -664,6 +927,7 @@ export class HostSession extends Emitter {
     this.state = createMatch({ seed, seats: this.seats.map((s) => ({ kind: s.kind === 'human' ? 'human' : 'bot', team: s.team, level: s.level })), rules: this.rules });
     // Each match has its number: a snapshot of the one before that arrives late is told apart.
     this.matchNo = (this.matchNo || 0) + 1;
+    this._holdTick = -1;
     this._zero = this.clock();
     this.dropped = 0;
     this._matchEndAt = -1;
@@ -681,7 +945,19 @@ export class HostSession extends Emitter {
 
   /** Runs the steps that are due by now (at most MAX_STEPS; any more time is dropped), and the lobby's timeouts. */
   update() {
+    // The heir hears of new chat lines, and of the match, every HANDOVER.CKPT_MS.
+    if ((this.started || this._ckDirty) && this.clock() - this._ckAt >= HANDOVER.CKPT_MS) this._sendCheckpoint();
     if (!this.started) { this._lobbyTimeouts(); return; }
+    if (this._holdTick >= 0) {
+      // A new host's hold: nothing steps until host time reaches the match's step; snapshots
+      // (saying how long is left) keep going so everyone coming back sees where things stand.
+      if (this.hostTime() < this._holdTick * TICK_MS) {
+        if (this.clock() - this._holdSnapAt >= HANDOVER.HOLD_SNAP_MS) { this._holdSnapAt = this.clock(); this._sendSnaps(); }
+        return;
+      }
+      this._holdTick = -1;
+      this._holdEnded();
+    }
     const due = Math.floor(this.hostTime() / TICK_MS);
     let n = 0;
     while (this.started && this.state.tick < due && n < MAX_STEPS) { this._tick(); n++; }
@@ -691,6 +967,20 @@ export class HostSession extends Emitter {
       if (this._matchEndAt < 0) this._matchEndAt = this.clock();
       else if (this.clock() - this._matchEndAt >= this.lobbyAfterMs) this.toLobby();
     }
+  }
+
+  /** A new host's hold is over: anyone not back yet gets a computer player keeping his seat. */
+  _holdEnded() {
+    let changed = false;
+    for (let i = 0; i < this.seats.length; i++) {
+      const s = this.seats[i];
+      if (s.kind !== 'human' || s.peer || s.owner) continue;
+      setSeatKind(this.state, i, 'bot');
+      this._reseat(i, { kind: 'bot', name: s.name, color: s.color, token: s.token });
+      this._system(`${s.name || defaultName(i)} is not back · computer plays`);
+      changed = true;
+    }
+    if (changed) this._lobbyChanged();
   }
 
   /** In the lobby: seats kept for people who dropped out open after LOBBY.GRACE_MS. */
@@ -743,9 +1033,10 @@ export class HostSession extends Emitter {
   /** A snapshot to every player, on the fast lane. */
   _sendSnaps() {
     const s = snapshot(this.state);
+    const w = this._holdLeft();
     this.stats.snaps++;
     for (const p of this.peers.values()) {
-      if (p.helloed) p.conn.sendFast(snapMsg(this.state.tick, p.ack, p.ackTick, this.dropped, s, this.matchNo));
+      if (p.helloed) p.conn.sendFast(snapMsg(this.state.tick, p.ack, p.ackTick, this.dropped, s, this.matchNo, w));
     }
   }
 

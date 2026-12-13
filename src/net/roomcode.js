@@ -1,6 +1,8 @@
 // Room codes: five capital letters, without I and O (easily mistaken for 1 and 0). A room's code
 // is what a host shares; an invite link is the game's address with ?join=CODE.
 // Ported from "Factory Spaghetti" src/net/roomCode.ts (types dropped, otherwise the same).
+// Also the room token (roomToken): what a browser's hello carries instead of its permanent token.
+import { sha256Hex } from './sha256.js';
 
 export const CODE_LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 export const CODE_LENGTH = 5;
@@ -57,4 +59,14 @@ export function codeFromLocation(search) {
 
 function decodeSafe(s) {
   try { return decodeURIComponent(s); } catch { return s; }
+}
+
+/**
+ * The token this browser shows one room (0.0.08): SHA-256 of its permanent token and the room
+ * code, as hex. A host (rightful or not) only ever learns this, which is no good in any other room;
+ * seats kept for a returning player and the removed players' list work on it. The permanent token
+ * is never sent anywhere.
+ */
+export function roomToken(token, code) {
+  return sha256Hex(`${token}:${String(code).toUpperCase()}`);
 }

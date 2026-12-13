@@ -11,7 +11,11 @@
 //   directions walks the way the camera shows (standard and giant); letting go stops within 0.5 s;
 //   the stick held while a second finger drags and throws; a tap on the planet walks only with tap
 //   to walk; Jump held while another finger throws; Catch pressed opens a window. Screenshots of
-//   each layout.
+//   each layout. Before each throw the player is given two rocks (from the ground, else from those
+//   in the air) and the page must show one in hand; a throw that is still lost prints what the page
+//   saw (pointer events, what the input module made of them, rocks in hand). Until 0.0.08 the rocks
+//   came from the ground only: after twenty throws most rocks are still circling, the hand stayed
+//   empty, the drag rightly did not throw, and the check counted a lost throw (it was the check).
 //   restart: the owner's report of 0.0.06 ("after dying, restart, and you move extremely fast"): restart
 //   from the top bar in solo play after being knocked out, while paused, twice in a row, in the
 //   countdown, in the round-end pause and after the match; a rematch after going back to the lobby;
@@ -529,9 +533,37 @@ async function movesCheck(browser, base, shot) {
   // Kept alive through the checks (invulnerability stays within what a snapshot may carry: 0-10 s), and
   // the computer player too: a stray throw that knocked him out would end the round, and nobody acts then.
   const keepAlive = '(() => { const s = __moonshot.client.seat; clearInterval(window.__keep); window.__keep = setInterval(() => { const q = __moonshot.host.state.players[s]; q.invuln = 9; for (const o of __moonshot.host.state.players) o.lives = 9; }, 400); return true; })()';
-  const arm = '(() => { const st = __moonshot.host.state, s = __moonshot.client.seat, pl = st.players[s]; for (const r of st.rocks) { if (pl.carried >= 2) break; if (r.mode === "ground") { r.mode = "held"; r.holder = s; pl.carried++; pl.hand.push(r.id); } } return pl.carried; })()';
+  // Two rocks in hand for the next throw: from the ground, or, when none lies there, from those in the
+  // air or lost (0.0.08: after twenty throws most of the twelve rocks are still circling as ring shots;
+  // taking only from the ground then left the hand empty, the drag rightly showed "no rock", and the
+  // check counted a lost throw). Then the page must show a rock in hand before the gesture starts.
+  const arm = `(() => { const st = __moonshot.host.state, s = __moonshot.client.seat, pl = st.players[s];
+    for (const mode of ['ground', 'incoming', 'flying']) for (const r of st.rocks) {
+      if (pl.carried >= 2) break;
+      if (r.mode !== mode || (mode === 'flying' && r.meteor)) continue;
+      r.mode = 'held'; r.holder = s; r.owner = -1; r.meteor = false; r.mp = null; r.timer = 0; r.seq = 0; r.armed = false; r.v[0] = 0; r.v[1] = 0; r.v[2] = 0;
+      pl.carried++; pl.hand.push(r.id);
+    }
+    return pl.carried; })()`;
+  const armed = async () => { await p.eval(arm); await p.waitFor('__moonshot.view.players[__moonshot.client.seat].carried >= 1', 3000).catch(() => {}); };
   const listenEvents = '(() => { window.__ev = { thrown: 0, jump: 0, catchOpen: 0 }; __moonshot.host.on("events", (evs) => { for (const e of evs) if (e.seat === __moonshot.client.seat && window.__ev[e.type] !== undefined) window.__ev[e.type]++; }); return true; })()';
   const ev = async (k) => (await p.eval(`window.__ev.${k}`));
+  // A trace of what the page saw (pointer events and their targets, the client's throw and what it
+  // answered, aims cancelled, the frame rate), printed only for a throw that was lost (0.0.08).
+  const TRACE = `(() => { window.__tr = []; const L = (...a) => { window.__tr.push([Math.round(performance.now()), ...a]); if (window.__tr.length > 400) window.__tr.shift(); };
+    // Each pointer event with what the input module makes of it just before: the finger it follows, whether it aims or drags, rocks in hand.
+    const I = () => { const i = __moonshot.input, c = __moonshot.client, me = c && c.view.players[c.seat]; return [i.ptr.id, i.aim.active, i.ptr.dragging, me ? me.carried : -1]; };
+    const moved = new Set();
+    for (const t of ['pointerdown', 'pointerup', 'pointercancel']) addEventListener(t, (e) => { moved.delete(e.pointerId); L(t, e.pointerId, e.target && (e.target.id || e.target.tagName), ...I()); }, true);
+    addEventListener('pointermove', (e) => { if (!moved.has(e.pointerId)) { moved.add(e.pointerId); L('pointermove', e.pointerId, ...I()); } }, true);
+    addEventListener('pointerup', (e) => L('after-up', e.pointerId, ...I()));
+    const c = __moonshot.client, thr = c.throwRock.bind(c), ca = c.cancelAim.bind(c);
+    c.throwRock = (d, sp) => { const me = c.view.players[c.seat]; const r = thr(d, sp); L('throwRock', r, me && me.carried, c.view.phase, me && me.air, me && me.knocked); return r; };
+    c.cancelAim = () => { L('cancelAim'); return ca(); };
+    __moonshot.host.on('events', (evs) => { for (const e of evs) if (e.seat === c.seat && (e.type === 'thrown' || e.type === 'jump')) L('host:' + e.type); });
+    return true; })()`;
+  const traceMark = () => p.eval('(() => { window.__tr.push(["---", Math.round(__moonshot.fps), __moonshot.input.ptr.id, __moonshot.input.aim.active]); return true; })()');
+  const traceSince = async () => JSON.parse(await p.eval('JSON.stringify(window.__tr.slice(window.__tr.map((x) => x[0]).lastIndexOf("---")))'));
   const setup = async (size, scheme, side, world, touch) => {
     await p.setSize(size[0], size[1], { touch });
     await p.goto(`${base}?name=Moves`);
@@ -541,6 +573,7 @@ async function movesCheck(browser, base, shot) {
     await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.phase === "play"', 15000);
     await p.eval(keepAlive);
     await p.eval(listenEvents);
+    await p.eval(TRACE);
     await sleep(400);
   };
   for (const [scheme, side] of [['stick', 'right'], ['stick', 'left'], ['tap', 'right'], ['tap', 'left']]) {
@@ -598,7 +631,7 @@ async function movesCheck(browser, base, shot) {
         let thrown = 0;
         const t0 = await ev('thrown');
         for (let i = 0; i < 20; i++) {
-          await p.eval(arm);
+          await armed();
           await p.touches('touchStart', [{ id: 1, x: st.x, y: st.y }]);
           await p.touches('touchMove', [{ id: 1, x: st.x, y: st.y - st.w * 0.4 }]);
           await sleep(120);
@@ -627,9 +660,11 @@ async function movesCheck(browser, base, shot) {
       let jumps = 0, throws = 0;
       const j0 = await ev('jump'), th0 = await ev('thrown');
       for (let i = 0; i < 10; i++) {
-        await p.eval(arm);
+        await armed();
         await p.eval('(() => { const pl = __moonshot.host.state.players[__moonshot.client.seat]; return !pl.air; })()');
         await p.waitFor('!__moonshot.host.state.players[__moonshot.client.seat].air && __moonshot.client.canJump()', 4000).catch(() => {});
+        const thBefore = await ev('thrown');
+        await traceMark();
         await p.touches('touchStart', [{ id: 3, x: jb.x, y: jb.y }]);
         await sleep(80);
         const ang = 0.4 + i * 0.7;
@@ -641,6 +676,7 @@ async function movesCheck(browser, base, shot) {
         // (A standing hop flies 1.7 s and lands 0.35 s before the next: room for a loaded machine.)
         await sleep(2300);
         count('jump + throw');
+        if ((await ev('thrown')) === thBefore) console.log(`INFO  moves ${tag}: throw ${i + 1} lost; the page saw: ${JSON.stringify(await traceSince())}`);
       }
       jumps = (await ev('jump')) - j0; throws = (await ev('thrown')) - th0;
       check(`moves ${tag}: Jump held while another finger throws: ${jumps} jumps, ${throws} throws of 10`, jumps >= 10 && throws >= 10);

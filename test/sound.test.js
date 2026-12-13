@@ -11,7 +11,7 @@ import {
 import { createPrefs, readPrefs, PREFS_KEY, PREF_DEFAULTS } from '../src/ui/prefs.js';
 import { createHooks, HOOKS, capPerSecond, throwShape } from '../src/audio/hooks.js';
 import { SOUNDS, SOUND_NAMES, soundLength } from '../src/audio/synth.js';
-import { C, R0, CIRCULAR_SPEED, LOST_SPEED, createView } from '../src/sim/index.js';
+import { C, R0, CIRCULAR_SPEED, LOST_SPEED, createView, getWorld } from '../src/sim/index.js';
 
 /** A storage stand-in; `broken` makes every call throw (a blocked localStorage). */
 function memStore(init = {}, broken = false) {
@@ -465,4 +465,43 @@ test('hooks: Respawn (0.0.06): a hit that takes you out for a moment is heard on
     hooks.events(evs, v, ctx);
     assert.deepEqual(audio.names(), names, evs.map((e) => e.type).join('+'));
   }
+});
+
+test('hooks (0.0.08): distances follow the world being played, not a world of radius 10', () => {
+  // The same events at the same distance in units, on worlds of radius 7, 10 and 16: the same loudness.
+  const landGain = (worldId, units) => {
+    const { audio, hooks } = rig();
+    const v = viewWith([around(0)]);
+    v.rules = { ...v.rules, world: worldId, worldSeed: 1 };
+    const R = getWorld(worldId, 1).radius;
+    hooks.events([{ type: 'landed', at: around(units / R).map((x) => x * R) }], v, ctxFor(0));
+    return audio.played[0].gain;
+  };
+  for (const units of [0.5, 3, 6]) {
+    const std = landGain('standard', units);
+    for (const id of ['pebble', 'giant']) assert.ok(Math.abs(landGain(id, units) - std) < 0.02 * std + 1e-3, `${id}, ${units} units away: ${landGain(id, units)} against ${std}`);
+  }
+  // A meteor coming down 4.8 units away on giant (radius 16) is near; with the old radius-10 sums it
+  // was 3 units, and 9.6 units on giant would have looked 6 (still near). Check both sides.
+  const meteorLevel = (worldId, units) => {
+    const r = rig();
+    const v = viewWith([around(0)]);
+    v.rules = { ...v.rules, world: worldId, worldSeed: 1 };
+    const a = units / getWorld(worldId, 1).radius;
+    v.rocks.push({ id: 0, mode: 'incoming', p: [0, 0, 0], v: [0, 0, 0], mp: around(a), timer: 4, owner: -1, holder: -1, seq: 0, meteor: false, releaseT: 0, prov: false });
+    r.hooks.frame(v, ctxFor(0));
+    return r.hooks.meteor.level;
+  };
+  assert.ok(meteorLevel('giant', 4.8) > 0.6, 'giant: 4.8 units is near');
+  assert.equal(meteorLevel('giant', 9.6), 0, 'giant: 9.6 units is far (it would have counted as 6 on a radius of 10)');
+  assert.ok(Math.abs(meteorLevel('giant', 3) - meteorLevel('standard', 3)) < 0.02, 'the same 3 units on both');
+  // A rock passing beside the listener's head on giant whooshes (the head is at giant's radius).
+  const { audio, hooks } = rig();
+  const v = viewWith([around(0)]);
+  v.rules = { ...v.rules, world: 'giant', worldSeed: 1 };
+  const W = getWorld('giant', 1);
+  const h = W.radius + C.BODY_CENTRE_HEIGHT, speed = Math.sqrt(W.mu / h);
+  v.rocks.push({ id: 0, mode: 'flying', p: [1, -speed * 0.2, h], v: [0, speed, 0], owner: 1, holder: -1, seq: 0, meteor: false, mp: null, timer: 0, releaseT: 1, prov: false });
+  hooks.frame(v, ctxFor(0));
+  assert.deepEqual(audio.names(), ['passBy'], 'a ring shot passing 1 unit from the head on giant');
 });

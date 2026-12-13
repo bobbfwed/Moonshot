@@ -36,8 +36,10 @@ import './ui/errors.js';
 import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, isModeId, isLevel, isWorldId, predictJump, makeWalker, kindOf } from './sim/index.js';
 import { HostSession } from './net/host.js';
 import { ClientSession } from './net/client.js';
-import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport } from './net/transports.js';
-import { makeRoomCode, normalizeCode, inviteLink, codeFromLocation } from './net/roomcode.js';
+import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport, roomAddress } from './net/transports.js';
+import { refuse } from './net/protocol.js';
+import { afterProbe, AFTER_PROBE, addressesToTry, attemptOutcome, heirMayTakeOver, lonelyChoice, rejoinAddresses } from './net/succession.js';
+import { makeRoomCode, normalizeCode, inviteLink, codeFromLocation, roomToken } from './net/roomcode.js';
 import { cleanName } from './net/chat.js';
 import { createScheduler } from './net/clock.js';
 import { createRenderer, SEAT_HEX, setSeatColors } from './render/render.js';
@@ -50,7 +52,7 @@ import { createSoloPanel, loadSoloChoice, markPlayed } from './ui/solo.js';
 import { createChat } from './ui/chat.js';
 import { createToasts } from './ui/toasts.js';
 import { createOverlay } from './ui/overlays.js';
-import { loadName, saveName, loadToken } from './ui/identity.js';
+import { loadName, saveName, loadToken, loadLastRoom, saveLastRoom, clearLastRoom } from './ui/identity.js';
 import { h } from './ui/dom.js';
 import { createSound } from './audio/sound.js';
 import { createHooks, capPerSecond } from './audio/hooks.js';
@@ -83,6 +85,23 @@ const ROOM = Object.freeze({
   RECONNECT_FIRST_MS: 3500, // the first try after this long: the host lets a returning player take over a
                             // seat whose old link has been quiet 3 s (LOBBY.STALE_MS in src/net/host.js)
   NO_ROOM_TRIES: 3,         // "no such room" this many times in a row: the host is gone
+  // The room outliving its host (0.0.08; see src/net/host.js):
+  FIND_HOST_MS: 20000,      // after the host left on purpose, his successor is looked for this long
+  FIND_GAP_MS: 300,         // between two looks between tabs (online, a look takes its own time)
+  FIND_EARLY_MS: 1200,      // after losing the host, the announced next address is tried this soon (the heir takes
+                            // about a second); the host's own address only after RECONNECT_FIRST_MS
+  LOCAL_LOOK_MS: 800,       // one look between tabs waits this long for an answer
+  ONLINE_LOOK_MS: 10000,    // ...and online
+  PROBE_LOCAL_MS: 1000,     // the heir, having lost the host, first checks it is really gone (its own
+  PROBE_ONLINE_MS: 8000,    // link may be what dropped): this long between tabs, and online
+  REJOIN_FOR_MS: 20000,     // Rejoin keeps looking this long (the room may be changing host just then)
+  LONELY_LOOK_MS: 20000,    // a host who lost every guest at once looks this long at the address he announced
+  CLAIM_GAP_MS: 30000,      // a new host tries to take the room's public address (its code) this often until he has it,
+  CLAIM_FIRST: [1000, 1000, 1000, 1500, 1500], // ...after these first gaps (the old host's peer is gone about a second after he leaves),
+  CLAIM_FOR_MS: 300000,     // ...and gives up after this long (someone else holds the code)
+  PROOF_MS: 4000,           // a knock not answered with a proof this soon: nobody of this room is there
+  NOT_HOST_MS: 2000,        // the heir's "not hosting yet" port closes each arrival this soon
+  NOT_HOST_MAX: 8,          // ...and keeps at most this many open
   HOST_CODE_TRIES: 3,       // fresh codes tried when the one picked is taken
   BG_TICK_MS: 50,           // a hidden host's page is stepped this often (a worker's timer)
 });
@@ -146,7 +165,7 @@ Object.defineProperty(debug, 'host', { get: () => host });
 Object.defineProperty(debug, 'client', { get: () => client });
 Object.defineProperty(debug, 'view', { get: () => (client ? client.view : null) });
 Object.defineProperty(debug, 'screen', { get: () => screen });
-Object.defineProperty(debug, 'room', { get: () => (net ? { ...net } : null) });
+Object.defineProperty(debug, 'room', { get: () => (net ? { ...net, holdsCode: !!codeRoom, port: heirPort ? heirPort.addr : '', codeAfterMs: tookOverAt >= 0 && codeAt >= 0 ? Math.round(codeAt - tookOverAt) : -1 } : null) });
 Object.defineProperty(debug, 'overlay', { get: () => overlay.shown() });
 debug.lanes = () => (client && client.conn && client.conn.lanes ? client.conn.lanes() : null);
 debug.ice = iceReport;
@@ -223,7 +242,8 @@ function canAct() {
   if (DEMO || paused || screen !== 'game' || !client || !view().ready) return false;
   if (helpOpen && !net) return false;
   const pl = me();
-  return !!pl && pl.alive && view().phase === 'play';
+  // (A new host's hold: nothing moves until it is over.)
+  return !!pl && pl.alive && view().phase === 'play' && !(view().hold > 0);
 }
 
 /** Pauses or resumes solo play: the clock everything reads stops. Never in a room. */
@@ -411,9 +431,13 @@ function setScreen(s) {
 
 /** The menu, with an error to show if there is one. */
 function showMenu(error = '') {
+  const last = loadLastRoom();
   menu = createMenu(menuRoot, {
     name: myName,
     code: JOIN_CODE,
+    rejoin: last ? last.code : '',
+    // Rejoin tries the host and next addresses the room last announced, then its code.
+    onRejoin: (name, code) => { remember(name); joinRoom(last ? last.kind : 'online', code, { addrs: rejoinAddresses({ publicAddr: roomAddress(code), host: last && last.host, next: last && last.next }), persistMs: ROOM.REJOIN_FOR_MS, key: last && last.key ? { gid: last.gid, key: last.key } : null }); },
     onHost: (name) => { remember(name); hostRoom('online'); },
     onJoin: (name, code) => { remember(name); joinRoom('online', code); },
     onSolo: (name) => { remember(name); showSoloPanel(); },
@@ -499,16 +523,7 @@ function unbindClient() {
 function bindClient(c) {
   unbindClient();
   unbind.push(
-    c.on('welcome', () => {
-      clearTimeout(welcomeTimer);
-      noRoomCount = 0;
-      overlay.hide();
-      if (chat) chat.setLines(c.chatLines);
-      setAway(c.hostAway);
-      hooks.lobbyReset(); // the room as it is now is only remembered, not announced
-      applyLobby();
-      setScreen(c.status === 'playing' ? 'game' : 'lobby');
-    }),
+    c.on('welcome', () => welcomed(c)),
     c.on('refused', ({ why }) => {
       clearTimeout(welcomeTimer);
       const kind = JOIN_ERROR_TEXT[why] ? why : 'other';
@@ -530,14 +545,35 @@ function bindClient(c) {
       else if (why === 'start') toasts.notice('Not everyone is ready', 'warn');
     }),
     c.on('away', ({ on }) => setAway(on)),
-    c.on('closed', ({ why }) => onClosed(why)),
+    c.on('closed', (info) => onClosed(info.why, info)),
   );
 }
 
-/** The lobby changed: colours, names, the lobby screen, and the checks' auto-play. */
+/** The host let this page's client in: the room as it is now (remembered, not announced). */
+function welcomed(c) {
+  clearTimeout(welcomeTimer);
+  if (c.key) roomKey = { gid: c.gid, key: c.key };
+  noRoomCount = 0;
+  overlay.hide();
+  rememberRoom();
+  if (chat) chat.setLines(c.chatLines);
+  setAway(c.hostAway);
+  hooks.lobbyReset();
+  applyLobby();
+  setScreen(c.status === 'playing' ? 'game' : 'lobby');
+}
+
+/** Keeps the room for Rejoin: its code, and the host and next addresses it announced. */
+function rememberRoom() {
+  if (net) saveLastRoom(net.code, net.kind, { host: net.hostAddr, next: client && !net.owner ? client.next : '', gid: roomKey ? roomKey.gid : '', key: roomKey ? roomKey.key : '' });
+}
+
+/** The lobby changed: colours, names, the lobby screen, the heir's port, and the checks' auto-play. */
 function applyLobby() {
   const l = client && client.lobby;
   if (!l) return;
+  if (net) { net.gen = l.gen; rememberRoom(); }
+  keepHeirPort();
   if (setSeatColors(l.seats.map((s) => s.color))) { render.recolorPlayers(); colorsKey++; }
   names = l.seats.map((s) => (s.kind === 'bot' ? (s.hold ? s.name : 'CPU') : s.kind === 'human' ? s.name : ''));
   namesKey = names.join('\n');
@@ -583,8 +619,8 @@ async function copyText(text) {
   }
 }
 
-/** Sets up the screens for a room once its client exists. */
-function enterRoom() {
+/** Sets up the screens for a room (and, with bindNow, listens to its client at once). */
+function enterRoom(bindNow = true) {
   const code = net.code;
   hooks.lobbyReset();
   lobbyUi = createLobby(lobbyRoot, {
@@ -620,7 +656,7 @@ function enterRoom() {
       feedRoot: app,
     });
   }
-  bindClient(client);
+  if (bindNow) bindClient(client);
   if (host) startBackgroundTicker();
 }
 
@@ -628,6 +664,9 @@ function enterRoom() {
 function failRoom(err, noRetry = false) {
   const kind = err && err.kind ? err.kind : 'other';
   const again = net ? { kind: net.kind, code: net.code, owner: net.owner } : null;
+  // A room that is not there is forgotten (no Rejoin for it).
+  const last = loadLastRoom();
+  if (again && kind === 'no-room' && last && last.code === again.code) clearLastRoom();
   teardownRoom();
   hooks.ui('error');
   const buttons = [];
@@ -636,6 +675,135 @@ function failRoom(err, noRetry = false) {
   }
   buttons.push({ id: 'back', label: 'BACK', primary: !buttons.length, onClick: () => { overlay.hide(); showMenu(); } });
   overlay.show({ id: 'failed', text: err && err.message ? err.message : JOIN_ERROR_TEXT.other, buttons });
+}
+
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+/** The token this browser shows this room (never the permanent one; src/net/roomcode.js). */
+const roomTok = () => roomToken(TOKEN, net ? net.code : '');
+
+// ---- The room's addresses (0.0.08) ---------------------------------------------------------------
+// A room is reached at its public address (its code) or at an address its host announced: the
+// heir's own (src/net/transports.js, src/net/host.js). Which to try, and whether to take over, is
+// decided in src/net/succession.js; this part only carries it out.
+/** Addresses made unreachable on purpose, with the error to give (checks only: __moonshot.block). */
+const blocked = new Map();
+/** Sessions being tried (not yet let in): the frame loop steps them. */
+const trials = new Set();
+/** The port this page opens as the heir (its own address); the new host's when it takes over. */
+let heirPort = null;
+/** The heir's checkpoint kept while his host's fate is unclear (see onClosed). */
+let heirCk = null;
+/** A new host's hold on the room's public address, and its claim on it. */
+let codeRoom = null, claimTimer = 0;
+/** When (performance.now) this page took the room over, and when it then got the code (checks). */
+let tookOverAt = -1, codeAt = -1;
+/**
+ * This page's link key for the room it is in ({ gid, key }, from the host's welcome; src/net/knock.js):
+ * with it, it knocks before saying anything wherever it goes back to. Kept in moonshot.lastRoom too.
+ */
+let roomKey = null;
+/** The last attempts' timings (checks: __moonshot.attempts). */
+const attemptLog = [];
+/** "Not hosting yet" links open on the heir's port now (at most NOT_HOST_MAX). */
+let notHostOpen = 0;
+
+/** A connection to the room at `addr` (a JoinError on failure). */
+function connectAddr(kind, addr, timeoutMs = 0) {
+  if (blocked.has(addr)) return Promise.reject(new JoinError(blocked.get(addr)));
+  if (kind === 'online') return joinOnline(net.code, timeoutMs ? { addr, timeoutMs } : { addr });
+  return joinLocal(net.code, { addr, timeoutMs: timeoutMs || 3000 });
+}
+
+/**
+ * One attempt at a host at `addr`: { result, session }. result is 'welcome' (session is in), a
+ * refusal's reason ('not-host', 'not-room', 'full', ...), a JoinError kind, or 'quiet' (connected,
+ * but no welcome within ROOM.WELCOME_MS). Only a welcome keeps the session. With `knock` (and a link
+ * key for the room) it knocks first and says nothing more unless the host proves it is the room
+ * (src/net/knock.js): a wrong proof, 'not-room', or none within ROOM.PROOF_MS is 'not-room'.
+ */
+async function attempt(addr, timeoutMs = 0, { knock = true } = {}) {
+  const t0 = performance.now();
+  const log = { addr, connectMs: -1, proofMs: -1, welcomeMs: -1, result: '' };
+  const done = (result, session) => { log.result = result; attemptLog.push(log); if (attemptLog.length > 30) attemptLog.shift(); return { result, session }; };
+  let conn;
+  try { conn = await connectAddr(net.kind, addr, timeoutMs); } catch (e) { return done(e && e.kind ? e.kind : 'other', null); }
+  log.connectMs = Math.round(performance.now() - t0);
+  const k = knock && roomKey ? { gid: roomKey.gid, key: roomKey.key, addr } : null;
+  const s = new ClientSession(conn, { clock: realNow, name: myName, token: roomTok(), knock: k });
+  trials.add(s);
+  const result = await new Promise((resolve) => {
+    const offs = [];
+    let t = 0, tp = 0;
+    // The first of these decides.
+    const finish = (r) => { clearTimeout(t); clearTimeout(tp); for (const off of offs) off(); resolve(r); };
+    offs.push(s.on('welcome', () => finish('welcome')), s.on('refused', ({ why }) => finish(why || 'other')), s.on('closed', () => finish('closed')),
+      s.on('proved', () => { clearTimeout(tp); log.proofMs = Math.round(performance.now() - t0); }));
+    if (s.status === 'knocking') tp = setTimeout(() => { if (s.status === 'knocking') finish('not-room'); }, ROOM.PROOF_MS);
+    t = setTimeout(() => finish('quiet'), ROOM.WELCOME_MS);
+  });
+  trials.delete(s);
+  if (result !== 'welcome') { s.close(); return done(result, null); }
+  log.welcomeMs = Math.round(performance.now() - t0);
+  return done(result, s);
+}
+
+/** A tried session the host let in becomes this page's client, at `addr`. */
+function adopt(s, addr) {
+  client = s;
+  if (net) net.hostAddr = addr;
+  bindClient(s);
+  welcomed(s);
+}
+
+/** The JoinError for an attempt's result. */
+const errorOf = (result) => new JoinError(JOIN_ERROR_TEXT[result] && result !== 'not-host' ? result : result === 'quiet' ? 'timeout' : result === 'not-host' || result === 'not-room' ? 'no-room' : 'other');
+
+/**
+ * The heir's port, kept in step with the lobby: open (at this page's own address, refusing anyone
+ * with "not hosting yet") while the host names this page the heir; closed when it is no longer.
+ */
+function keepHeirPort() {
+  if (!net || net.owner || !client) return;
+  const want = client.heirYou && client.conn && client.conn.openPort ? client.conn.addr : '';
+  if (heirPort && heirPort.addr !== want && !heirCk) { heirPort.close(); heirPort = null; }
+  if (want && !heirPort) {
+    heirPort = client.conn.openPort();
+    heirPort.setHandler(answerNotHost);
+    client.conn.onAddrLost = renewAddress;
+  }
+  // The new session has a checkpoint of its own, or is not the heir: the kept one is done with.
+  if (heirCk && (!client.heirYou || client.takeoverCheckpoint())) heirCk = null;
+}
+
+/**
+ * The heir's own address was taken by someone else while his broker link was down: he goes back to
+ * his host on a new link (a new id), so the host announces the new address. (Not as a guest leaving:
+ * the old link just ends, and his seat is kept for him as for anyone whose link dropped.)
+ */
+function renewAddress() {
+  if (!net || net.owner || !client) return;
+  const c = client;
+  unbindClient();
+  if (heirPort) { heirPort.close(); heirPort = null; }
+  heirCk = null;
+  client = null;
+  try { c.conn.close(); } catch { /* gone */ }
+  findRoomAgain({ addrs: [net.hostAddr], firstMs: 0, forMs: ROOM.RECONNECT_FOR_MS, text: 'Reconnecting...', endText: JOIN_ERROR_TEXT.lost, fresh: true });
+}
+
+/**
+ * Someone reached the heir before he hosts: "not hosting yet" to whatever he sends (a knock or a
+ * hello; he tries elsewhere and comes back). Each arrival is closed after NOT_HOST_MS whatever it
+ * sent, and at most NOT_HOST_MAX are open at once.
+ */
+function answerNotHost(c) {
+  if (notHostOpen >= ROOM.NOT_HOST_MAX) { c.close(); return; }
+  notHostOpen++;
+  let open = true;
+  const end = () => { if (!open) return; open = false; notHostOpen--; c.close(); };
+  c.onmessage = () => { if (open) c.send(refuse('not-host')); };
+  c.onclose = () => { if (open) { open = false; notHostOpen--; } };
+  setTimeout(end, ROOM.NOT_HOST_MS);
 }
 
 /** Hosts a room: the room code is registered first, then the host and this page's player. */
@@ -649,103 +817,273 @@ async function hostRoom(kind, fixedCode = null) {
   let handle = null;
   for (let tries = 1; ; tries++) {
     try {
-      handle = kind === 'online' ? await hostOnline(code, (c) => h0.accept(c)) : hostLocal(code, (c) => h0.accept(c));
+      handle = await openCode(kind, code, h0);
       break;
     } catch (e) {
       if (gen !== roomGen) return;
       if (e && e.kind === 'code-taken' && !fixedCode && tries < ROOM.HOST_CODE_TRIES) { code = makeRoomCode(); continue; }
-      net = { kind, code, owner: true };
+      net = { kind, code, owner: true, gen: 0, hostAddr: roomAddress(code) };
       failRoom(e instanceof JoinError ? e : new JoinError('other', e && e.message));
       return;
     }
   }
   if (gen !== roomGen) { handle.close(); return; }
+  net = { kind, code, owner: true, gen: 0, hostAddr: roomAddress(code) };
+  codeRoom = handle;
+  h0.setAddresses([roomAddress(code)]);
+  beHost(h0, { close: () => { if (codeRoom) { codeRoom.close(); codeRoom = null; } } });
+  enterRoom();
+}
+
+/** Opens the room's public address (its code) for `h0`. */
+function openCode(kind, code, h0) {
+  return kind === 'online' ? hostOnline(code, (c) => h0.accept(c)) : Promise.resolve(hostLocal(code, (c) => h0.accept(c)));
+}
+
+/** This page hosts the room from now on (a new room, or taking over): the host, the transports, its own player. */
+function beHost(h0, handle) {
   host = h0;
   room = handle;
-  net = { kind, code, owner: true };
   host.setAway(document.hidden);
+  host.on('dropped', onGuestDropped);
   const [a, b] = memoryPair();
   host.accept(a, { owner: true });
-  client = new ClientSession(b, { clock: realNow, name: myName, token: TOKEN });
-  enterRoom();
+  client = new ClientSession(b, { clock: realNow, name: myName, token: roomTok() });
 }
 
-/** Joins a room by its code. */
-async function joinRoom(kind, code) {
+/**
+ * Joins a room: at its public address (its code), tried once, as a newcomer; or (Rejoin, holding a
+ * link key) at `addrs` in turn, knocking at each (the addresses it last announced, then its code),
+ * and last at the code as a newcomer. Only a host that lets us in counts. `persistMs`: go on trying
+ * this long (Rejoin: the room may be changing host just then).
+ */
+async function joinRoom(kind, code, { addrs = null, persistMs = 0, key = null } = {}) {
   teardownRoom();
   const gen = ++roomGen;
-  net = { kind, code, owner: false };
+  net = { kind, code, owner: false, gen: 0, hostAddr: '' };
+  roomKey = key;
   overlay.show({ id: 'connecting', text: `Joining ${code}...`, spin: true, buttons: [{ id: 'back', label: 'BACK', onClick: () => leaveRoom() }] });
   setScreen('none');
-  let conn;
-  try {
-    conn = kind === 'online' ? await joinOnline(code) : await joinLocal(code);
-  } catch (e) {
+  enterRoom(false);
+  const list = (addrs && addrs.length && key ? addrs.map((addr) => ({ addr, knock: true })) : []).concat([{ addr: roomAddress(code), knock: false }]);
+  const until = performance.now() + persistMs;
+  let last = 'no-room';
+  for (;;) {
+    for (const { addr, knock } of list) {
+      const { result, session } = await attempt(addr, 0, { knock });
+      if (gen !== roomGen) { if (session) session.close(); return; }
+      if (result === 'welcome') { adopt(session, addr); return; }
+      if (attemptOutcome(result) === 'fail') { failRoom(errorOf(result), result === 'full'); return; }
+      last = result;
+    }
+    if (performance.now() >= until) break;
+    await pause(ROOM.FIND_GAP_MS * 3);
     if (gen !== roomGen) return;
-    failRoom(e instanceof JoinError ? e : new JoinError('other', e && e.message));
-    return;
   }
-  if (gen !== roomGen) { conn.close(); return; }
-  client = new ClientSession(conn, { clock: realNow, name: myName, token: TOKEN });
-  enterRoom();
-  welcomeTimer = setTimeout(() => {
-    if (gen === roomGen && client && client.status === 'joining') failRoom(new JoinError('timeout'));
-  }, ROOM.WELCOME_MS);
+  failRoom(errorOf(last));
 }
 
-/** The client's connection ended: why decides what the player sees. */
-function onClosed(why) {
+/**
+ * The client's connection ended: why decides what the player sees.
+ *   kicked / host (closed on purpose, nobody to take over): the room is over.
+ *   handover (the room moves to the announced next address): the heir takes over there at once;
+ *   the others join him there.
+ *   lost: the heir checks the host's address himself and takes over only if nobody is registered
+ *   there; the others try the announced next address and the host's (src/net/succession.js).
+ */
+function onClosed(why, info = {}) {
   if (!net) return;
+  const c = client;
   if (why === 'kicked') { endRoom('kicked', JOIN_ERROR_TEXT.kicked); return; }
   if (why === 'host') { endRoom('closed', JOIN_ERROR_TEXT['host-closed']); return; }
   if (net.owner) { endRoom('lost', JOIN_ERROR_TEXT.lost); return; }
-  // A guest whose link dropped: back in automatically with the same token, if the room is there.
-  reconnectUntil = performance.now() + ROOM.RECONNECT_FOR_MS;
-  noRoomCount = 0;
-  overlay.show({ id: 'reconnecting', text: 'Connection lost. Reconnecting...', spin: true, buttons: [{ id: 'leave', label: 'LEAVE', onClick: () => leaveRoom() }] });
-  if (client) { client.close(); unbindClient(); }
+  const ck = (c && c.takeoverCheckpoint()) || (heirCk ? heirCk.ck : null);
+  const myAddr = heirPort ? heirPort.addr : '';
+  const nextAddr = c ? c.next : '';
+  const hostAddr = net.hostAddr;
+  if (c) { c.close(); unbindClient(); }
   client = null;
   input.releaseAll();
-  reconnectTimer = setTimeout(reconnect, ROOM.RECONNECT_FIRST_MS);
+  if (why === 'handover') {
+    if (ck && heirPort && info.addr === heirPort.addr) { becomeHost(ck); return; }
+    dropHeirPort();
+    findRoomAgain({ addrs: [info.addr], firstMs: 0, forMs: ROOM.FIND_HOST_MS, text: 'The host left. Joining the new host...', endText: JOIN_ERROR_TEXT['host-closed'], fresh: true });
+    return;
+  }
+  if (ck && heirPort) { heirCk = { ck }; probeHost(); return; }
+  dropHeirPort();
+  const addrs = addressesToTry({ hostAddr, nextAddr, myAddr });
+  const early = addrs.length > 1 ? [addrs[0]] : null;
+  findRoomAgain({ addrs, firstMs: ROOM.RECONNECT_FIRST_MS, forMs: ROOM.RECONNECT_FOR_MS, text: 'Connection lost. Reconnecting...', endText: JOIN_ERROR_TEXT.lost, fresh: !!early, early });
 }
 
-/** One attempt to get back into the room. */
+/** Closes the heir's port (this page is not to take over), and forgets the kept checkpoint. */
+function dropHeirPort() {
+  if (heirPort) { heirPort.close(); heirPort = null; }
+  heirCk = null;
+}
+
+/** Where a lost room is being looked for: the addresses, until when, what to say when giving up. */
+let finding = { addrs: [], endText: '', fresh: false, early: null, firstAt: 0, heir: false };
+
+/**
+ * Looks for the room again at `addrs` (each try goes through them in turn): the first try after
+ * `firstMs`, then again until `forMs` have passed. `fresh`: a new host is expected, so tries close
+ * together, and "no such room" does not end it early. `early`: addresses tried already from
+ * FIND_EARLY_MS, before the others (the host's own waits RECONNECT_FIRST_MS: its host takes a
+ * returning player's seat from a quiet link only after LOBBY.STALE_MS). `heir`: this page is the
+ * heir, holding a checkpoint, and may still take over (src/net/succession.js, heirMayTakeOver).
+ */
+function findRoomAgain({ addrs, firstMs, forMs, text, endText, fresh = false, early = null, heir = false }) {
+  clearTimeout(reconnectTimer);
+  const now = performance.now();
+  reconnectUntil = now + forMs;
+  noRoomCount = 0;
+  finding = { addrs, endText, fresh, early, firstAt: now + firstMs, heir };
+  overlay.show({ id: 'reconnecting', text, spin: true, buttons: [{ id: 'leave', label: 'LEAVE', onClick: () => leaveRoom() }] });
+  reconnectTimer = setTimeout(reconnect, early ? Math.min(ROOM.FIND_EARLY_MS, firstMs) : firstMs);
+}
+
+/** One round of attempts to get back into the room (see findRoomAgain). */
 async function reconnect() {
   if (!net || net.owner) return;
   const gen = roomGen;
-  const { kind, code } = net;
-  let conn;
-  try {
-    conn = kind === 'online' ? await joinOnline(code, { timeoutMs: 10000 }) : await joinLocal(code);
-  } catch (e) {
-    if (gen !== roomGen) return;
-    if (e && e.kind === 'no-room') noRoomCount++;
-    if (noRoomCount >= ROOM.NO_ROOM_TRIES || performance.now() >= reconnectUntil) { endRoom('lost', JOIN_ERROR_TEXT.lost); return; }
-    reconnectTimer = setTimeout(reconnect, ROOM.RECONNECT_GAP_MS);
+  const { endText, fresh, heir } = finding;
+  const addrs = finding.early && performance.now() < finding.firstAt ? finding.early : finding.addrs;
+  for (const addr of addrs) {
+    const lookMs = net.kind === 'online' ? ROOM.ONLINE_LOOK_MS : fresh ? ROOM.LOCAL_LOOK_MS : 0;
+    const { result, session } = await attempt(addr, lookMs);
+    if (gen !== roomGen) { if (session) session.close(); return; }
+    if (result === 'welcome') { adopt(session, addr); return; }
+    if (attemptOutcome(result) === 'fail') { failRoom(errorOf(result), result === 'full'); return; }
+    if (heir && addr === net.hostAddr && heirMayTakeOver({ hasCheckpoint: !!heirCk, isHeir: !!heirPort, hostResult: result })) { becomeHost(heirCk.ck); return; }
+    if (result === 'no-room') noRoomCount++;
+  }
+  if ((!fresh && noRoomCount >= ROOM.NO_ROOM_TRIES) || performance.now() >= reconnectUntil) { dropHeirPort(); endRoom('lost', endText); return; }
+  reconnectTimer = setTimeout(reconnect, fresh ? ROOM.FIND_GAP_MS : ROOM.RECONNECT_GAP_MS);
+}
+
+/**
+ * This page was the heir and lost the host: it checks the host's address itself (its own link may
+ * be what dropped). Nobody registered there: it takes over. Let in: it stays a guest (keeping the
+ * checkpoint until the new session has one of its own). Anything else (no route, a timeout, no
+ * welcome): the old host may be alive, so it looks for the room as a guest, and takes over only if
+ * the host's address later reports nobody there.
+ */
+async function probeHost() {
+  const g = roomGen;
+  overlay.show({ id: 'takeover', text: 'The host is gone. Checking...', spin: true, buttons: [{ id: 'leave', label: 'LEAVE', onClick: () => leaveRoom() }] });
+  const { result, session } = await attempt(net.hostAddr, net.kind === 'online' ? ROOM.PROBE_ONLINE_MS : ROOM.PROBE_LOCAL_MS);
+  if (g !== roomGen) { if (session) session.close(); return; }
+  const d = afterProbe(result);
+  if (d === AFTER_PROBE.GUEST) { adopt(session, net.hostAddr); return; }
+  if (d === AFTER_PROBE.TAKE_OVER) { becomeHost(heirCk.ck); return; }
+  findRoomAgain({ addrs: [net.hostAddr], firstMs: ROOM.FIND_GAP_MS, forMs: ROOM.RECONNECT_FOR_MS, text: 'Connection lost. Reconnecting...', endText: JOIN_ERROR_TEXT.lost, fresh: true, heir: true });
+}
+
+/**
+ * This page carries the room on as its host, from the checkpoint (src/net/host.js,
+ * HostSession.fromCheckpoint), at its own address (the heir's port, which everyone was told); it
+ * then also takes the room's public address (its code) as soon as the broker lets it, so joining by
+ * code and Rejoin work as before.
+ */
+function becomeHost(ck) {
+  const g = roomGen;
+  const port = heirPort;
+  let h0 = null;
+  try { h0 = port ? HostSession.fromCheckpoint(ck, { clock: realNow, lobbyAfterMs: ROOM.LOBBY_AFTER_MS }) : null; } catch { h0 = null; }
+  if (!h0) {
+    // A checkpoint that cannot be used: the room ends here (it will be gone for the others too).
+    dropHeirPort();
+    endRoom('lost', JOIN_ERROR_TEXT.lost);
     return;
   }
-  if (gen !== roomGen) { conn.close(); return; }
-  client = new ClientSession(conn, { clock: realNow, name: myName, token: TOKEN });
+  heirCk = null;
+  tookOverAt = performance.now(); codeAt = -1;
+  h0.setAddresses([port.addr]);
+  port.setHandler((c) => h0.accept(c));
+  net = { kind: net.kind, code: net.code, owner: true, gen: h0.gen, hostAddr: port.addr };
+  beHost(h0, { close: () => { clearTimeout(claimTimer); if (codeRoom) { codeRoom.close(); codeRoom = null; } port.close(); if (heirPort === port) heirPort = null; } });
   bindClient(client);
-  welcomeTimer = setTimeout(() => {
-    if (gen !== roomGen || !client || client.status !== 'joining') return;
-    client.close();
-    unbindClient();
-    client = null;
-    if (performance.now() < reconnectUntil) reconnectTimer = setTimeout(reconnect, ROOM.RECONNECT_GAP_MS);
-    else endRoom('lost', JOIN_ERROR_TEXT.lost);
-  }, ROOM.WELCOME_MS);
+  startBackgroundTicker();
+  toasts.notice('You are the host now', 'good');
+  claimStart = performance.now(); claimWarned = false;
+  claimCode(g, h0, 0);
+}
+
+/** When the claim on the code began; whether players were told it could not be had. */
+let claimStart = 0, claimWarned = false;
+
+/** A new host tries to take the room's public address until he has it (it is free once the old host's page is gone). */
+async function claimCode(g, h0, tries) {
+  if (g !== roomGen || host !== h0 || codeRoom) return;
+  try {
+    const handle = await openCode(net.kind, net.code, h0);
+    if (g !== roomGen || host !== h0) { handle.close(); return; }
+    codeRoom = handle;
+    codeAt = performance.now();
+    h0.setAddresses([net.hostAddr, roomAddress(net.code)]);
+  } catch {
+    if (g !== roomGen || host !== h0) return;
+    if (tries + 1 >= ROOM.CLAIM_FIRST.length && !claimWarned) {
+      // Said once: the room goes on, but newcomers cannot find it by its code just now.
+      claimWarned = true;
+      toasts.notice('New players cannot join by code right now', 'warn');
+      h0._system('New players cannot join by code right now');
+    }
+    if (performance.now() - claimStart >= ROOM.CLAIM_FOR_MS) return;
+    claimTimer = setTimeout(() => claimCode(g, h0, tries + 1), tries < ROOM.CLAIM_FIRST.length ? ROOM.CLAIM_FIRST[tries] : ROOM.CLAIM_GAP_MS);
+  }
+}
+
+/**
+ * A guest's link to this page's host dropped. If that leaves no guest at all, this page may be the
+ * one whose link went (a phone that lost its signal), and the heir may have taken the room over: it
+ * looks at the next address it announced itself, and nowhere else. If the heir answers there as a
+ * host, it tells anyone still linked where the room went, closes its room (freeing the code) and
+ * joins as a guest (its seat is kept for it); otherwise it goes on hosting.
+ */
+let lonelyUntil = 0;
+function onGuestDropped({ why }) {
+  if (why !== 'lost' || !host || !net || !net.owner || !host.lastNext) return;
+  if ([...host.peers.values()].some((p) => p.helloed && !p.owner)) return;
+  lonelyUntil = performance.now() + ROOM.LONELY_LOOK_MS;
+  lookForSuccessor(roomGen, host, host.lastNext);
+}
+async function lookForSuccessor(g, h0, addr) {
+  if (g !== roomGen || host !== h0 || performance.now() > lonelyUntil) return;
+  // A guest came back: it was only his link.
+  if ([...h0.peers.values()].some((p) => p.helloed && !p.owner)) return;
+  const { result, session } = await attempt(addr, net.kind === 'online' ? ROOM.ONLINE_LOOK_MS : ROOM.LOCAL_LOOK_MS);
+  if (g !== roomGen || host !== h0) { if (session) session.close(); return; }
+  if (lonelyChoice({ announced: h0.lastNext, looked: addr, result }) !== 'move') {
+    setTimeout(() => lookForSuccessor(g, h0, addr), ROOM.RECONNECT_GAP_MS);
+    return;
+  }
+  // The room went on without this page: everyone still here is sent after it, then it joins as a guest.
+  h0.moveTo(addr);
+  unbindClient();
+  if (client) client.close();
+  if (room) room.close();
+  host = null; room = null; client = null;
+  stopBackgroundTicker();
+  net = { kind: net.kind, code: net.code, owner: false, gen: h0.gen + 1, hostAddr: addr };
+  toasts.notice('Another player hosts the room now', 'warn');
+  adopt(session, addr);
 }
 
 /** The room is over for this player: one sentence, and back to the menu. */
 function endRoom(id, text) {
+  clearLastRoom();
   teardownRoom();
   hooks.ui('error');
   overlay.show({ id, text, buttons: [{ id: 'back', label: 'BACK TO MENU', primary: true, onClick: () => { overlay.hide(); showMenu(); } }] });
 }
 
-/** Leaves the room on purpose, for the menu. */
+/** Leaves the room on purpose, for the menu. A host hands the room over to his heir first. */
 function leaveRoom() {
+  if (host && net && net.owner && !host.handedOver) host.handOver();
+  clearLastRoom();
   teardownRoom();
   overlay.hide();
   showMenu();
@@ -761,6 +1099,13 @@ function teardownRoom() {
   if (client) client.close();
   if (host) host.close();
   if (room) room.close();
+  clearTimeout(claimTimer);
+  if (codeRoom) { codeRoom.close(); codeRoom = null; }
+  if (heirPort) { heirPort.close(); heirPort = null; }
+  heirCk = null;
+  roomKey = null;
+  for (const s of trials) s.close();
+  trials.clear();
   client = null; host = null; room = null; net = null;
   stopBackgroundTicker();
   setAway(false);
@@ -826,6 +1171,8 @@ function onEvents(evs, v, seat) {
 
 /** Runs the network, the host and the client up to now. */
 function advance() {
+  // Sessions being tried (src/main.js, attempt) run even while this page has no client.
+  for (const s of trials) s.update();
   if (!client) return;
   if (!net) {
     // Solo: the pretend network, the host and the client on the game clock (which pauses).
@@ -1055,12 +1402,20 @@ document.addEventListener('visibilitychange', () => {
   else if (document.hidden && !DEMO && !net && client && screen === 'game' && view().phase === 'play') setPaused(true);
 });
 
-// Closing the page: a host closes the room (everyone is told at once); a guest says goodbye.
-addEventListener('pagehide', () => {
-  if (host && net) host.close();
+// Closing the page (best effort: the browser may not wait): a host hands the room over to his heir
+// (or, with nobody to take over, closes it: everyone is told at once); a guest says goodbye. The
+// room is remembered for Rejoin, as of now. Only pagehide: beforeunload also fires when the page
+// then stays (a cancelled navigation), and the room would have been handed over for nothing.
+function leavingPage() {
+  rememberRoom();
+  if (host && net && !host.handedOver) host.handOver();
+  else if (host && net) host.close();
   if (room) room.close();
   if (client) client.close();
-});
+}
+addEventListener('pagehide', leavingPage);
+// A page brought back from the browser's back-forward cache after leaving: its room is gone.
+addEventListener('pageshow', (e) => { if (e.persisted && net) { teardownRoom(); showMenu(); } });
 
 debug.restart = restart;
 debug.render = render;
@@ -1068,6 +1423,12 @@ debug.input = input;
 debug.setPaused = setPaused;
 debug.leave = () => (net ? leaveRoom() : leaveSolo());
 debug.chat = () => (chat ? { open: chat.open, unread: chat.unread, mode: chat.mode } : null);
+// For checks of the hand-over (tools/handover.mjs): make an address unreachable with a given error
+// (as a network in between would), let it through again, end this page's link as if it had died.
+debug.block = (addr, kind = 'no-route') => { blocked.set(addr, kind); return true; };
+debug.unblock = (addr) => { if (addr) blocked.delete(addr); else blocked.clear(); return true; };
+debug.attempts = () => attemptLog.slice();
+debug.cutLink = () => { const c = client && client.conn; if (c && c.drop) { c.drop(); return true; } return false; };
 
 // ---- Start -------------------------------------------------------------------------------------------
 if (SOLO_NOW) startSolo();

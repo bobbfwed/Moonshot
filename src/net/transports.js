@@ -282,6 +282,7 @@ export const JOIN_ERROR_TEXT = Object.freeze({
   kicked: 'The host removed you from the room.',
   'host-closed': 'The host closed the room.',
   lost: 'The connection to the host was lost.',
+  'not-host': 'That player is not hosting the room yet.',
   other: 'Could not connect.',
 });
 
@@ -295,19 +296,36 @@ export class JoinError extends Error {
   }
 }
 
-// ---- Same computer: BroadcastChannel ---------------------------------------------------------
+// ---- Addresses -------------------------------------------------------------------------------------
+// A room's public address is its code: `moonshot-v1-CODE` (the host's PeerJS id, or the
+// BroadcastChannel's name between tabs), held by the room's host alone. Every joiner also has an
+// address of its own, unguessable and known only to the room: its PeerJS id (`moonshot-v1-j-<hex>`,
+// which the broker keeps for it alone) or, between tabs, its own channel name. The host announces
+// its heir's address as the room's next one (src/net/host.js); the heir opens it (conn.openPort())
+// and takes the room over there if the host goes (0.0.08). No other address is ever tried.
 
-const channelName = (code) => `moonshot-v1-${String(code).toUpperCase()}`;
+/** A room's public address (its code). */
+export const roomAddress = (code) => `moonshot-v1-${String(code).toUpperCase()}`;
+/** True for a well-formed address (a room's, or a joiner's own). */
+export const isAddress = (a) => typeof a === 'string' && /^moonshot-v1-[A-Za-z0-9_-]{1,64}$/.test(a);
+
+// ---- Same computer: BroadcastChannel ---------------------------------------------------------
 
 /**
  * Hosts a game other tabs of this browser can join.
  * @param {string} code room code
  * @param {(conn: Object) => void} onConnection called for each tab that joins
- * @param {Object} [o] { heartbeat: options for src/net/heartbeat.js, or false for none }
+ * @param {Object} [o] { heartbeat: options for src/net/heartbeat.js, or false for none; addr: the
+ *   channel to listen on (default the room's public address) }
  * @returns {{close: () => void}}
  */
-export function hostLocal(code, onConnection, { heartbeat: hb = {} } = {}) {
-  const ch = new BroadcastChannel(channelName(code));
+export function hostLocal(code, onConnection, { heartbeat: hb = {}, addr = null } = {}) {
+  return listenLocal(addr || roomAddress(code), onConnection, hb);
+}
+
+/** Listens on channel `name`: each tab that opens a connection there is handed to onConnection. */
+function listenLocal(name, onConnection, hb) {
+  const ch = new BroadcastChannel(name);
   const conns = new Map();
   ch.onmessage = ({ data }) => {
     if (!data || data.to !== 'host' || typeof data.from !== 'string') return;
@@ -317,9 +335,12 @@ export function hostLocal(code, onConnection, { heartbeat: hb = {} } = {}) {
         (o) => ch.postMessage({ to: data.from, kind: 'data', body: o }),
         () => { ch.postMessage({ to: data.from, kind: 'close' }); conns.delete(data.from); },
       );
+      // The joiner's own address (its tab's channel), for the host to announce if it becomes the heir.
+      conn.remote = isAddress(data.from) ? data.from : '';
       conns.set(data.from, conn);
       ch.postMessage({ to: data.from, kind: 'accepted' });
-      onConnection(hb ? heartbeat(conn, hb) : conn);
+      const c = hb ? heartbeat(conn, hb) : conn;
+      onConnection(c);
     } else if (data.kind === 'data' && conn) {
       conn._receive(data.body);
     } else if (data.kind === 'close' && conn) {
@@ -337,13 +358,17 @@ export function hostLocal(code, onConnection, { heartbeat: hb = {} } = {}) {
 }
 
 /**
- * Joins a game hosted in another tab of this browser.
+ * Joins a game hosted in another tab of this browser: at the room's public address, or at `addr`
+ * (an address the room's host announced). The connection carries `addr` (this tab's own address)
+ * and openPort() (see makePort).
  * @returns {Promise<Object>} the connection, once the host has answered (rejects with JoinError)
  */
-export function joinLocal(code, { timeoutMs = 3000, heartbeat: hb = {} } = {}) {
+export function joinLocal(code, { timeoutMs = 3000, heartbeat: hb = {}, addr = null } = {}) {
   return new Promise((resolve, reject) => {
-    const ch = new BroadcastChannel(channelName(code));
-    const id = `tab-${Math.random().toString(36).slice(2, 10)}`;
+    const target = addr || roomAddress(code);
+    const ch = new BroadcastChannel(target);
+    const id = `moonshot-v1-L-${randomHex(6)}`;
+    let port = null;
     const conn = makeConn(
       (o) => ch.postMessage({ to: 'host', from: id, kind: 'data', body: o }),
       () => { ch.postMessage({ to: 'host', from: id, kind: 'close' }); ch.close(); },
@@ -351,12 +376,50 @@ export function joinLocal(code, { timeoutMs = 3000, heartbeat: hb = {} } = {}) {
     const timer = setTimeout(() => { ch.close(); reject(new JoinError('no-room')); }, timeoutMs);
     ch.onmessage = ({ data }) => {
       if (!data || data.to !== id) return;
-      if (data.kind === 'accepted') { clearTimeout(timer); resolve(hb ? heartbeat(conn, hb) : conn); }
-      else if (data.kind === 'data') conn._receive(data.body);
+      if (data.kind === 'accepted') {
+        clearTimeout(timer);
+        const c = hb ? heartbeat(conn, hb) : conn;
+        conn.addr = id;
+        // This tab's own address: a channel of its own, opened when the host names it the heir.
+        conn.openPort = () => port || (port = makePort(id, (onConn) => listenLocal(id, onConn, hb), () => !conn.open, () => {}));
+        resolve(c);
+      } else if (data.kind === 'data') conn._receive(data.body);
       else if (data.kind === 'close') { conn._closed(); ch.close(); }
     };
     ch.postMessage({ to: 'host', from: id, kind: 'open' });
   });
+}
+
+/**
+ * A port: this page's own address, open for incoming connections (the heir's, 0.0.08). Until a
+ * handler is set (setHandler), arrivals are closed at once; with one, each is handed to it. It
+ * stays open after the connection it came with has closed, until close().
+ * @param {string} addr
+ * @param {(onConnection) => {close}} open   starts listening (once, on the first setHandler)
+ * @param {() => boolean} connGone           true once the page's own connection has closed
+ * @param {() => void} release               frees what the address needs once nothing uses it
+ */
+function makePort(addr, open, connGone, release) {
+  let handler = null, listener = null, closed = false;
+  const port = {
+    addr,
+    get open() { return !closed; },
+    setHandler(fn) {
+      if (closed) return;
+      handler = fn || null;
+      if (!listener) listener = open((c) => { if (handler) handler(c); else { try { c.close(); } catch { /* gone */ } } });
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      handler = null;
+      if (listener) { listener.close(); listener = null; }
+      if (connGone()) release();
+    },
+    /** True while the port is kept open (its address must outlive the connection). */
+    get kept() { return !closed; },
+  };
+  return port;
 }
 
 // ---- Over the internet: WebRTC through PeerJS --------------------------------------------------
@@ -371,8 +434,10 @@ export const HOST_TIMEOUT_MS = 15000;
 const FAST_WAIT_MS = 15000;
 /** After a flushing close, the channel is ended for certain this long later. */
 const FLUSH_CLOSE_MS = 3000;
+/** A close from this end first waits this long at most for what was sent to leave. */
+const DRAIN_MS = 1000;
 
-export const hostPeerId = (code) => `${PEER_ID_PREFIX}${String(code).toUpperCase()}`;
+export const hostPeerId = (code) => roomAddress(code);
 
 /** A random id: a joiner's PeerJS id, and the pair id that ties a fast lane to its connection. */
 function randomHex(bytes = 8) {
@@ -514,19 +579,37 @@ export function iceReport() {
   return out;
 }
 
-/** Closes a PeerJS data connection, letting what was already sent arrive first (see FLUSH_CLOSE_MS). */
-function closeData(dc) {
-  try { dc.close({ flush: true }); } catch { /* already closing */ }
-  setTimeout(() => { try { dc.close(); } catch { /* already closed */ } }, FLUSH_CLOSE_MS);
+/**
+ * Closes a PeerJS data connection, letting what was already sent arrive first: it waits (at most
+ * DRAIN_MS) until nothing is left in PeerJS's buffer or the channel's, then closes with PeerJS's
+ * flush, and for certain FLUSH_CLOSE_MS later. `done` runs once the close has begun (0.0.08: a
+ * host handing the room over must not destroy his peer before the final checkpoint has left).
+ */
+function closeData(dc, done = null) {
+  const t0 = Date.now();
+  const step = () => {
+    const ch = dc.dataChannel;
+    const left = (ch && ch.readyState === 'open' ? ch.bufferedAmount || 0 : 0) + (dc.bufferSize || 0);
+    if (left > 0 && Date.now() - t0 < DRAIN_MS) { setTimeout(step, 30); return; }
+    try { dc.close({ flush: true }); } catch { /* already closing */ }
+    setTimeout(() => { try { dc.close(); } catch { /* already closed */ } }, FLUSH_CLOSE_MS);
+    if (done) done();
+  };
+  step();
 }
 
-/** A PeerJS data connection (the reliable lane) as a connection. `onGone` runs once when it ends. */
+/**
+ * A PeerJS data connection (the reliable lane) as a connection. `onGone` runs once when it ends
+ * (after a close from this end has drained). `remote` is the other side's PeerJS id: a joiner's own
+ * address, which the host announces when that joiner is the heir.
+ */
 function wrapPeerConn(dc, onGone = null) {
   let gone = false;
   const done = () => { if (!gone) { gone = true; if (onGone) onGone(); } };
   const conn = makeConn((o) => {
     try { dc.send(o); } catch { done(); conn._closed(); }
-  }, () => { closeData(dc); done(); }, PEER_MAX_MESSAGE);
+  }, () => { closeData(dc, done); }, PEER_MAX_MESSAGE);
+  conn.remote = isAddress(dc.peer) ? dc.peer : '';
   dc.on('data', (o) => conn._receive(o));
   dc.on('close', () => { done(); conn._closed(); });
   dc.on('error', () => {
@@ -570,6 +653,81 @@ export function attachFast(conn, fdc) {
 }
 
 /**
+ * Takes incoming connections on a PeerJS peer (a host's, or an heir's open port): each fast lane is
+ * paired with its connection in either order (a fast lane that arrives first waits FAST_WAIT_MS),
+ * and each connection is handed to onConnection (wrapped in the heartbeat unless hb is false).
+ * stop() closes them all (each draining first) and refuses any more.
+ */
+function servePeer(peer, onConnection, hb) {
+  let stopped = false;
+  const conns = new Set();
+  const mains = new Map(); // pair id -> connection, for fast lanes still to come
+  const fasts = new Map(); // pair id -> fast lane that came before its connection
+  const timers = new Set();
+  const later = (fn, ms) => { const t = setTimeout(() => { timers.delete(t); fn(); }, ms); timers.add(t); };
+  peer.on('connection', (dc) => {
+    if (stopped) { try { dc.close(); } catch { /* ignore */ } return; }
+    const meta = dc.metadata && typeof dc.metadata === 'object' ? dc.metadata : {};
+    const pair = typeof meta.pair === 'string' && meta.pair.length <= 64 ? meta.pair : '';
+    if (meta.lane === 'fast') {
+      // A fast lane: tie it to its connection, now or when that arrives.
+      const main = pair ? mains.get(pair) : null;
+      if (main && !main._fastTaken) { main._fastTaken = true; main._dropFast = attachFast(main, dc); return; }
+      if (!pair || fasts.has(pair) || main) { try { dc.close(); } catch { /* ignore */ } return; }
+      fasts.set(pair, dc);
+      later(() => { if (fasts.get(pair) === dc) { fasts.delete(pair); try { dc.close(); } catch { /* ignore */ } } }, FAST_WAIT_MS);
+      return;
+    }
+    dc.on('open', () => {
+      if (stopped) { try { dc.close(); } catch { /* ignore */ } return; }
+      let raw = null;
+      raw = wrapPeerConn(dc, () => {
+        conns.delete(raw);
+        if (pair && mains.get(pair) === raw) mains.delete(pair);
+        if (raw._dropFast) raw._dropFast();
+      });
+      conns.add(raw);
+      if (pair) {
+        mains.set(pair, raw);
+        const f = fasts.get(pair);
+        if (f) { fasts.delete(pair); raw._fastTaken = true; raw._dropFast = attachFast(raw, f); }
+      }
+      onConnection(hb ? heartbeat(raw, hb) : raw);
+    });
+  });
+  return {
+    get stopped() { return stopped; },
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      for (const c of [...conns]) c.close();
+      for (const f of fasts.values()) { try { f.close(); } catch { /* ignore */ } }
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
+    },
+  };
+}
+
+/**
+ * Keeps a peer's link to the broker while `wanted()`: losing it does not end the game (players
+ * already connected keep their links), but new and returning players find the peer through it.
+ */
+function keepBroker(peer, wanted) {
+  let backoff = 1000;
+  peer.on('open', () => { backoff = 1000; });
+  peer.on('disconnected', () => {
+    if (!wanted() || peer.destroyed) return;
+    const retry = () => {
+      if (!wanted() || peer.destroyed || !peer.disconnected) return;
+      try { peer.reconnect(); } catch { /* try again below */ }
+      backoff = Math.min(backoff * 2, 30000);
+      setTimeout(retry, backoff);
+    };
+    setTimeout(retry, 500);
+  });
+}
+
+/**
  * Hosts a game friends can join from anywhere with the room code.
  * @param {string} code room code, e.g. from makeRoomCode()
  * @param {(conn: Object) => void} onConnection called for each friend who joins
@@ -577,7 +735,8 @@ export function attachFast(conn, fdc) {
  * @param {Function} [o.Peer]        the PeerJS class (tests pass a stand-in); default the page's
  * @param {number} [o.timeoutMs]
  * @param {Object|false} [o.heartbeat] options for src/net/heartbeat.js, or false for none
- * @returns {Promise<{close: () => void}>} resolves once the room is registered (rejects with JoinError)
+ * @returns {Promise<{close: () => void}>} resolves once the room is registered (rejects with JoinError);
+ *   close() lets what was sent leave (at most DRAIN_MS) before the peer is destroyed, which frees the code
  */
 export function hostOnline(code, onConnection, { Peer = null, timeoutMs = HOST_TIMEOUT_MS, heartbeat: hb = {} } = {}) {
   return new Promise((resolve, reject) => {
@@ -586,99 +745,55 @@ export function hostOnline(code, onConnection, { Peer = null, timeoutMs = HOST_T
     const peer = new PeerClass(hostPeerId(code), PEER_OPTIONS);
     netDebug.host = peer;
     let ready = false, closed = false;
-    const conns = new Set();
-    const mains = new Map(); // pair id -> connection, for fast lanes still to come
-    const fasts = new Map(); // pair id -> fast lane that came before its connection
-    const timers = new Set();
-    const later = (fn, ms) => { const t = setTimeout(() => { timers.delete(t); fn(); }, ms); timers.add(t); };
     const fail = (kind, detail) => {
       if (ready || closed) return;
       closed = true;
       clearTimeout(timer);
+      server.stop();
       try { peer.destroy(); } catch { /* ignore */ }
       reject(new JoinError(kind, detail));
     };
     const timer = setTimeout(() => fail('broker-unreachable', 'timeout'), timeoutMs);
-    let backoff = 1000;
+    const server = servePeer(peer, onConnection, hb);
+    keepBroker(peer, () => ready && !closed);
     peer.on('open', () => {
       if (closed) return;
       clearTimeout(timer);
-      backoff = 1000;
       if (ready) return; // a reconnection to the broker after a drop
       ready = true;
       resolve({
         close() {
           if (closed) return;
           closed = true;
-          for (const c of [...conns]) c.close();
-          for (const f of fasts.values()) { try { f.close(); } catch { /* ignore */ } }
-          for (const t of timers) clearTimeout(t);
-          timers.clear();
-          setTimeout(() => { try { peer.destroy(); } catch { /* ignore */ } }, 0);
+          server.stop();
+          setTimeout(() => { try { peer.destroy(); } catch { /* ignore */ } }, DRAIN_MS + 100);
         },
       });
-    });
-    peer.on('connection', (dc) => {
-      if (closed) { try { dc.close(); } catch { /* ignore */ } return; }
-      const meta = dc.metadata && typeof dc.metadata === 'object' ? dc.metadata : {};
-      const pair = typeof meta.pair === 'string' && meta.pair.length <= 64 ? meta.pair : '';
-      if (meta.lane === 'fast') {
-        // A fast lane: tie it to its connection, now or when that arrives.
-        const main = pair ? mains.get(pair) : null;
-        if (main && !main._fastTaken) { main._fastTaken = true; main._dropFast = attachFast(main, dc); return; }
-        if (!pair || fasts.has(pair) || main) { try { dc.close(); } catch { /* ignore */ } return; }
-        fasts.set(pair, dc);
-        later(() => { if (fasts.get(pair) === dc) { fasts.delete(pair); try { dc.close(); } catch { /* ignore */ } } }, FAST_WAIT_MS);
-        return;
-      }
-      dc.on('open', () => {
-        if (closed) { try { dc.close(); } catch { /* ignore */ } return; }
-        let raw = null;
-        raw = wrapPeerConn(dc, () => {
-          conns.delete(raw);
-          if (pair && mains.get(pair) === raw) mains.delete(pair);
-          if (raw._dropFast) raw._dropFast();
-        });
-        conns.add(raw);
-        if (pair) {
-          mains.set(pair, raw);
-          const f = fasts.get(pair);
-          if (f) { fasts.delete(pair); raw._fastTaken = true; raw._dropFast = attachFast(raw, f); }
-        }
-        onConnection(hb ? heartbeat(raw, hb) : raw);
-      });
-    });
-    // Losing the broker does not end the game: players already connected keep their links.
-    // Reconnect so new and returning players can find the room again.
-    peer.on('disconnected', () => {
-      if (closed || peer.destroyed || !ready) return;
-      const retry = () => {
-        if (closed || peer.destroyed || !peer.disconnected) return;
-        try { peer.reconnect(); } catch { /* try again below */ }
-        backoff = Math.min(backoff * 2, 30000);
-        later(retry, backoff);
-      };
-      later(retry, 500);
     });
     peer.on('error', (e) => fail(hostErrorKind(errType(e)), errType(e)));
   });
 }
 
 /**
- * Joins a friend's game.
+ * Joins a friend's game: at the room's public address, or at `addr` (an address the room's host
+ * announced). The connection carries `addr` (this page's own PeerJS id, held for it alone by the
+ * broker) and openPort(): the heir opens it to hear players coming to him (see makePort); a peer
+ * whose port is open outlives the connection it came with.
  * @param {string} code
  * @param {Object} [o]
  * @param {Function} [o.Peer]        the PeerJS class (tests pass a stand-in); default the page's
  * @param {number} [o.timeoutMs]
  * @param {boolean} [o.fastLane=true] open the fast lane once connected
  * @param {Object|false} [o.heartbeat] options for src/net/heartbeat.js, or false for none
+ * @param {string} [o.addr]          the address to join instead of the room's public one
  * @returns {Promise<Object>} the connection to the host (rejects with JoinError)
  */
-export function joinOnline(code, { Peer = null, timeoutMs = JOIN_TIMEOUT_MS, fastLane = true, heartbeat: hb = {} } = {}) {
+export function joinOnline(code, { Peer = null, timeoutMs = JOIN_TIMEOUT_MS, fastLane = true, heartbeat: hb = {}, addr = null } = {}) {
   return new Promise((resolve, reject) => {
     let PeerClass;
     try { PeerClass = Peer || peerLibrary(); } catch (e) { reject(e); return; }
     if (fastLane) patchFastChannels();
+    const target = addr || hostPeerId(code);
     const peer = new PeerClass(`${PEER_ID_PREFIX}j-${randomHex()}`, PEER_OPTIONS);
     netDebug.join = peer;
     const pair = randomHex();
@@ -692,7 +807,7 @@ export function joinOnline(code, { Peer = null, timeoutMs = JOIN_TIMEOUT_MS, fas
       try { peer.destroy(); } catch { /* ignore */ }
       reject(new JoinError(kind, detail));
     };
-    let mainDc = null;
+    let mainDc = null, raw = null;
     // Timed out after asking for the room: if the host never answered our offer, the room is not
     // there (the broker does not always say so); if it answered, the two could not connect.
     const answered = () => { const pc = mainDc && mainDc.peerConnection; return !!(pc && pc.remoteDescription); };
@@ -700,32 +815,48 @@ export function joinOnline(code, { Peer = null, timeoutMs = JOIN_TIMEOUT_MS, fas
     peer.on('open', () => {
       if (done || asked) return;
       asked = true;
-      const dc = peer.connect(hostPeerId(code), { reliable: true, serialization: 'json', metadata: { lane: 'main', pair } });
+      const dc = peer.connect(target, { reliable: true, serialization: 'json', metadata: { lane: 'main', pair } });
       mainDc = dc;
       dc.on('open', () => {
         if (done) { try { dc.close(); } catch { /* ignore */ } return; }
         done = true;
         clearTimeout(timer);
-        let dropFast = null;
-        // Once connected the broker is no longer needed; closing the link ends the peer too.
-        const raw = wrapPeerConn(dc, () => {
+        let dropFast = null, port = null, connGone = false;
+        const destroy = () => setTimeout(() => { try { peer.destroy(); } catch { /* ignore */ } }, 0);
+        // Once connected the broker is no longer needed, unless this page opens its port (the heir):
+        // closing the link then ends the peer too.
+        raw = wrapPeerConn(dc, () => {
+          connGone = true;
           if (dropFast) dropFast();
-          setTimeout(() => { try { peer.destroy(); } catch { /* ignore */ } }, 0);
+          if (!port || !port.kept) destroy();
         });
         if (fastLane) {
           try {
-            const fdc = peer.connect(hostPeerId(code), {
+            const fdc = peer.connect(target, {
               reliable: false, serialization: 'json', label: `${FAST_LABEL}${pair}`, metadata: { lane: 'fast', pair },
             });
             if (fdc) dropFast = attachFast(raw, fdc);
           } catch { /* no fast lane: the reliable one carries everything */ }
         }
+        raw.addr = peer.id;
+        let server = null;
+        keepBroker(peer, () => !!port && port.kept);
+        raw.openPort = () => port || (port = makePort(peer.id, (onConn) => {
+          server = servePeer(peer, onConn, hb);
+          return { close: () => server.stop() };
+        }, () => connGone, () => setTimeout(() => { try { peer.destroy(); } catch { /* ignore */ } }, DRAIN_MS + 100)));
         resolve(hb ? heartbeat(raw, hb) : raw);
       });
       dc.on('error', (e) => fail(joinErrorKind(errType(e)), errType(e)));
     });
     peer.on('error', (e) => {
-      if (done) return; // after connecting, broker trouble does not matter
+      if (done) {
+        // After connecting, broker trouble does not matter, but for one case: the broker came back and
+        // says this page's id is taken (its link dropped long enough for the id to be freed and someone
+        // else to register it). Its own address is gone: the page is told (conn.onAddrLost).
+        if (errType(e) === 'unavailable-id' && raw && raw.onAddrLost) raw.onAddrLost();
+        return;
+      }
       fail(joinErrorKind(errType(e)), errType(e));
     });
   });

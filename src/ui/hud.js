@@ -476,14 +476,18 @@ export function createHud(root, on) {
     }
 
     // Countdown, then GO for a moment.
+    // A new host's hold (0.0.08) counts down the same way, under NEW HOST.
     let count = '';
-    if (view.phase === 'countdown') count = String(Math.max(1, Math.ceil(view.phaseLeft)));
-    else if (view.phase === 'play' && view.time - view.playStartTick * C.DT < 0.6) count = 'GO';
-    if (cache.count !== count) {
-      cache.count = count;
+    const held = view.hold > 0;
+    if (held) count = String(Math.max(1, Math.ceil(view.hold)));
+    else if (view.phase === 'countdown') count = String(Math.max(1, Math.ceil(view.phaseLeft)));
+    else if (view.phase === 'play' && (view.time - view.playStartTick * C.DT < 0.6 || (view.resumeT >= 0 && view.time - view.resumeT < 0.6))) count = 'GO';
+    const countKey = held ? `h${count}` : count;
+    if (cache.count !== countKey) {
+      cache.count = countKey;
       setClass(el.count, 'hidden', !count);
       setText(el.countN, count);
-      setText(el.countLabel, lifeMode ? `ROUND ${view.round}` : view.rules.teams ? 'RESPAWN · TEAMS' : 'RESPAWN');
+      setText(el.countLabel, held ? 'NEW HOST' : lifeMode ? `ROUND ${view.round}` : view.rules.teams ? 'RESPAWN · TEAMS' : 'RESPAWN');
     }
 
     // Round end panel.

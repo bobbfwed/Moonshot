@@ -21,7 +21,10 @@
 // The host's clock is estimated from ping/pong (the samples with the shortest round trips win).
 // Nothing here touches the page, the clock or timers: time comes from the `clock` passed in.
 //
-//   const client = new ClientSession(conn, { clock, name, spectate, token })
+//   const client = new ClientSession(conn, { clock, name, spectate, token, knock })
+//     knock: { gid, key, addr } this page's link key for the room and the address it dialled: it knocks
+//     first and says hello only after a right proof (src/net/knock.js); else it is refused 'not-room'
+//   client.gid / client.key              the link key the host gave (in its welcome)
 //   client.update()                       call every frame, before drawing client.view
 //   client.walk(target) / client.stop() / client.aim(dir) / client.cancelAim()
 //   client.throwRock(dir, power)          returns the command number, or 0 if it cannot throw
@@ -39,16 +42,24 @@
 //   client.setTeam(i, v)                  a seat's team (the owner any; a guest his own, not ready)
 //   client.setCfg({...}) / setSeat(i, kind) / setLevel(i, v) / evenTeams() / kick(i) / start() /
 //   toLobby()                             the owner only
+//   client.gen / client.heirYou / client.next   the room's generation; you take over if the host goes;
+//                                         the next address the host announced ('' none; see src/net/host.js)
+//   client.takeoverCheckpoint()           the last checkpoint the host sent you, if you are the heir
+//                                         and it belongs to this generation (else null); never show it
 //   client.on('welcome' | 'refused' | 'lobby' | 'start' | 'ended' | 'fx' | 'chat' | 'nope' |
 //             'away' | 'closed', fn)
 //     'ended'   the match is over and everyone is back in the lobby
-//     'closed'  {why: 'host' (the room closed) | 'kicked' | 'lost' (the connection dropped)}
+//     'closed'  {why: 'host' (the room closed) | 'kicked' | 'lost' (the connection dropped) |
+//               'handover' (the room moves; gen: the generation taking over, addr: where, as announced)}
+// A new host's hold (0.0.08): snapshots then say how long nothing moves; view.hold is the seconds
+// left (0 otherwise) and view.resumeT the host time play goes on at. Throws, jumps and catches wait.
 import {
   C, createView, applySnapshot, advanceRock, advanceRocks, walkToward, tangentInto, P_FIELDS, PF, SEQ_MOD, S_FIELDS,
   PHASE_CODES, makeRules, worldOfRules, handRadius, makeWalker, walkerFrom, walkStep, setWalkTarget, stopWalk, modeOf,
   startJump, canJumpAt, height, AIR, KIND, throwSpeed as throwSpeedOf,
 } from '../sim/index.js';
-import { checkFromHost, hello, cmdMsg, ping, bye } from './protocol.js';
+import { checkFromHost, hello, cmdMsg, ping, bye, knockMsg } from './protocol.js';
+import { randomHex, proofIsRight, GID_RE, KEY_RE } from './knock.js';
 import { cleanChatText, CHAT_KEEP } from './chat.js';
 import { Emitter } from './emitter.js';
 
@@ -93,8 +104,9 @@ export class ClientSession extends Emitter {
    * @param {string} [o.name]
    * @param {boolean} [o.spectate]  only watch, never take a seat
    * @param {string} [o.token]      this browser's identity: coming back with it gets your seat back
+   * @param {Object} [o.knock]      { gid, key, addr }: knock first, hello only after a right proof
    */
-  constructor(conn, { clock, name = '', spectate = false, token = '' } = {}) {
+  constructor(conn, { clock, name = '', spectate = false, token = '', knock = null } = {}) {
     super();
     this.conn = conn;
     this.clock = clock;
@@ -110,8 +122,13 @@ export class ClientSession extends Emitter {
     /** Round trip to the host in ms (smoothed), and the clock offset in ms (host = local + offset). */
     this.rtt = 0;
     this.offset = 0;
+    /** The room's generation, whether you are the heir, the next address announced (from the lobby). */
+    this.gen = 0;
+    this.heirYou = false;
+    this.next = '';
+    this._ck = null;
     this.view = createView();
-    Object.assign(this.view, { mySeat: -1, time: 0, phaseLeft: 0, roundLeft: 0, rules: this.rules, ready: false, handoffs: [], rtt: 0 });
+    Object.assign(this.view, { mySeat: -1, time: 0, phaseLeft: 0, roundLeft: 0, rules: this.rules, ready: false, handoffs: [], rtt: 0, hold: 0, resumeT: -1 });
     this._inbox = [];
     this._seq = 0;
     this._pending = [];       // commands the host has not applied yet: { seq, type, target, dir, hSend }
@@ -126,7 +143,29 @@ export class ClientSession extends Emitter {
     // Handled in turn with the messages already in, so a 'bye' that came just before the link
     // closed is read first (and says why).
     conn.onclose = () => this._inbox.push({ t: '~closed' });
-    conn.send(hello({ name, spectate, token }));
+    this._helloMsg = hello({ name, spectate, token });
+    this.gid = ''; this.key = '';
+    if (knock && GID_RE.test(knock.gid || '') && KEY_RE.test(knock.key || '') && knock.addr) {
+      // A page coming back: nothing is said (no hello, no token, no name) until the host proves it is the room.
+      this.status = 'knocking';
+      this._knock = { key: knock.key, addr: knock.addr, nonce: randomHex(16) };
+      conn.send(knockMsg(knock.gid, this._knock.nonce, knock.addr));
+    } else conn.send(this._helloMsg);
+  }
+
+  /** While knocking: only the proof (or a refusal) counts; a right proof is followed by the hello. */
+  _knocking(m) {
+    if (m.t === 'proof' && proofIsRight({ key: this._knock.key, nonce: this._knock.nonce, addr: this._knock.addr, mac: m.mac })) {
+      this.status = 'joining';
+      this.conn.send(this._helloMsg);
+      this.emit('proved', {});
+      return;
+    }
+    const why = m.t === 'welcome' && !m.ok ? m.why : m.t === 'proof' || m.t === 'not-room' ? 'not-room' : '';
+    if (m.t === '~closed') { this.status = 'closed'; this.emit('closed', { why: 'lost' }); return; }
+    if (!why) return; // anything else (a welcome without proof) is ignored
+    this.status = 'refused'; this.why = why;
+    this.emit('refused', { why });
   }
 
   /**
@@ -161,7 +200,10 @@ export class ClientSession extends Emitter {
     this._kinds = null;
     this._pending.length = 0;
     this._baseAck = 0;
+    this._holdW = 0;           // the newest snapshot's hold (ms left when sent), 0 for none
     this.view.ready = false;
+    this.view.hold = 0;
+    this.view.resumeT = -1;
   }
 
   // ---- Messages --------------------------------------------------------------------------
@@ -190,6 +232,9 @@ export class ClientSession extends Emitter {
 
   /** Handles one queued message from the host. */
   _handle(m) {
+    if (this.status === 'knocking') { this._knocking(m); return; }
+    // Refused (by the host, or for a knock without a right proof): nothing after that is taken.
+    if (this.status === 'refused') return;
     switch (m.t) {
       case 'welcome':
         if (!m.ok) {
@@ -200,6 +245,9 @@ export class ClientSession extends Emitter {
         this._setSeat(m.you);
         this.lobby = m.lobby;
         this.owner = m.owner;
+        if (m.key) { this.gid = m.gid; this.key = m.key; }
+        this.gen = m.lobby.gen;
+        this.next = m.lobby.next;
         this.hostAway = m.away;
         this.chatLines = [];
         for (const l of m.chat) this._addLine(l);
@@ -208,9 +256,12 @@ export class ClientSession extends Emitter {
         this.emit('welcome', m);
         break;
       case 'lobby': {
-        const { t, you, owner, ...lobby } = m;
+        const { t, you, owner, heirYou, ...lobby } = m;
         this.lobby = lobby;
         this.owner = owner;
+        this.gen = lobby.gen;
+        this.next = lobby.next;
+        this.heirYou = heirYou;
         this._setSeat(you);
         if (!lobby.started && this.status === 'playing') {
           // The match is over (or the host ended it): back in the lobby.
@@ -254,8 +305,32 @@ export class ClientSession extends Emitter {
         this.status = 'closed';
         this.emit('closed', { why: m.why === 'kicked' ? 'kicked' : 'host' });
         break;
+      case 'ckpt': {
+        // Kept only while welcomed; its chat comes in parts (the lines since the last one).
+        if (this.status !== 'lobby' && this.status !== 'playing') break;
+        const prev = this._ck;
+        const ck = m.ck;
+        if (prev && prev.gen === ck.gen && Array.isArray(ck.chat) && Array.isArray(prev.chat)) {
+          const seen = new Set(ck.chat.map((l) => l && l.id));
+          ck.chat = prev.chat.filter((l) => !seen.has(l.id)).concat(ck.chat).slice(-CHAT_KEEP);
+        }
+        this._ck = ck;
+        break;
+      }
+      case 'handover':
+        // Only from the host's link, only for the next generation, and only to the next address the
+        // host announced (a guest never goes anywhere else).
+        if (this.status === 'closed' || m.gen !== this.gen + 1 || !this.next || m.addr !== this.next) break;
+        this.status = 'closed';
+        this.emit('closed', { why: 'handover', gen: m.gen, addr: m.addr });
+        break;
       default: break;
     }
+  }
+
+  /** The checkpoint to take over from: only the heir's, and only of this generation; else null. */
+  takeoverCheckpoint() {
+    return this.heirYou && this._ck && this._ck.gen === this.gen ? this._ck : null;
   }
 
   /** Keeps a chat line (its text cleaned again here: it comes from another browser). */
@@ -385,7 +460,7 @@ export class ClientSession extends Emitter {
    */
   throwRock(dir, power) {
     const me = this.view.players[this.seat];
-    if (!me || !me.alive || me.carried <= 0 || this.view.phase !== 'play' || me.knocked || me.stunLeft > 0 || this.isRooted()) return 0;
+    if (!me || !me.alive || me.carried <= 0 || this.view.phase !== 'play' || this.view.hold > 0 || me.knocked || me.stunLeft > 0 || this.isRooted()) return 0;
     const p = Math.max(C.MIN_THROW_SPEED, Math.min(C.MAX_THROW_SPEED, power));
     const d = unit(dir);
     this._aimDir = null;
@@ -417,7 +492,7 @@ export class ClientSession extends Emitter {
    */
   canJump() {
     const me = this._me();
-    if (!me || !me.alive || this.view.phase !== 'play' || me.air || me.knocked || me.stunLeft > 0 || this.isRooted()) return false;
+    if (!me || !me.alive || this.view.phase !== 'play' || this.view.hold > 0 || me.air || me.knocked || me.stunLeft > 0 || this.isRooted()) return false;
     const wk = this._walker;
     return !wk || canJumpAt(wk, Math.round((this.view.time + this.commandDelay()) / C.DT));
   }
@@ -460,7 +535,7 @@ export class ClientSession extends Emitter {
    */
   catchPress() {
     const me = this._me();
-    if (!me || !me.alive || this.view.phase !== 'play' || me.knocked || me.stunLeft > 0) return 0;
+    if (!me || !me.alive || this.view.phase !== 'play' || this.view.hold > 0 || me.knocked || me.stunLeft > 0) return 0;
     const info = this.catchInfo(this._catchTmp || (this._catchTmp = {}));
     if (info.open || info.lockLeft > 0) return 0;
     const at = Math.max(0, Math.round(this.view.time / C.DT));
@@ -530,6 +605,7 @@ export class ClientSession extends Emitter {
     applySnapshot(this._base, m.s);
     this._baseSnap = m.s;
     this._newBase = true;
+    this._holdW = m.w || 0;
     // Commands the host has applied (or refused) are no longer predicted. The one it applied last
     // tells how long commands take to reach it.
     if (m.a > this._baseAck) {
@@ -545,7 +621,8 @@ export class ClientSession extends Emitter {
     if (!this._have) {
       // Until a pong arrives, assume the snapshot is fresh.
       // (Half the round trip measured so far, when known: the snapshot took about that long to come.)
-      if (this._offEst === null) { this.offset = t * 1000 + this.rtt / 2 - this.clock(); this._offSet = false; }
+      // During a new host's hold the host's time is behind the snapshot's by what is left of it.
+      if (this._offEst === null) { this.offset = t * 1000 - (m.w || 0) + this.rtt / 2 - this.clock(); this._offSet = false; }
       this._have = true;
     }
   }
@@ -566,7 +643,7 @@ export class ClientSession extends Emitter {
     this.view.handoffs.length = 0;
     this._fresh = false;
     this._newBase = false;
-    if (this.status !== 'closed' && this.status !== 'refused' && this.conn.open && now >= this._nextPing) {
+    if (this.status !== 'closed' && this.status !== 'refused' && this.status !== 'knocking' && this.conn.open && now >= this._nextPing) {
       this.conn.sendFast(ping(now));
       this._pingN++;
       this._nextPing = now + (this._pingN < NET.PING_FAST_COUNT ? NET.PING_FAST_MS : NET.PING_MS);
@@ -605,7 +682,8 @@ export class ClientSession extends Emitter {
   /** Brings the whole view to host time H. `rebase`: new data just arrived (see update()). */
   _frame(H, dt, rebase) {
     this.view.time = H;
-    if (!rebase) { advanceRocks(this._model, H - this._modelT, worldOfRules(this.rules)); this._modelT = H; }
+    // (During a new host's hold H is behind the snapshot: the rocks wait where they are.)
+    if (!rebase && H > this._modelT) { advanceRocks(this._model, H - this._modelT, worldOfRules(this.rules)); this._modelT = H; }
     this._updateMatch(H);
     this._updatePlayers(H, dt, rebase);
     this._updateRocks(H, dt, rebase);
@@ -616,9 +694,13 @@ export class ClientSession extends Emitter {
     const b = this._base, v = this.view;
     v.tick = b.tick; v.t = H; v.phase = b.phase; v.phaseEndTick = b.phaseEndTick; v.round = b.round;
     v.playStartTick = b.playStartTick; v.endReason = b.endReason; v.ready = true; v.sudden = b.sudden;
+    // A new host's hold: play goes on when host time reaches the snapshot's.
+    if (this._holdW > 0) { v.hold = Math.max(0, b.t - H); v.resumeT = b.t; } else v.hold = 0;
     v.winners.length = 0; for (const s of b.winners) v.winners.push(s);
     v.matchWinners.length = 0; for (const s of b.matchWinners) v.matchWinners.push(s);
-    v.phaseLeft = b.phaseEndTick >= 0 ? Math.max(0, b.phaseEndTick * C.DT - H) : 0;
+    // (During the hold the match's clocks stand still where the snapshot has them.)
+    const Hc = this._holdW > 0 ? Math.max(H, b.t) : H;
+    v.phaseLeft = b.phaseEndTick >= 0 ? Math.max(0, b.phaseEndTick * C.DT - Hc) : 0;
     const period = modeOf(this.rules).rounds ? this.rules.roundTime : this.rules.matchTime;
     v.roundLeft = b.phase === 'play' ? v.phaseLeft : b.phase === 'countdown' ? period : 0;
   }

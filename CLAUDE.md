@@ -66,7 +66,13 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   new room never leaves the player moving faster than walking; `moves` checks both control schemes and both stick sides with
   trusted multi-touch, and the Jump and Catch buttons). `tools/match.mjs` also plays a short match in which the guest jumps,
   catches the host's throw and steps on a mine, and both pages must agree. Both start their own server
-  unless given `--base=<url>`. `tools/net-check.html` shows which STUN and relay servers answer from
+  unless given `--base=<url>`. `node tools/handover.mjs [--local | --online] [--only=...] [--shots=<folder>]`
+  checks that a room outlives its host (three pages: the host leaving on purpose and vanishing, Rejoin,
+  a fourth page joining by code after the hand-over, a hand-over in the lobby, made-up addresses nobody
+  connects to, an heir who cannot reach a live host not taking over, a stranger taking the code and a member
+  taking the heir's freed address getting no hello, a wrong code; `--only=a,b,c,d,e,f,g,h,i,w`; `--online` runs
+  a, d, f and w; it reports what the knock costs).
+  `tools/net-check.html` shows which STUN and relay servers answer from
   a device.
 - Page options: `?join=CODE` (menu with the code filled in), `?online=host|join&code=ABCDE`,
   `?local=host|join&code=ABCDE` (tabs of one browser), `?name=`, `?auto=1` (checks: a guest
@@ -77,7 +83,9 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   this page only); `?controls=stick|tap` (this page's control scheme, not saved). The
   page exposes `window.__moonshot` for checks (`.audio`: the sound's state and per-effect counters
   against their rate caps; `.prof`: frame costs in ms, `own` being the game's code without the
-  drawing; `.render.measure(view, seat)`: where a player and the horizon are on screen).
+  drawing; `.render.measure(view, seat)`: where a player and the horizon are on screen; for the hand-over checks
+  `.room` (with `hostAddr`, `holdsCode`, `port`), `.block(addr, kind)` / `.unblock()` (an address made
+  unreachable with that error) and `.cutLink()` (this page's link ends as if it had died), `.attempts()` (the last tries at a host, with their timings)).
 - Lint/format: none.
 
 ## Git

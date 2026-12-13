@@ -32,9 +32,12 @@
 // The frame work allocates nothing: the opts object handed to audio.play is reused, and the per-rock
 // memory is a typed array made once.
 import { SOUNDS, SOUND_NAMES } from './synth.js';
-import { C, MU, LAND_R, CIRCULAR_SPEED, LOST_SPEED } from '../sim/index.js';
+import { C, CIRCULAR_SPEED, LOST_SPEED, worldOfRules } from '../sim/index.js';
 
-/** Tuning. Distances in world units (the world's radius is C.R), times in seconds unless named ms. */
+/**
+ * Tuning. Distances in world units, along the world being played (its own radius, gravity and landing
+ * height come from the view's rules: since 0.0.08 not the standard world's), times in seconds unless named ms.
+ */
 export const HOOKS = Object.freeze({
   OTHERS: 0.5,              // other players' actions are at most this loud (yours are 1)
   QUIET: 0.01,              // softer than this is not worth a voice
@@ -101,11 +104,16 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
 
   // ---- The listener and where things are -------------------------------------------------------------
   let hasL = false, Lx = 0, Ly = 0, Lz = 1, Rx = 1, Ry = 0, Rz = 0;
+  /** The world being played: its radius, gravity (mu) and the radius a rock lands at. */
+  let WR = C.R, WMU = 0, WLAND = 0;
   /** Where a sound comes from (filled by place(), reused). */
   const SP = { gain: 1, pan: 0, muffle: 0, dist: 0 };
 
   /** The listener: the followed seat's player, and the screen's right along the ground there. */
   function setListener(view, ctx) {
+    // The world from the view's rules (worlds are made once and kept: this is a lookup).
+    const W = worldOfRules(view && view.rules && view.rules.world ? view.rules : null);
+    WR = W.radius; WMU = W.mu; WLAND = W.landR;
     const pl = view && view.players ? view.players[ctx.listenerSeat] : null;
     if (!pl || !pl.u) { hasL = false; return; }
     hasL = true;
@@ -144,7 +152,7 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
     const tx = ux - Lx * c, ty = uy - Ly * c, tz = uz - Lz * c;
     const tl = Math.hypot(tx, ty, tz); // the sine of the angle
     SP.pan = tl > 1e-6 ? clamp((tx * Rx + ty * Ry + tz * Rz) / tl, -1, 1) * 0.8 * Math.min(1, 2 * tl) : 0;
-    SP.dist = Math.hypot(x - Lx * C.R, y - Ly * C.R, z - Lz * C.R);
+    SP.dist = Math.hypot(x - Lx * WR, y - Ly * WR, z - Lz * WR);
     return SP;
   }
 
@@ -292,11 +300,11 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
 
   /** Distance from the listener's feet to where a meteor will come down (unit vector). */
   function meteorDist(mp) {
-    return C.R * Math.hypot(mp[0] - Lx, mp[1] - Ly, mp[2] - Lz);
+    return WR * Math.hypot(mp[0] - Lx, mp[1] - Ly, mp[2] - Lz);
   }
 
   // ---- Every frame ------------------------------------------------------------------------------------
-  let lastPhase = null, lastCount = 0, lastZone = -1;
+  let lastPhase = null, lastCount = 0, lastZone = -1, lastHold = 0;
   let meteorLevel = 0, meteorPitch = 1;
   // Per rock slot: the flight that last whooshed (its release time) and whether it may again.
   let passKey = new Float64Array(64).fill(NaN);
@@ -304,6 +312,11 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
 
   /** Countdown beeps, GO, and the end of a round or a match, from the view's phase. */
   function phases(view, ctx) {
+    // A new host's hold (0.0.08): beeps like a countdown, GO when play goes on.
+    if (view.hold > 0) {
+      const n = Math.max(1, Math.ceil(view.hold));
+      if (n !== lastHold) { lastHold = n; fire('countBeep'); }
+    } else if (lastHold) { lastHold = 0; fire('go'); }
     const ph = view.phase;
     if (ph === 'countdown') {
       const n = Math.max(1, Math.ceil(view.phaseLeft));
@@ -346,7 +359,7 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
       const k = new Float64Array(rocks.length * 2).fill(NaN); k.set(passKey); passKey = k;
       const a = new Uint8Array(rocks.length * 2); a.set(passArmed); passArmed = a;
     }
-    const hb = C.R + C.BODY_CENTRE_HEIGHT;
+    const hb = WR + C.BODY_CENTRE_HEIGHT;
     const bx = Lx * hb, by = Ly * hb, bz = Lz * hb;
     const H = HOOKS, steps = Math.round(H.PASS_HORIZON / H.PASS_STEP), h = H.PASS_STEP;
     for (let k = 0; k < rocks.length; k++) {
@@ -365,12 +378,12 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
       let best = d0, bestT = 0, cx = x, cy = y, cz = z;
       for (let i = 1; i <= steps; i++) {
         const r = Math.hypot(x, y, z);
-        const a = -MU / (r * r * r);
+        const a = -WMU / (r * r * r);
         vx += a * x * h; vy += a * y * h; vz += a * z * h;
         x += vx * h; y += vy * h; z += vz * h;
         const d = Math.hypot(x - bx, y - by, z - bz);
         if (d < best) { best = d; bestT = i * h; cx = x; cy = y; cz = z; }
-        if (r <= LAND_R) break;
+        if (r <= WLAND) break;
       }
       // Only a rock still coming closer, about to be at its closest.
       if (!(best < H.PASS_R) || bestT <= 0 || bestT > H.PASS_LEAD) continue;
@@ -468,7 +481,7 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
   }
 
   function reset() {
-    lastPhase = null; lastCount = 0; lastZone = -1;
+    lastPhase = null; lastCount = 0; lastZone = -1; lastHold = 0;
     passKey.fill(NaN); passArmed.fill(0);
     own.fill(-1e12);
     setMeteor(0, 1);
