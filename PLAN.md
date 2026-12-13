@@ -218,6 +218,15 @@ flight; a mine that arms where it lands. A host setting turns the special kinds 
 Effects made in code (throw, flight past, impact, hit, pick-up, warning, countdown, menu), with
 a volume setting and a mute, as in the earlier games.
 
+### 3.7 The room survives its host
+Phones drop pages all the time, so a room must not die with the page that opened it. The host
+names an heir (the human guest on the lowest seat) and sends him a full copy of the match every
+2 seconds. If the host leaves or is lost, the heir's browser becomes the host from that copy,
+the others re-connect by themselves, and play resumes after a 3-second "NEW HOST" countdown.
+The old host can come back as an ordinary guest and gets his seat back. The room code stays
+the same; behind it the address carries a generation number that goes up at each hand-over
+(at most five). After a reload the menu offers "Rejoin ABCDE" for 10 minutes.
+
 ## 4. Build order and status
 
 One release per push. Every commit message ends with the release it belongs to.
@@ -231,7 +240,7 @@ One release per push. Every commit message ends with the release it belongs to.
 | 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | 0.0.06 | done, pushed |
 | 5 | Moves and rocks: jump, catch, the special rock kinds; joystick controls | 0.0.07 | done, pushed |
 | 6 | Sound effects, settings, install as an app (done, 0.0.04); a pass on real phones (open) | 0.0.04 | mostly done |
-| 7 | Rejoining, the host handing over when he leaves, tuning by many matches | | planned |
+| 7 | The room survives its host (another player's browser takes over the match; a Rejoin button after a reload), tuning by many matches | 0.0.08 | in progress |
 
 ## 5. Open questions for the owner
 
