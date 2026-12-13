@@ -214,6 +214,25 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
   it again.
 - Computer players were not retuned: hard beats normal 70.5%, normal beats easy 79.0%.
 
+### The owner's changes, part 1 (0.0.11), decided while building it
+- Skip: the host works the rest of the round out in slices of at most 30 ms a frame, so the
+  page never freezes; the end state is exactly what playing on would give (tested). Pages show
+  "SKIPPING TO THE END", then the round's end. Nothing from the skipped part is played as
+  sound or shown in the hit feed. The clients are told the size of the jump in time and move
+  their clocks by it, so nobody is drawn racing afterwards (checked: 3.27 units a second
+  against a walking speed of 3). Enter presses the button when it is showing, and opens the
+  chat otherwise.
+- View keys: the arrow keys were already walking keys, so they stay that; comma and full stop
+  were added beside Z and X. A "watch the next player" button (key V) was added for when you
+  are out.
+- Names: no label for your own player or for the one the camera follows while you watch.
+  Labels stack or move aside so they never cover a control, the middle of the screen or a
+  player; on a phone a label goes below the feet when the top bar is in the way, and is left
+  out when there is no room at all.
+- Lives: the ring at the feet is split into one arc per life (lit for a life left, dimmed for
+  one lost; a lost life blinks white first). Respawn keeps the whole ring.
+- Frame cost with 8 players on the giant world: 0.46 to 0.50 ms, of which the names 0.02 ms.
+
 ## 3. Design of what is still to be built
 
 These are the maintainer's working designs for the owner's choices. Numbers are starting points
@@ -320,7 +339,7 @@ Release 0.0.11:
 - Skip when only computer players are left: in Last One Standing, once no person is still in
   the round, the host has a button that works the rest of the round out at once, with the same
   result as playing it. (Read as "the rest of the round": everyone is back in the next round.)
-- Turning the view: the keys Z and X stay; the arrow keys and comma / full stop are added; with
+- Turning the view: the keys Z and X stay; comma / full stop are added (the arrow keys walk); with
   a keyboard, every on-screen button that has a key shows it; the view buttons get their own
   icon (they looked like restart).
 - Names over the other players, shown only while most of that player is truly visible (not
@@ -367,8 +386,8 @@ One release per push. Every commit message ends with the release it belongs to.
 | 7 | The room survives its host (another player's browser takes over the match; a Rejoin button after a reload), tuning by many matches | 0.0.08 | done, pushed |
 | 8 | Feel and feedback (section 3.8; maintainer's additions under the owner's "add what makes it more fun") | 0.0.09 | done, pushed |
 | 9 | Polish from a test of the published 0.0.09 in a real browser: Rejoin still offered after pressing Leave, end panel names beside their colour marks, the menu's gear and the settings panel on a phone held sideways | 0.0.10 | done, pushed |
-| 10 | The owner's changes after playing, part 1: skip when only computer players are left, view keys and key labels, names over visible players, lives on the player (section 3.9) | 0.0.11 | in progress |
-| 11 | The owner's changes, part 2: the end of a round as winner, highlights, standings (section 3.9) | 0.1.00 | planned |
+| 10 | The owner's changes after playing, part 1: skip when only computer players are left, view keys and key labels, names over visible players, lives on the player (section 3.9) | 0.0.11 | done, pushed |
+| 11 | The owner's changes, part 2: the end of a round as winner, highlights, standings (section 3.9); README with screenshots; changelog in its lasting form | 0.1.00 | in progress |
 
 Everything the owner listed is now built. (owner, 2026-12-13) The owner has played it and decided: the release that
 completes steps 10 and 11 is version 0.1.00.

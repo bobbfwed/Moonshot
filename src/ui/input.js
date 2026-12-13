@@ -6,7 +6,8 @@
 //   Tap to walk (the default with a mouse): tap the planet to walk there; drag to throw.
 // In both:
 //   drag         pull back like a slingshot; release to throw (length = power)
-//   WASD/arrows  walk (the same "walk to a point ahead" as the stick);  Z/X turn the view
+//   WASD/arrows  walk (the same "walk to a point ahead" as the stick);  Z/X (or comma and full stop,
+//                0.0.11) turn the view
 //   Space or the Jump button   hold to charge, let go to jump;  E or F or the Catch button: catch
 //   Q or a tap on your rock marks: swap the rocks in hand;  Esc cancels a throw
 // The details here were hard won in the toy and are kept: tap versus drag is decided from the
@@ -337,9 +338,11 @@ export function createInput({ canvas, render, actions }) {
   /** Camera turn this frame: -1, 0 or 1 (keys and the on-screen buttons). */
   function turn() {
     let t = turnButton;
-    if (keys.KeyZ) t += 1;
-    if (keys.KeyX) t -= 1;
-    return t;
+    // Z or comma turns left, X or full stop right (0.0.11: comma and full stop added; the arrow keys
+    // walk, as WASD do, so they stay walking keys). Both of a pair held count once.
+    if (keys.KeyZ || keys.Comma) t += 1;
+    if (keys.KeyX || keys.Period) t -= 1;
+    return Math.max(-1, Math.min(1, t));
   }
 
   /** Makes a button turn the view while held. */

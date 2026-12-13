@@ -33,13 +33,19 @@
 // ring round the world; every hit goes into the HUD's hit feed. While you are out (and in the 3 s before
 // a respawn) the camera follows a player still in, first whoever hit you; a tap on a chip or the V key
 // (Shift+V back) switches. The first-game coach (src/ui/coach.js) runs in a first solo game.
+// 0.0.11 (the owner's four requests after playing): in Last One Standing, once no person is still in
+// the round, the host (in solo play, the player) can skip to its end (a button beside "OUT · WATCHING",
+// or Enter; guests see a small mark; src/net/host.js works it out); every button that has a key shows
+// it in a key cap on a device with a keyboard (body.kbd: a mouse that hovers, or once a key is pressed);
+// comma and full stop turn the view as Z and X do; names float over the other players while they are
+// truly in sight (src/ui/names.js; the setting "Player names"); lives show on every pawn.
 // Sound: src/audio/sound.js plays, src/audio/hooks.js decides what (from the client's events and
 // view, the input, the lobby and the interface's buttons); this file only tells the hooks what
 // happened. The settings panel (src/ui/settings.js) holds the volumes, the render scale and
 // whether the screen is kept awake during a match (src/ui/wakelock.js).
 // window.__moonshot exposes the sessions for checks (and .audio: the sound's state and counters).
 import './ui/errors.js';
-import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, isModeId, isLevel, isWorldId, predictJump, makeWalker, kindOf, height, modeOf, hitPoints } from './sim/index.js';
+import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, isModeId, isLevel, isWorldId, predictJump, makeWalker, kindOf, height, modeOf, hitPoints, skippable, moonAt } from './sim/index.js';
 import { HostSession } from './net/host.js';
 import { ClientSession } from './net/client.js';
 import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport, roomAddress } from './net/transports.js';
@@ -50,6 +56,7 @@ import { cleanName } from './net/chat.js';
 import { createScheduler } from './net/clock.js';
 import { createRenderer, SEAT_HEX, setSeatColors } from './render/render.js';
 import { createHud } from './ui/hud.js';
+import { createNames } from './ui/names.js';
 import { createInput } from './ui/input.js';
 import { createRadar } from './ui/radar.js';
 import { createMenu } from './ui/menu.js';
@@ -326,6 +333,8 @@ const hud = createHud(app, {
   mute: toggleMute,
   settings: () => openSettings(),
   swap: () => { if (client && canAct()) client.swap(); },
+  skip: () => skipRound(),
+  watchNext: () => watchNext(1),
 });
 hud.setMuted(sound ? sound.muted : true);
 if (sound) sound.onChange(() => hud.setMuted(sound.muted));
@@ -371,6 +380,8 @@ const input = createInput({
       else if (code === 'KeyH' || code === 'Slash') toggleHelp();
       else if (code === 'KeyM') toggleMute();
       else if (code === 'KeyV') watchNext(e.shiftKey ? -1 : 1);
+      // Enter skips a round only computer players are left in (the host), before the chat sees it.
+      else if ((code === 'Enter' || code === 'NumpadEnter') && !e.repeat && skipShown() === 'host') { e.preventDefault(); skipRound(); }
     },
   },
 });
@@ -388,6 +399,44 @@ function watchNext(dir) {
     if (o && o.alive && s !== mySeat()) { follow = s; return; }
   }
 }
+/**
+ * Whether the skip to the end of the round shows now (0.0.11), and as what: 'host' (this page hosts:
+ * the room's owner, or solo play), 'guest' (a small mark: the host can skip), or ''.
+ */
+function skipShown() {
+  if (DEMO || !client || screen !== 'game' || client.status !== 'playing') return '';
+  const v = view();
+  if (!v.ready || v.skipping || v.hold > 0 || !skippable(v.rules, v.phase, v.players)) return '';
+  return client.owner ? 'host' : 'guest';
+}
+/** The host asks to skip to the end of the round (the host checks it may). */
+function skipRound() {
+  if (skipShown() !== 'host') return;
+  input.cancelAim();
+  client.skipRound();
+}
+debug.skipShown = skipShown;
+
+// Key caps on the buttons (0.0.11): shown on a device with a keyboard: a mouse that hovers, or once a
+// key has been pressed outside a text field. A touch-only device shows none.
+let keyCaps = false;
+function setKeyCaps(on) {
+  if (on === keyCaps) return;
+  keyCaps = on;
+  document.body.classList.toggle('kbd', on);
+}
+try {
+  const mq = matchMedia('(hover: hover) and (pointer: fine)');
+  setKeyCaps(mq.matches);
+  if (mq.addEventListener) mq.addEventListener('change', () => { if (mq.matches) setKeyCaps(true); });
+} catch { setKeyCaps(false); }
+addEventListener('keydown', (e) => {
+  const tag = e.target && e.target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || e.key === 'Unidentified') return;
+  setKeyCaps(true);
+}, true);
+debug.keyCaps = () => keyCaps;
+
 input.holdTurn(hud.turnLeft, 1);
 input.holdTurn(hud.turnRight, -1);
 input.attachStick(hud.stick, hud.stickKnob);
@@ -541,7 +590,7 @@ function startSolo() {
   setSeatColors(null);
   render.recolorPlayers();
   colorsKey++;
-  host = new HostSession({ clock: sched.now, seats: soloSetup.seats, seed, botsFill: true, rules: soloRules(), level: soloSetup.level });
+  host = new HostSession({ clock: sched.now, seats: soloSetup.seats, seed, botsFill: true, rules: soloRules(), level: soloSetup.level, workClock: realNow });
   const [a, b] = link.pair();
   host.accept(a, { owner: true });
   client = new ClientSession(b, { clock: sched.now, spectate: DEMO, name: myName });
@@ -608,6 +657,7 @@ function bindClient(c) {
       else if (why === 'cfg') toasts.notice('Too many players for that', 'warn');
       else if (why === 'team') toasts.notice('Not now: un-ready first', 'warn');
       else if (why === 'start') toasts.notice('Not everyone is ready', 'warn');
+      else if (why === 'skip') toasts.notice('Not now: someone is still in the round', 'warn');
     }),
     c.on('away', ({ on }) => setAway(on)),
     c.on('closed', (info) => onClosed(info.why, info)),
@@ -1391,6 +1441,28 @@ function updateCoach(step, v) {
   coachView.update(step, coachFrame);
 }
 
+// The names over the other players (0.0.11): their layer is the HUD's, their options filled each frame.
+const namesUi = createNames(hud.namesLayer, hud.root);
+const namesOpts = { W: null, cam: null, project: render.project, width: 1, height: 1, mySeat: -1, followSeat: -1, names: null, enabled: true, now: 0, moon: null };
+const moonInfo = { x: 0, y: 0, z: 0, r: 0 }, moonP = [0, 0, 0];
+/** The names over the other players this frame (after the camera has moved). */
+function updateNames(v, seat) {
+  const W = render.world;
+  namesOpts.W = W;
+  namesOpts.cam = render.camera.position;
+  namesOpts.width = render.width; namesOpts.height = render.height;
+  namesOpts.mySeat = mySeat();
+  // While you watch, the player followed is in the middle of the screen: no label over him either.
+  namesOpts.followSeat = seat !== mySeat() ? seat : -1;
+  namesOpts.names = names;
+  namesOpts.enabled = prefs.get('names') !== false;
+  namesOpts.now = clock;
+  if (W && W.moon) { moonAt(W, v.time, moonP); moonInfo.x = moonP[0]; moonInfo.y = moonP[1]; moonInfo.z = moonP[2]; moonInfo.r = W.moon.radius; namesOpts.moon = moonInfo; } else namesOpts.moon = null;
+  namesUi.update(v, namesOpts);
+}
+debug.names = (seat) => namesUi.info(seat);
+debug.namesStats = namesUi.stats;
+
 let lastDraw = -1;
 // Options for the renderer and the HUD, filled in each frame (no new objects per frame).
 const drawOpts = { dt: 0, clock: 0, followSeat: 0, turn: 0, aim: null, mySeat: -1, showMarker: false, frozen: false, jump: null, catchOpen: false, rooted: false, shake: 0, coachRing: false };
@@ -1399,7 +1471,7 @@ const hudOpts = { mySeat: -1, followSeat: 0, paused: false, helpOpen: false, set
 // Frame costs (ms, smoothed): sim = the sessions (host, client, input); draw = everything drawn;
 // view = updating the 3D scene from the view; gl = three.js drawing it; hud = the HUD and radar;
 // own = the game's own code each frame (sim + view + hud), without the drawing itself.
-const prof = { sim: 0, draw: 0, view: 0, gl: 0, hud: 0, own: 0 };
+const prof = { sim: 0, draw: 0, view: 0, gl: 0, hud: 0, own: 0, names: 0 };
 debug.prof = prof;
 const profAdd = (key, ms) => { prof[key] = +(prof[key] * 0.95 + ms * 0.05).toFixed(3); };
 
@@ -1458,7 +1530,12 @@ function draw(now) {
   hudOpts.input = input; hudOpts.aim = aim; hudOpts.outcome = render.aimOutcome;
   hudOpts.online = !!net; hudOpts.owner = !!net && client.owner; hudOpts.showRtt = LAG > 0 || (!!net && !net.owner);
   hudOpts.names = names; hudOpts.namesKey = namesKey; hudOpts.colorsKey = colorsKey; hudOpts.seatFree = seatFree;
+  hudOpts.skip = skipShown();
+  hudOpts.skipAgo = v.skippedAt > -1e8 ? (client.clock() - v.skippedAt) / 1000 : -1;
   hud.update(v, hudOpts);
+  const tNames = performance.now();
+  updateNames(v, seat);
+  profAdd('names', performance.now() - tNames);
   updateCoach(coachStep, v);
   radarTimer -= dt;
   if (radarTimer <= 0) {

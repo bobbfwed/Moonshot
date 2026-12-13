@@ -5,7 +5,14 @@
 // settings), then plays: taps to walk and drags to throw. Prints PASS or FAIL per check and the
 // counts, and exits non-zero on a failure.
 //
-// Usage: node tools/uicheck.mjs --out=<folder for pictures> [--base=http://localhost:5173/] [--only=lobby,solo,controls,match,restart,moves,feel]
+// Usage: node tools/uicheck.mjs --out=<folder for pictures> [--base=http://localhost:5173/] [--only=lobby,solo,controls,match,restart,moves,feel,skip,keys,names]
+//   0.0.11: 'restart' also runs 'skip' (two pages of a Last One Standing round: both people knocked out, the host
+//   skips, both pages show the same round end, and in the next round nobody is drawn faster than walking on either);
+//   'moves' also runs 'keys' (key caps show with a mouse and not with touch; every key does its job: Z X , . turn
+//   the view, Space jumps, E catches, Q swaps, P pauses, H helps, M mutes, R restarts, V watches the next player,
+//   Enter skips); 'match' also runs 'names' (at 844x390, 740x360, 640x360 and 1280x720 the camera is turned so a
+//   player goes behind cover, over the horizon and off screen: a name label never shows while the sight test
+//   calls him hidden, and never overlaps a control or another label).
 //   lobby (0.0.10) also checks the menu's settings gear overlaps and touches nothing, with and without Rejoin, at five sizes.
 //   match (0.0.09) also checks the hit feed, the awards and the first-game coach at 844x390, 740x360, 640x360 and
 //   1280x720 in both control schemes and both stick sides: nothing overlaps a control, the player or the planet's
@@ -175,7 +182,10 @@ async function main() {
     }
 
     if (ONLY.includes('restart')) await restartCheck(browser, base);
+    if (ONLY.includes('restart') || ONLY.includes('skip')) await skipCheck(browser, base, shot);
     if (ONLY.includes('moves')) await movesCheck(browser, base, shot);
+    if (ONLY.includes('moves') || ONLY.includes('keys')) await keysCheck(browser, base, shot);
+    if (ONLY.includes('match') || ONLY.includes('names')) await namesCheck(browser, base, shot);
     if (ONLY.includes('controls')) await controls(browser, base, shot);
     if (ONLY.includes('match')) await match(browser, base, shot);
     // Feel and feedback (0.0.09): part of 'match'; 'feel' runs it alone.
@@ -901,3 +911,299 @@ async function movesCheck(browser, base, shot) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+
+// ---- 0.0.11 ---------------------------------------------------------------------------------------------
+
+/** In a page: the fastest any player on the ground is drawn moving (u/s over 0.25 s windows) during `ms`, and his seat. */
+const OTHERS_SPEED = (ms) => `(async () => { const t0 = performance.now(), last = [], top = { v: 0, s: -1 };
+  while (performance.now() - t0 < ${ms}) {
+    await new Promise((r) => setTimeout(r, 250));
+    const v = __moonshot.view, R = __moonshot.render.world.radius;
+    v.players.forEach((pl, s) => { if (!pl.alive || pl.air || pl.alt > 0.01) { last[s] = null; return; }
+      const q = last[s]; if (q) { const d = Math.hypot(pl.u[0] - q[0], pl.u[1] - q[1], pl.u[2] - q[2]) * R / 0.25; if (d > top.v) { top.v = d; top.s = s; } } last[s] = pl.u.slice(); });
+  }
+  return JSON.stringify(top); })()`;
+
+/**
+ * The skip (0.0.11): a two-page Last One Standing round; both people knocked out; the guest sees the
+ * small mark and no button, the host the button; the host skips (the button); both pages show the same
+ * round end; the next round, both walk at walking speed and nobody is drawn faster than walking.
+ */
+async function skipCheck(browser, base, shot) {
+  const code = randomCode();
+  const host = await hostRoom(browser, base, code, SIZES.desk);
+  await host.eval("__moonshot.client.setCfg({ specialRocks: false })");
+  const guest = await browser.newPage();
+  await guest.setSize(844, 390, { touch: true });
+  await guest.goto(`${base}?local=join&code=${code}&name=Guest&auto=1`);
+  await guest.waitFor('__moonshot.screen === "lobby"', 15000);
+  await guest.waitFor('__moonshot.client.lobby.seats[__moonshot.client.seat].ready === true', 8000);
+  await host.eval('__moonshot.client.start()');
+  await guest.waitFor('__moonshot.screen === "game" && __moonshot.view.ready && __moonshot.view.phase === "play"', 15000);
+  await host.waitFor('__moonshot.view.phase === "play"', 5000);
+  await sleep(1500);
+  const gSeat = await guest.eval('__moonshot.client.seat');
+  // Nobody hurts the people but the knock-out below; the computer players are kept from ending the round meanwhile.
+  await host.eval(KNOCK(-1));
+  await host.eval(KNOCK(gSeat));
+  await host.waitFor(`!__moonshot.host.state.players[__moonshot.client.seat].alive && !__moonshot.host.state.players[${gSeat}].alive`, 6000);
+  await sleep(800);
+  const hostUi = await host.eval('({ btn: !document.querySelector("#btn-skip").classList.contains("hidden"), note: !document.querySelector("#skip-note").classList.contains("hidden") })');
+  const guestUi = await guest.eval('({ btn: !document.querySelector("#btn-skip").classList.contains("hidden"), note: !document.querySelector("#skip-note").classList.contains("hidden") })');
+  check('skip: with both people out the host has the skip button (and no mark)', hostUi.btn && !hostUi.note, JSON.stringify(hostUi));
+  check('skip: the guest has the small mark (and no button)', guestUi.note && !guestUi.btn, JSON.stringify(guestUi));
+  await shot(host, 'skip-host-button-1280x720');
+  await shot(guest, 'skip-guest-mark-844x390');
+  await guest.eval('(() => { window.__sk = []; const t0 = performance.now(); const f = () => { const v = __moonshot.view; window.__sk.push([Math.round(performance.now() - t0), v.skipping ? 1 : 0, v.phase, document.querySelector("#status").textContent]); if (performance.now() - t0 < 3000) requestAnimationFrame(f); }; f(); return true; })()');
+  await host.press('#btn-skip');
+  await host.waitFor('!!__moonshot.host.lastSkip', 15000);
+  await sleep(700);
+  await shot(guest, 'skip-guest-done-844x390');
+  await shot(host, 'skip-host-done-1280x720');
+  const sk = await host.eval('__moonshot.host.lastSkip');
+  const same = await Promise.all([host, guest].map((pg) => pg.eval('JSON.stringify({ phase: __moonshot.view.phase, winners: [...__moonshot.view.winners], wins: __moonshot.view.players.map((p) => p.wins), skipping: __moonshot.view.skipping, status: document.querySelector("#status").textContent })')));
+  const truth = await host.eval('JSON.stringify({ phase: __moonshot.host.state.phase, winners: __moonshot.host.state.winners, wins: __moonshot.host.state.players.map((p) => p.wins) })');
+  const a = JSON.parse(same[0]), b = JSON.parse(same[1]), t = JSON.parse(truth);
+  check(`skip: both pages show the same round end as the host (${sk.steps} steps skipped in ${sk.updates} updates, the longest ${sk.longestMs.toFixed(1)} ms, the clock moved on ${(sk.jumpMs / 1000).toFixed(1)} s)`,
+    a.phase === t.phase && b.phase === t.phase && JSON.stringify(a.winners) === JSON.stringify(t.winners) && JSON.stringify(b.winners) === JSON.stringify(t.winners)
+    && JSON.stringify(a.wins) === JSON.stringify(t.wins) && JSON.stringify(b.wins) === JSON.stringify(t.wins) && (t.phase === 'roundEnd' || t.phase === 'matchEnd'), `${same.join(' ')} host ${truth}`);
+  check('skip: no update of the host spent more than 50 ms on it', sk.longestMs <= 50, String(sk.longestMs));
+  const trace = JSON.parse(await guest.eval('JSON.stringify(window.__sk.filter((m, i, a) => i === 0 || m[1] !== a[i - 1][1] || m[2] !== a[i - 1][2] || m[3] !== a[i - 1][3]))'));
+  check('skip: the guest saw "skipping", then "skipped" with the round end', trace.some((m) => m[1] === 1) && trace.some((m) => /SKIPPED/.test(m[3]) && m[2] !== 'play'), JSON.stringify(trace));
+  // The next round: both walk at walking speed; nobody drawn faster than walking.
+  if (t.phase === 'roundEnd') {
+    const ready = '__moonshot.view.phase === "play" && __moonshot.view.players[__moonshot.client.seat].alive && __moonshot.view.time - __moonshot.view.playStartTick / 120 > 0.6';
+    await host.waitFor(ready, 15000);
+    await guest.waitFor(ready, 5000);
+    await Promise.all([host.eval(WALK_AND_RECORD(3500)), guest.eval(WALK_AND_RECORD(3500))]);
+    const others = await Promise.all([host.eval(OTHERS_SPEED(3500)), guest.eval(OTHERS_SPEED(3500))]);
+    for (const [pg, label, o] of [[host, 'host', others[0]], [guest, 'guest', others[1]]]) {
+      const m = JSON.parse(await pg.eval('JSON.stringify(window.__m)'));
+      const drawn = topSpeed(m, 2), top = JSON.parse(o);
+      check(`skip: the next round on the ${label}'s page: walking speed as drawn ${drawn.toFixed(2)} u/s; anyone on the ground at most ${top.v.toFixed(2)} u/s (seat ${top.s})`, drawn > 2.5 && drawn < 3.6 && top.v < 3.6);
+    }
+  } else check('skip: the match ended with the round (no next round to look at)', true);
+  const chatOpen = await host.eval('__moonshot.chat() && __moonshot.chat().open');
+  check('skip: the chat did not open', !chatOpen);
+  const errs = [...(await host.eval('__moonshot.errors')), ...(await guest.eval('__moonshot.errors'))];
+  check('skip: no page errors', errs.length === 0, errs.slice(0, 2).join(' | '));
+  await guest.close(); await host.close();
+}
+
+/** Holds a key down for `ms` (a trusted key press, as a person's). */
+async function holdKey(p, key, code, ms) {
+  await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: 0 });
+  await sleep(ms);
+  await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: 0 });
+}
+
+/** Key caps with a mouse and not with touch; every key does its job (see the top of this file). */
+async function keysCheck(browser, base, shot) {
+  let p = await browser.newPage();
+  const capsShown = '[...document.querySelectorAll("#hud .kc")].filter((e) => e.offsetParent !== null && getComputedStyle(e).display !== "none").length';
+  await p.setSize(844, 390, { touch: true });
+  await p.goto(`${base}?solo=1&players=4&seed=3&world=standard&level=easy`);
+  await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.phase === "play"', 15000);
+  await sleep(500);
+  check('keys: no key caps on a touch screen', (await p.eval(capsShown)) === 0 && !(await p.eval('__moonshot.keyCaps()')));
+  await shot(p, 'keys-touch-844x390');
+  // (A fresh window for the mouse: a page once told it is a touch screen keeps answering so.)
+  await p.close();
+  p = await browser.newPage();
+  await p.setSize(1280, 720);
+  await p.goto(`${base}?solo=1&players=4&seed=3&world=standard&level=easy&controls=tap`);
+  await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.phase === "play"', 15000);
+  await sleep(500);
+  const n = await p.eval(capsShown);
+  const which = await p.eval('[...document.querySelectorAll("#hud .kc")].filter((e) => e.offsetParent !== null).map((e) => e.closest("button, .ammo").id || e.closest(".ammo").className + ":" + e.textContent).join(" ")');
+  check(`keys: with a mouse every button that has a key shows its cap (${n}: ${which})`, n >= 9 && ['btn-left', 'btn-right', 'btn-jump', 'btn-catch', 'btn-restart', 'btn-pause', 'btn-help', 'btn-mute'].every((id) => which.includes(id)) && which.includes(':Q'));
+  await shot(p, 'keys-mouse-1280x720');
+  // Kept in the round and still meanwhile.
+  await p.eval('(() => { clearInterval(window.__keep); window.__keep = setInterval(() => { const st = __moonshot.host && __moonshot.host.state; if (!st) return; const me = st.players[__moonshot.client.seat]; if (me && me.alive) { me.invuln = 9; me.lives = 3; } }, 200); return true; })()');
+  const fwd = 'JSON.stringify([__moonshot.render.cam.fwd.x, __moonshot.render.cam.fwd.y, __moonshot.render.cam.fwd.z, __moonshot.render.cam.up.x, __moonshot.render.cam.up.y, __moonshot.render.cam.up.z])';
+  const turnOf = async (key, code) => {
+    const a = JSON.parse(await p.eval(fwd));
+    await holdKey(p, key, code, 450);
+    await sleep(80);
+    const b = JSON.parse(await p.eval(fwd));
+    // Signed angle about the up direction.
+    const cr = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    return Math.atan2(cr[0] * b[3] + cr[1] * b[4] + cr[2] * b[5], a[0] * b[0] + a[1] * b[1] + a[2] * b[2]);
+  };
+  const tz = await turnOf('z', 'KeyZ'), tc = await turnOf(',', 'Comma'), tx = await turnOf('x', 'KeyX'), tp = await turnOf('.', 'Period');
+  check(`keys: Z and comma turn the view one way, X and full stop the other (${[tz, tc, tx, tp].map((v) => v.toFixed(2)).join(', ')} rad)`,
+    Math.abs(tz) > 0.3 && Math.sign(tz) === Math.sign(tc) && Math.abs(tc) > 0.3 && Math.sign(tx) === -Math.sign(tz) && Math.sign(tp) === Math.sign(tx) && Math.abs(tp) > 0.3);
+  await p.eval('(() => { window.__ev = { jump: 0, catchOpen: 0 }; __moonshot.host.on("events", (evs) => { for (const e of evs) if (e.seat === __moonshot.client.seat && window.__ev[e.type] !== undefined) window.__ev[e.type]++; }); return true; })()');
+  await holdKey(p, ' ', 'Space', 300);
+  await sleep(700);
+  await p.key('e', 'KeyE');
+  await sleep(500);
+  const ev = await p.eval('window.__ev');
+  check(`keys: Space jumps, E catches (${JSON.stringify(ev)})`, ev.jump >= 1 && ev.catchOpen >= 1);
+  await sleep(1300);
+  const hand = '(() => { const st = __moonshot.host.state, me = st.players[__moonshot.client.seat]; return JSON.stringify(me.hand); })()';
+  await p.eval('(() => { const st = __moonshot.host.state, s = __moonshot.client.seat, me = st.players[s]; for (const r of st.rocks) { if (me.carried >= 2) break; if (r.mode === "ground") { r.mode = "held"; r.holder = s; me.carried++; me.hand.push(r.id); } } return me.hand.length; })()');
+  await sleep(300);
+  const h0 = await p.eval(hand);
+  await p.key('q', 'KeyQ');
+  await sleep(300);
+  const h1 = await p.eval(hand);
+  check(`keys: Q swaps the rocks in hand (${h0} -> ${h1})`, JSON.parse(h0).length === 2 && JSON.stringify(JSON.parse(h0).reverse()) === h1);
+  await p.key('m', 'KeyM');
+  await sleep(200);
+  const muted = await p.eval('__moonshot.audio.muted');
+  await p.key('m', 'KeyM');
+  await sleep(200);
+  check('keys: M mutes and unmutes', muted === true && (await p.eval('__moonshot.audio.muted')) === false);
+  await p.key('h', 'KeyH');
+  await sleep(200);
+  const helpOn = await p.eval('!document.querySelector("#help").classList.contains("hidden")');
+  await p.key('h', 'KeyH');
+  await sleep(200);
+  check('keys: H opens and closes help', helpOn && (await p.eval('document.querySelector("#help").classList.contains("hidden")')));
+  await p.key('p', 'KeyP');
+  await sleep(300);
+  const t0 = await p.eval('__moonshot.view.time');
+  await sleep(400);
+  const paused = (await p.eval('__moonshot.view.time')) === t0 && /PAUSED/.test(await p.eval('document.querySelector("#status").textContent'));
+  await p.key('p', 'KeyP');
+  await sleep(400);
+  check('keys: P pauses and resumes', paused && (await p.eval('__moonshot.view.time')) > t0);
+  const ep = await p.eval('__moonshot.client._epoch');
+  await p.key('r', 'KeyR');
+  await p.waitFor(`__moonshot.client._epoch !== ${ep} && __moonshot.view.phase === "play"`, 10000).catch(() => null);
+  check('keys: R restarts', (await p.eval('__moonshot.client._epoch')) !== ep);
+  // Out: V watches the next player; Enter skips to the round's end (only computer players are left).
+  await p.eval('clearInterval(window.__keep); true');
+  await sleep(600);
+  await p.eval(KNOCK(-1));
+  await p.waitFor('!__moonshot.view.players[__moonshot.client.seat].alive', 6000);
+  await sleep(600);
+  const watched = 'JSON.stringify([...document.querySelectorAll(".pchip")].map((e, i) => e.classList.contains("watch") ? e.title : null).filter((x) => x))';
+  const w0 = await p.eval(watched);
+  await p.key('v', 'KeyV');
+  await sleep(300);
+  const w1 = await p.eval(watched);
+  check(`keys: V watches the next player (${w0} -> ${w1})`, w0 !== w1 && JSON.parse(w1).length === 1);
+  const watchBtn = await p.eval('!document.querySelector("#btn-watch").classList.contains("hidden")');
+  check('keys: the "watch the next player" button shows while out', watchBtn);
+  await p.key('Enter', 'Enter');
+  const skipped = await p.waitFor('!!__moonshot.host.lastSkip && __moonshot.view.phase !== "play"', 15000).then(() => true, () => false);
+  check('keys: Enter skips to the end of a round only computer players are left in', skipped);
+  const errs = await p.eval('__moonshot.errors');
+  check('keys: no page errors', errs.length === 0, errs.slice(0, 2).join(' | '));
+  await p.close();
+}
+
+/**
+ * In a page: puts the players for the names check (a boulder ahead of you with a player behind it,
+ * one where only his head shows over the horizon, two in the open close together, a fourth wherever)
+ * and keeps everyone still. Needs a world with a boulder (standard).
+ */
+const NAMES_STAGE = `(async () => {
+  const sight = await import('./src/render/sightline.js');
+  const sim = await import('./src/sim/index.js');
+  const st = __moonshot.host.state, me = __moonshot.client.seat, W = __moonshot.render.world, cam = __moonshot.render.cam;
+  const norm = (v) => { const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; };
+  const walk = (u, d, units) => { const a = units / W.radius; return norm([u[0] * Math.cos(a) + d[0] * Math.sin(a), u[1] * Math.cos(a) + d[1] * Math.sin(a), u[2] * Math.cos(a) + d[2] * Math.sin(a)]); };
+  const tang = (u, v) => { const k = v[0] * u[0] + v[1] * u[1] + v[2] * u[2]; return norm([v[0] - u[0] * k, v[1] - u[1] * k, v[2] - u[2] * k]); };
+  const bo = W.cover.find((f) => f.type === 'boulder');
+  const c = norm(bo.at);
+  const d = tang(c, Math.abs(c[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0]);
+  const mine = walk(c, d, -5.5);
+  const dm = tang(mine, d);
+  const pos = { [me]: mine };
+  const others = st.players.map((p, i) => i).filter((i) => i !== me);
+  pos[others[0]] = walk(c, tang(c, d), bo.radius + 0.5);
+  const rt = norm([dm[1] * mine[2] - dm[2] * mine[1], dm[2] * mine[0] - dm[0] * mine[2], dm[0] * mine[1] - dm[1] * mine[0]]);
+  pos[others[1]] = walk(walk(mine, dm, 3), rt, 1.6);
+  pos[others[2]] = walk(walk(mine, dm, 3.2), rt, 2.4);
+  // Where only the head shows over the horizon from the camera as it is now.
+  const cp = __moonshot.render.camera.position;
+  for (let k = 5; k < 40; k += 0.1) {
+    const q = walk(walk(mine, dm, k), rt, -2.5);
+    const vis = sight.SIGHT.BODY.map((hh) => { const r = W.radius + sim.height(W, q) + hh; return sight.lineOfSight(W, cp.x, cp.y, cp.z, q[0] * r, q[1] * r, q[2] * r); });
+    if (!vis[0] && !vis[1] && vis[2]) { pos[others[3] !== undefined ? others[3] : others[2]] = q; break; }
+  }
+  clearInterval(window.__stg);
+  const keep = () => { for (const [s, u] of Object.entries(pos)) { const pl = st.players[s]; pl.u = u.slice(); pl.target = null; pl.path = null; pl.aiming = false; pl.alive = true; pl.lives = Math.max(1, pl.lives); pl.invuln = 0; if (Number(s) !== me) pl.bot = null; } };
+  keep();
+  window.__stg = setInterval(keep, 50);
+  cam.fwd.set(dm[0], dm[1], dm[2]);
+  return JSON.stringify({ behind: others[0], horizon: others[3] });
+})()`;
+
+/**
+ * In a page, for `ms`: each frame, every label shown against the sight test run afresh on what is
+ * drawn (a label may lag a test by up to 0.1 s: longer is a failure), labels against the controls and
+ * each other. Returns the longest time any label showed a hidden player, overlaps, and how often each
+ * player was hidden and labelled.
+ */
+const NAMES_WATCH = (ms) => `(async () => {
+  const sight = await import('./src/render/sightline.js');
+  const W = __moonshot.render.world, R = __moonshot.render;
+  const P = [0, 0, 0], o = {};
+  const onScreen = (x, y, z) => { P[0] = x; P[1] = y; P[2] = z; R.project(P, o); return o.z < 1 && o.z > -1 && o.x >= 0 && o.x <= R.width && o.y >= 0 && o.y <= R.height; };
+  const sel = '#topbar, #pad, #turn, #stick, #gauge, #radar-wrap, #board, #feed, #status-row, #count, #help, #round-end, #match-end, #game-menu, #coach-x';
+  const res = { worst: 0, ctl: [], overlap: 0, hidden: {}, shown: {}, frames: 0 };
+  const since = {};
+  const t0 = performance.now();
+  while (performance.now() - t0 < ${ms}) {
+    await new Promise((r) => requestAnimationFrame(r));
+    const v = __moonshot.view, cp = R.camera.position, now = performance.now();
+    const ctrls = [...document.querySelectorAll(sel)].filter((e) => !e.classList.contains('hidden') && e.offsetParent !== null).map((e) => [e.id || e.className, e.getBoundingClientRect()]);
+    const boxes = [];
+    v.players.forEach((pl, s) => {
+      if (s === __moonshot.client.seat || !pl.alive) return;
+      const vis = sight.bodyInSight(W, cp.x, cp.y, cp.z, pl.u, pl.alt || 0, onScreen, null);
+      const lab = __moonshot.names(s);
+      if (!vis) res.hidden[s] = (res.hidden[s] || 0) + 1;
+      if (lab.shown) { res.shown[s] = (res.shown[s] || 0) + 1; boxes.push(lab.box); }
+      if (lab.shown && !vis) { if (since[s] == null) since[s] = now; res.worst = Math.max(res.worst, now - since[s]); } else since[s] = null;
+      if (lab.shown) for (const [id, r] of ctrls) if (lab.box[0] < r.right && r.left < lab.box[2] && lab.box[1] < r.bottom && r.top < lab.box[3]) res.ctl.push(id);
+    });
+    for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) { const a = boxes[i], b = boxes[j]; if (a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]) res.overlap++; }
+    res.frames++;
+  }
+  res.ctl = [...new Set(res.ctl)];
+  return JSON.stringify(res);
+})()`;
+
+/** Names over other players (see the top of this file) at four sizes. */
+async function namesCheck(browser, base, shot) {
+  const p = await browser.newPage();
+  for (const [w, hgt, touch] of [[844, 390, true], [740, 360, true], [640, 360, true], [1280, 720, false]]) {
+    const tag = `${w}x${hgt}`;
+    await p.setSize(w, hgt, { touch });
+    await p.goto(`${base}?name=Names`);
+    await p.waitFor('window.__moonshot && __moonshot.screen === "menu"', 10000);
+    await p.eval("localStorage.setItem('moonshot.coached', '1'); true");
+    await p.goto(`${base}?solo=1&players=5&seed=8&world=standard&level=easy&mode=lms`);
+    await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.ready && __moonshot.view.phase === "play"', 15000);
+    await sleep(600);
+    const who = JSON.parse(await p.eval(NAMES_STAGE));
+    await sleep(1200);
+    await shot(p, `names-${tag}`);
+    // Turn the camera all the way round one way, then back: players go behind the boulder, over the horizon, off screen and back.
+    const watch = p.eval(NAMES_WATCH(5600));
+    await sleep(200);
+    await holdKey(p, 'z', 'KeyZ', 2600);
+    await holdKey(p, 'x', 'KeyX', 2600);
+    const r = JSON.parse(await watch);
+    const hid = Object.values(r.hidden).reduce((a, b) => a + b, 0), shown = Object.values(r.shown).reduce((a, b) => a + b, 0);
+    check(`names ${tag}: a label never shows a player the sight test calls hidden (longest ${r.worst.toFixed(0)} ms; ${r.frames} frames, hidden ${hid} times, labelled ${shown}; behind the boulder seat ${who.behind}: hidden ${r.hidden[who.behind] || 0}, labelled ${r.shown[who.behind] || 0})`,
+      r.worst <= 120 && hid > 0 && shown > 0 && (r.hidden[who.behind] || 0) > 0);
+    check(`names ${tag}: no label overlaps a control or another label`, r.ctl.length === 0 && r.overlap === 0, `${r.ctl.join(', ')} overlaps ${r.overlap}`);
+  }
+  // Turned off in the settings: none.
+  await p.eval("(() => { __moonshot.settings.open(); return true; })()");
+  await sleep(200);
+  await p.eval("(() => { const b = [...document.querySelectorAll('#settings .seg-btn')].find((e) => e.closest('.set-line').textContent.includes('PLAYER NAMES') && e.textContent === 'OFF'); b.click(); __moonshot.settings.close(); return true; })()");
+  await sleep(600);
+  const anyShown = await p.eval('[0, 1, 2, 3, 4].some((s) => __moonshot.names(s).shown)');
+  await p.eval("(() => { const pr = JSON.parse(localStorage.getItem('moonshot.prefs') || '{}'); pr.names = true; localStorage.setItem('moonshot.prefs', JSON.stringify(pr)); return true; })()");
+  check('names: the setting "Player names" off shows none', !anyShown);
+  const errs = await p.eval('__moonshot.errors');
+  check('names: no page errors', errs.length === 0, errs.slice(0, 2).join(' | '));
+  await p.close();
+}

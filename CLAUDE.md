@@ -62,7 +62,7 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   cinder in two teams between two pages and checks they agree (world, mode, teams, scores, the final
   table). `node tools/uicheck.mjs --out=<folder>` takes screenshots of the lobby, the solo panel and a
   match at desktop and phone sizes, checks nothing sticks out sideways at narrow widths, and presses
-  every control with trusted input (`--only=lobby,solo,controls,match,restart,moves,feel`: `match` also checks, since 0.0.09, that the hit feed, the awards and the first-game coach overlap no control, the player or the planet's centre at 844x390, 740x360, 640x360 and 1280x720 in both control schemes and both stick sides, and that the end panel fits without scrolling (`feel` runs only that part); `restart` checks that a restart or a
+  every control with trusted input (`--only=lobby,solo,controls,match,restart,moves,feel,skip,keys,names`; since 0.0.11 `restart` also runs `skip` (a two-page Last One Standing round: both people knocked out, the host skips, both pages show the same round end, nobody drawn faster than walking in the next round), `moves` runs `keys` (key caps with a mouse and not with touch, every key doing its job) and `match` runs `names` (a name label never shows a player the sight test calls hidden, and overlaps no control or other label, at four sizes); `match` also checks, since 0.0.09, that the hit feed, the awards and the first-game coach overlap no control, the player or the planet's centre at 844x390, 740x360, 640x360 and 1280x720 in both control schemes and both stick sides, and that the end panel fits without scrolling (`feel` runs only that part); `restart` checks that a restart or a
   new room never leaves the player moving faster than walking; `moves` checks both control schemes and both stick sides with
   trusted multi-touch, and the Jump and Catch buttons). `tools/match.mjs` also plays a short match in which the guest jumps,
   catches the host's throw and steps on a mine, and is hit by a ring shot (0.0.09), and both pages must agree; and both pages must show the same awards at the end of the first match. Both start their own server
@@ -85,7 +85,7 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   this page only); `?controls=stick|tap` (this page's control scheme, not saved). The
   page exposes `window.__moonshot` for checks (`.audio`: the sound's state and per-effect counters
   against their rate caps; `.prof`: frame costs in ms, `own` being the game's code without the
-  drawing; `.render.measure(view, seat)`: where a player and the horizon are on screen; `.coach()`: the first-game coach's step and state (0.0.09); for the hand-over checks
+  drawing, `names` the names over other players (0.0.11); `.names(seat)`: that seat's name label (in sight, shown, opacity, box) and `.skipShown()`: whether the skip to a round's end shows ('host', 'guest' or ''); `.keyCaps()`: whether key caps show; `.render.measure(view, seat)`: where a player and the horizon are on screen; `.coach()`: the first-game coach's step and state (0.0.09); for the hand-over checks
   `.room` (with `hostAddr`, `holdsCode`, `port`), `.block(addr, kind)` / `.unblock()` (an address made
   unreachable with that error) and `.cutLink()` (this page's link ends as if it had died), `.attempts()` (the last tries at a host, with their timings)).
 - Lint/format: none.
@@ -139,4 +139,10 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
 - Go on in the build order of `PLAN.md` (section 4).
 - After any change to the interface, check every control (taps, drags, buttons, keys) against the
   running page, at desktop size and at phone size, before pushing.
-- Keep `README.md`'s "Status" true to what the published version shows.
+- `README.md` is the game's public face (the owner's rule of 2026-12-13): what the game is,
+  screenshots from `docs/screens/`, how to play and run it, the licence. No status paragraph, no
+  release history, no development notes. Retake the screenshots when the game's look changes
+  noticeably.
+- `CHANGELOG.md` is kept up with every release from 0.1.00 on (the owner's rule): before a
+  push, add an entry headed `## 0.1.NN · <date>` with **New**, **Better** and **Fixed** lists
+  that say what a player will notice.

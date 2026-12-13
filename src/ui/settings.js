@@ -2,7 +2,7 @@
 // playing a short sample when let go, and the mute), the controls (a joystick or a tap on the
 // planet to walk, and the joystick's side), feedback (0.0.09: vibration where the browser can,
 // the camera's shake when you are hit, and bringing back the first-game coach), graphics (the render
-// scale), the screen kept awake during a match, and the game's version with a link to the project page. Opened from the
+// scale; 0.0.11: the names over other players), the screen kept awake during a match, and the game's version with a link to the project page. Opened from the
 // gear on the menu, in the lobby and in the game menu; closed by its own button, Escape, or a tap
 // outside it. Every change takes effect at once and is kept in this browser (src/audio/groups.js,
 // src/ui/prefs.js).
@@ -103,6 +103,10 @@ export function createSettings(root, { sound, prefs, wakeAvailable, coachAgain =
   // Feedback (0.0.09): vibration only where the browser can; the shake's default follows the system's reduced motion.
   const vib = canVibrate() ? seg('VIBRATION', [true, false], { true: 'ON', false: 'OFF' }, (v) => prefs.set('vibrate', v), { true: 'A short buzz when you are hit or your rock hits', false: 'No vibration' }) : null;
   if (vib) sync.push(() => vib.show(prefs.get('vibrate')));
+  // Names over the other players (0.0.11): shown only while a player is truly in sight (src/ui/names.js).
+  const names = seg('PLAYER NAMES', [true, false], { true: 'ON', false: 'OFF' }, (v) => prefs.set('names', v),
+    { true: 'A name over each other player you can see', false: 'No names over players' });
+  sync.push(() => names.show(prefs.get('names')));
   const shake = seg('SCREEN SHAKE', ['on', 'off'], { on: 'ON', off: 'OFF' }, (v) => prefs.set('shake', v), { on: 'The view jolts when you are hit', off: 'The view stays still' });
   sync.push(() => shake.show(shakeOn(prefs.get('shake'), reducedMotion()) ? 'on' : 'off'));
   let coachNote = null;
@@ -121,7 +125,7 @@ export function createSettings(root, { sound, prefs, wakeAvailable, coachAgain =
       soundBox,
       h('div', { class: 'set-group', id: 'set-controls' }, h('small', null, 'CONTROLS'), controls.row, side.row),
       h('div', { class: 'set-group', id: 'set-feel' }, h('small', null, 'FEEDBACK'), vib ? vib.row : null, shake.row, coachRow),
-      h('div', { class: 'set-group', id: 'set-graphics' }, h('small', null, 'GRAPHICS'), scale.row),
+      h('div', { class: 'set-group', id: 'set-graphics' }, h('small', null, 'GRAPHICS'), scale.row, names.row),
       h('div', { class: 'set-group', id: 'set-screen' }, h('small', null, 'SCREEN'), wake.row, wakeNote)),
     h('footer', { class: 'set-foot' }, h('span', { class: 'set-version' }, `v${versionText()}`), link));
   const el = h('div', { class: 'settings-shade hidden', id: 'settings' }, card);

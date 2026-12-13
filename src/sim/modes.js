@@ -19,11 +19,13 @@ export const POINTS = Object.freeze({
 
 /**
  * Each mode: a name for menus, whether it has rounds, whether lives count, whether a hit player
- * comes back, and whether hits score points.
+ * comes back, whether hits score points, and (0.0.11) whether the host may skip to the end of a
+ * round once only computer players are still in it (a person out of a Last One Standing round only
+ * watches; in Respawn everyone comes back, so there is never anything to skip).
  */
 export const MODES = Object.freeze({
-  lms: Object.freeze({ id: 'lms', name: 'Last One Standing', short: 'LAST STANDING', rounds: true, lives: true, respawn: false, scored: false }),
-  respawn: Object.freeze({ id: 'respawn', name: 'Respawn', short: 'RESPAWN', rounds: false, lives: false, respawn: true, scored: true }),
+  lms: Object.freeze({ id: 'lms', name: 'Last One Standing', short: 'LAST STANDING', rounds: true, lives: true, respawn: false, scored: false, skip: true }),
+  respawn: Object.freeze({ id: 'respawn', name: 'Respawn', short: 'RESPAWN', rounds: false, lives: false, respawn: true, scored: true, skip: false }),
 });
 
 /** Mode ids in menu order. */
@@ -46,6 +48,18 @@ export function hitPoints(owner, victim, meteor, teamOf, ring = false) {
   const a = teamOf(owner), b = teamOf(victim);
   if (a >= 0 && a === b) return POINTS.mate;
   return ring ? POINTS.ring : POINTS.other;
+}
+
+/**
+ * True if the round may be skipped to its end now (0.0.11): a mode that allows it, the round in
+ * play, and no person still in it (every seat a person plays is out; a seat a computer plays for
+ * someone who dropped out counts as a computer's). Works on the host's players and on a client's
+ * view alike (both have `kind` and `alive`).
+ */
+export function skippable(rules, phase, players) {
+  if (!modeOf(rules).skip || phase !== 'play' || !players || !players.length) return false;
+  for (let i = 0; i < players.length; i++) if (players[i].kind === 'human' && players[i].alive) return false;
+  return true;
 }
 
 /** True if a hit by `owner` on `victim` is on an opponent (not himself, not a team-mate; never a meteor's). */

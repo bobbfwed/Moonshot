@@ -53,6 +53,16 @@
 //               'handover' (the room moves; gen: the generation taking over, addr: where, as announced)}
 // A new host's hold (0.0.08): snapshots then say how long nothing moves; view.hold is the seconds
 // left (0 otherwise) and view.resumeT the host time play goes on at. Throws, jumps and catches wait.
+// The skip to the end of a round (0.0.11; src/net/host.js): while the host works the round out
+// (view.skipping) nothing on the screen moves; when it is done the host's clock has jumped forward,
+// and so does the estimate of it here, by exactly the jump the host announced (the clock samples
+// with it; pongs to pings sent before the news are not used). Everything drawn from before the jump
+// (snapshots kept for interpolation, corrections being blended out, provisional rocks) is dropped
+// and the view starts afresh from the next snapshot, so nothing is drawn racing through the skipped
+// time. Snapshots carry the number of skips (q): one from before the jump is never used after it.
+// view.skippedAt is the local time (ms) the last skip ended (for the "skipped" mark); view.jumps counts
+// skips (the renderer drops its rock trails when it changes). client.skipRound() asks for one (the
+// owner only); client.on('skip', fn) hears { q, on, k, j }.
 import {
   C, createView, applySnapshot, advanceRock, advanceRocks, walkToward, tangentInto, P_FIELDS, PF, SEQ_MOD, S_FIELDS,
   PHASE_CODES, makeRules, worldOfRules, handRadius, makeWalker, walkerFrom, walkStep, setWalkTarget, stopWalk, modeOf,
@@ -128,7 +138,8 @@ export class ClientSession extends Emitter {
     this.next = '';
     this._ck = null;
     this.view = createView();
-    Object.assign(this.view, { mySeat: -1, time: 0, phaseLeft: 0, roundLeft: 0, rules: this.rules, ready: false, handoffs: [], rtt: 0, hold: 0, resumeT: -1 });
+    Object.assign(this.view, { mySeat: -1, time: 0, phaseLeft: 0, roundLeft: 0, rules: this.rules, ready: false, handoffs: [], rtt: 0, hold: 0, resumeT: -1,
+      skipping: false, skippedAt: -1e9, jumps: 0 });
     this._inbox = [];
     this._seq = 0;
     this._pending = [];       // commands the host has not applied yet: { seq, type, target, dir, hSend }
@@ -201,9 +212,15 @@ export class ClientSession extends Emitter {
     this._pending.length = 0;
     this._baseAck = 0;
     this._holdW = 0;           // the newest snapshot's hold (ms left when sent), 0 for none
+    // The skip (0.0.11): skips this match has had as far as this page knows (-1: not known yet, taken
+    // from the first snapshot), the one under way, and when this page last heard of one ending.
+    this._skipNo = -1;
+    this._skipOn = 0;
+    this._skipAt = -Infinity;
     this.view.ready = false;
     this.view.hold = 0;
     this.view.resumeT = -1;
+    this.view.skipping = false;
   }
 
   // ---- Messages --------------------------------------------------------------------------
@@ -219,8 +236,10 @@ export class ClientSession extends Emitter {
   /** A ping's answer: one clock sample. */
   _pong(m) {
     const now = this.clock();
-    // A ping sent before the match began was answered by the old match's clock.
+    // A ping sent before the match began was answered by the old match's clock; one sent before the
+    // news of a skip may have been answered before the host's clock jumped (0.0.11).
     if (this._resetAt != null && m.c < this._resetAt) return;
+    if (m.c < this._skipAt) return;
     const rtt = Math.max(0, now - m.c);
     this.rtt = this.rtt ? this.rtt * 0.8 + rtt * 0.2 : rtt;
     this._z = Math.max(this._z, m.z);
@@ -296,6 +315,7 @@ export class ClientSession extends Emitter {
         this.emit('start', m);
         break;
       case 'snap': this._snap(m); break;
+      case 'skip': this._skipMsg(m); break;
       case 'ev':
         for (const e of m.e) { this.fx.push(e); if (e.seat === this.seat && this.seat >= 0) this._ownEvent(e); }
         if (m.e.length) this.emit('fx', m.e);
@@ -327,6 +347,47 @@ export class ClientSession extends Emitter {
       default: break;
     }
   }
+
+  /**
+   * The skip (0.0.11): begun (nothing moves until it is done), or done: the clock estimate jumps
+   * with the host's, and the view starts afresh from the next snapshot (see the top of this file).
+   */
+  _skipMsg(m) {
+    if (this.status !== 'playing' || m.q <= this._skipNo) return;
+    if (m.on) {
+      if (m.q <= this._skipOn) return;
+      this._skipOn = m.q;
+      this.view.skipping = true;
+      this.emit('skip', { q: m.q, on: true });
+      return;
+    }
+    this._skipNo = m.q;
+    this._skipOn = Math.max(this._skipOn, m.q);
+    const j = m.j;
+    this.offset += j;
+    if (this._offEst !== null) this._offEst += j;
+    for (const s of this._samples) s.off += j;
+    this._skipAt = this.clock();
+    this._pingN = 0; // ping often again for a while
+    // What was drawn belongs to before the jump: start afresh from the next snapshot.
+    this._snaps = [];
+    this._have = false;
+    this._pErr = [];
+    this._rockErr = [];
+    this._rockTau = [];
+    this._prov.length = 0;
+    this._pending.length = 0;
+    this._catch = null;
+    this._lastH = -Infinity;
+    this._jumped = true;
+    this.view.skipping = false;
+    this.view.skippedAt = this.clock();
+    this.view.jumps++;
+    this.emit('skip', { q: m.q, on: false, k: m.k, j });
+  }
+
+  /** The owner only (0.0.11): Last One Standing with only computer players still in the round: skip to its end. */
+  skipRound() { return this._req({ t: 'skip' }); }
 
   /** The checkpoint to take over from: only the heir's, and only of this generation; else null. */
   takeoverCheckpoint() {
@@ -592,6 +653,17 @@ export class ClientSession extends Emitter {
     // A snapshot of the match before (the fast lane may deliver it after the new one's 'start').
     if (this._matchNo >= 0 && m.n != null && m.n !== this._matchNo) return;
     if (this._matchNo < 0 && m.n != null) this._matchNo = m.n;
+    // A snapshot from before the last skip (0.0.11), or one that overtook the news of a skip on the
+    // fast lane, is not used; nor is anything while a skip is under way.
+    const q = m.q || 0;
+    if (this._skipNo < 0) {
+      this._skipNo = q;
+      // The match has been skipped through before this page heard of it (it joined then): clock
+      // samples taken before may come from before the jump. They are forgotten, and the clock is
+      // worked out afresh (from this snapshot, then from new pings).
+      if (q > 0) { this._samples = []; this._offEst = null; this._offSet = false; this._skipAt = this.clock(); this._pingN = 0; }
+    }
+    if (q !== this._skipNo || this.view.skipping) return;
     const t = m.k * C.DT;
     const list = this._snaps;
     let i = list.length;
@@ -652,15 +724,18 @@ export class ClientSession extends Emitter {
     this.view.rtt = this.rtt;
     let had = this._have;
     let H = this.hostTime(now);
-    if (had) {
+    // (While the host works a skipped round out, nothing moves: the view stays as it was.)
+    if (had && !this.view.skipping) {
       if (H < this._lastH) H = this._lastH;
       this._frame(H, dt, false);
     }
     const epoch = this._epoch;
+    this._jumped = false;
     while (this._inbox.length) this._handle(this._inbox.shift());
-    if (!this._have) return;
-    // A new match began in these messages: what was worked out above belongs to the old one.
-    if (epoch !== this._epoch) had = false;
+    if (!this._have || this.view.skipping) return;
+    // A new match began in these messages, or the host's clock jumped (a skip): what was worked out
+    // above belongs to before it.
+    if (epoch !== this._epoch || this._jumped) had = false;
     if (!had) H = this.hostTime(now);
     if (H < this._lastH) H = this._lastH;
     this._lastH = H;

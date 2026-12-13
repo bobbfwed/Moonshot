@@ -60,10 +60,24 @@
 // The knock (src/net/knock.js): every player welcomed gets a link key (gid, key) on his own link; the
 // host keeps them all (KEYS_MAX) and they travel in the checkpoint. A page coming back knocks first
 // and is told nothing unless this host can prove it is the room.
-import { C, createMatch, step, setSeatKind, snapshot, makeRules, modeOf, WORLD_INFO, isWorldId, DEFAULT_LEVEL, isLevel } from '../sim/index.js';
+//
+// The skip (0.0.11, the owner's request: "when only bots are left, allow the host to simulate the
+// rest of the game, instead of waiting to watch"). In Last One Standing, once no person is still in
+// the round, the owner may ask ('skip'). The host then steps the simulation, with no commands (an out
+// person's commands change nothing anyway), until the round ends: a few thousand steps each update,
+// for at most SKIP.BUDGET_MS of the page's time, so the page never freezes. The state is exactly what
+// playing on would have made (the simulation is deterministic). Meanwhile nothing is sent but
+// 'skip {q, on}' at the start (pages stop moving anything), commands are refused and hellos wait.
+// When the round is over the host's clock is moved on to the match's new step, and everyone is told
+// by how much ('skip {q, k, j}'); every snapshot from then on carries q, the number of skips in this
+// match, so one sent before the jump is never drawn after it. The skipped part's events are not
+// sent: no sounds, no hit feed; the scores, places, wins and awards ride in the snapshots as always.
+//   host.skipWhy()                  '' if the owner may skip now, else why not
+//   host.skipRound()                starts the skip (the 'skip' request checks the owner first)
+import { C, createMatch, step, setSeatKind, snapshot, makeRules, modeOf, skippable, WORLD_INFO, isWorldId, DEFAULT_LEVEL, isLevel } from '../sim/index.js';
 import {
   PROTOCOL, PALETTE_SIZE, RANDOM_WORLD, GEN_MAX, checkFromClient, welcome, refuse, lobbyMsg, startMsg, snapMsg, evMsg, pong, bye, chatMsg, nope,
-  awayMsg, ckptMsg, handoverMsg,
+  awayMsg, ckptMsg, handoverMsg, skipMsg,
 } from './protocol.js';
 import { cleanName, cleanChatText, defaultName, ChatRateLimit, CHAT_KEEP } from './chat.js';
 import { Emitter } from './emitter.js';
@@ -101,6 +115,13 @@ export const HANDOVER = Object.freeze({
   HOLD_SNAP_MS: 100,      // snapshots during the hold (no steps run, so none would go otherwise)
 });
 
+/** The skip to the end of a round (0.0.11). */
+export const SKIP = Object.freeze({
+  BUDGET_MS: 30,          // the most of the page's time one update spends on it (the page never freezes)
+  CHUNK_STEPS: 2400,      // ...and the most steps (20 s of play; in tests, whose clock does not move, this bounds it)
+  CHECK_EVERY: 32,        // steps between looks at the clock
+});
+
 /** A seat with nobody on it. A seat keeps its team and its computer player's level whoever sits there. */
 const openSeat = (team = 0, level = DEFAULT_LEVEL) => ({ kind: 'open', peer: null, name: '', color: -1, ready: false, token: '', auto: false, owner: false, dropAt: -1, team, level });
 
@@ -127,10 +148,14 @@ export class HostSession extends Emitter {
    *   long later (0: never by itself; solo play offers "again" instead)
    * @param {string} [o.level]       every seat's computer player level to start with (default normal)
    * @param {number} [o.gen=0]       the room's generation (see the top of this file)
+   * @param {() => number} [o.workClock] a clock (ms) that runs while the page works, for the skip's
+   *   time budget (0.0.11): solo play's game clock stands still within a frame, so the page passes its
+   *   real one; tests leave it out (then `clock`, and the skip's step limit bounds each update)
    */
-  constructor({ clock, seats = 4, seed = 1, rules = null, botsFill = true, lobbyAfterMs = 0, level = DEFAULT_LEVEL, gen = 0 }) {
+  constructor({ clock, seats = 4, seed = 1, rules = null, botsFill = true, lobbyAfterMs = 0, level = DEFAULT_LEVEL, gen = 0, workClock = null }) {
     super();
     this.clock = clock;
+    this.workClock = workClock || clock;
     /** The room's generation: how many times its host has changed. */
     this.gen = Math.max(0, Math.min(GEN_MAX, Math.floor(gen) || 0));
     /** The next address this host announced last (its heir's), '' if none yet: kept after the heir goes. */
@@ -180,6 +205,11 @@ export class HostSession extends Emitter {
     this._gidOf = new Map();
     /** The addresses this host holds now (set by the page: its own id, the code once claimed). */
     this.addresses = [];
+    /** Skips in this match (0.0.11; every snapshot carries it), the one under way ({ q, steps, at }), hellos waiting for it. */
+    this.skipNo = 0;
+    this._skip = null;
+    this._deferred = [];
+    this.lastSkip = null;
   }
 
   /** The addresses this host holds now: only a knock that dialled one of them is answered with a proof. */
@@ -326,6 +356,8 @@ export class HostSession extends Emitter {
     if (!m) { this.stats.bad++; return; }
     // Before the hello only a knock and pings are answered (the fast lane may overtake the hello).
     if (!peer.helloed && m.t !== 'hello' && m.t !== 'ping' && m.t !== 'knock') { this.stats.refused++; return; }
+    // During a skip a hello waits for its end: a newcomer starts from the match as it is after it.
+    if (this._skip && m.t === 'hello') { this._deferred.push([peer, raw]); return; }
     try {
       switch (m.t) {
         case 'hello': this._hello(peer, m); break;
@@ -362,7 +394,7 @@ export class HostSession extends Emitter {
 
   /** The lobby requests and chat. Host-only ones from anyone but the owner change nothing. */
   _request(peer, m) {
-    const ownerOnly = m.t === 'cfg' || m.t === 'seat' || m.t === 'kick' || m.t === 'start' || m.t === 'toLobby' || m.t === 'level' || m.t === 'even';
+    const ownerOnly = m.t === 'cfg' || m.t === 'seat' || m.t === 'kick' || m.t === 'start' || m.t === 'toLobby' || m.t === 'level' || m.t === 'even' || m.t === 'skip';
     if (ownerOnly && !peer.owner) { this.stats.refused++; peer.conn.send(nope('owner')); return; }
     switch (m.t) {
       case 'chat': this._chat(peer, m.text); break;
@@ -378,6 +410,7 @@ export class HostSession extends Emitter {
         if (this.startWhy() || !this.start()) peer.conn.send(nope('start'));
         break;
       case 'toLobby': this.toLobby(); break;
+      case 'skip': if (!this.skipRound()) peer.conn.send(nope('skip')); break;
       default: break;
     }
   }
@@ -430,7 +463,7 @@ export class HostSession extends Emitter {
     const lk = this._linkKey(peer.token);
     peer.conn.send(welcome({ you: peer.seat, lobby: this.lobby(), rules: this.rules, started: this.started, chat: this.chat, away: this.away, owner: peer.owner, gid: lk.gid, key: lk.key }));
     this._lobbyChanged();
-    if (this.started) peer.conn.sendFast(snapMsg(this.state.tick, 0, -1, this.dropped, snapshot(this.state), this.matchNo, this._holdLeft()));
+    if (this.started) peer.conn.sendFast(snapMsg(this.state.tick, 0, -1, this.dropped, snapshot(this.state), this.matchNo, this._holdLeft(), this.skipNo));
     if (!peer.owner) this._system(back ? `${this._nameOf(peer)} is back` : peer.seat < 0 ? `${this._nameOf(peer)} joined · watching` : `${this._nameOf(peer)} joined`);
   }
 
@@ -458,7 +491,7 @@ export class HostSession extends Emitter {
     const now = this.clock();
     peer.tokens = Math.min(CMD_BURST, peer.tokens + (now - peer.tokenT) * CMD_RATE / 1000);
     peer.tokenT = now;
-    if (!this.started || peer.seat < 0 || m.seat !== peer.seat || peer.tokens < 1) {
+    if (!this.started || this._skip || peer.seat < 0 || m.seat !== peer.seat || peer.tokens < 1) {
       this.stats.refusedCmds++;
       // Answered (by refusing), so the player stops predicting it; but not ahead of commands of
       // theirs still waiting for the next step (those are answered when they run).
@@ -619,9 +652,9 @@ export class HostSession extends Emitter {
    * @param {Object} ck   the last checkpoint the heir was sent
    * @param {Object} o    { clock, lobbyAfterMs }
    */
-  static fromCheckpoint(ck, { clock, lobbyAfterMs = 0 } = {}) {
+  static fromCheckpoint(ck, { clock, lobbyAfterMs = 0, workClock = null } = {}) {
     const c = cleanCheckpoint(ck);
-    const h = new HostSession({ clock, seats: c.seatCount, seed: c.seed, rules: c.rules, botsFill: c.botsFill, lobbyAfterMs, level: c.level, gen: c.gen + 1 });
+    const h = new HostSession({ clock, seats: c.seatCount, seed: c.seed, rules: c.rules, botsFill: c.botsFill, lobbyAfterMs, level: c.level, gen: c.gen + 1, workClock });
     h.worldChoice = c.worldChoice;
     h.seatCount = c.seatCount;
     h._banned = new Set(c.banned);
@@ -900,6 +933,7 @@ export class HostSession extends Emitter {
     if (!this.started) return false;
     this.started = false;
     this.state = null;
+    this._dropSkip();
     this._holdTick = -1;
     this._queue.length = 0;
     this._owners.length = 0;
@@ -927,6 +961,8 @@ export class HostSession extends Emitter {
     this.state = createMatch({ seed, seats: this.seats.map((s) => ({ kind: s.kind === 'human' ? 'human' : 'bot', team: s.team, level: s.level })), rules: this.rules });
     // Each match has its number: a snapshot of the one before that arrives late is told apart.
     this.matchNo = (this.matchNo || 0) + 1;
+    this._dropSkip();
+    this.skipNo = 0;
     this._holdTick = -1;
     this._zero = this.clock();
     this.dropped = 0;
@@ -948,6 +984,7 @@ export class HostSession extends Emitter {
     // The heir hears of new chat lines, and of the match, every HANDOVER.CKPT_MS.
     if ((this.started || this._ckDirty) && this.clock() - this._ckAt >= HANDOVER.CKPT_MS) this._sendCheckpoint();
     if (!this.started) { this._lobbyTimeouts(); return; }
+    if (this._skip) { this._skipSome(); return; }
     if (this._holdTick >= 0) {
       // A new host's hold: nothing steps until host time reaches the match's step; snapshots
       // (saying how long is left) keep going so everyone coming back sees where things stand.
@@ -981,6 +1018,89 @@ export class HostSession extends Emitter {
       changed = true;
     }
     if (changed) this._lobbyChanged();
+  }
+
+  // ---- The skip to the end of a round (0.0.11; see the top of this file) ---------------------------
+
+  /**
+   * Why the round cannot be skipped now ('' when it can): 'started' (no match), 'skipping' (one is
+   * under way), 'hold' (a new host's hold), 'mode' (Respawn), 'phase' (not in play), 'people' (a
+   * person is still in the round).
+   */
+  skipWhy() {
+    if (!this.started || !this.state) return 'started';
+    if (this._skip) return 'skipping';
+    if (this._holdTick >= 0) return 'hold';
+    if (!modeOf(this.state.rules).skip) return 'mode';
+    if (this.state.phase !== 'play') return 'phase';
+    return skippable(this.state.rules, this.state.phase, this.state.players) ? '' : 'people';
+  }
+
+  /** Starts working the rest of the round out (see the top of this file). False if it may not now. */
+  skipRound() {
+    if (this.skipWhy()) return false;
+    // Commands waiting for the next step are answered (refused): an out person's change nothing.
+    for (let i = 0; i < this._queue.length; i++) this._owners[i].ack = Math.max(this._owners[i].ack, this._queue[i].seq);
+    this._queue.length = 0;
+    this._owners.length = 0;
+    this.skipNo++;
+    this._skip = { q: this.skipNo, from: this.state.tick, steps: 0, at: this.clock(), updates: 0, longest: 0 };
+    const msg = skipMsg(this.skipNo);
+    for (const p of this.peers.values()) if (p.helloed) p.conn.send(msg);
+    this.emit('skip', { q: this.skipNo, on: true });
+    return true;
+  }
+
+  /** Steps the skip on for at most SKIP.BUDGET_MS (and SKIP.CHUNK_STEPS); ends it when the round is over. */
+  _skipSome() {
+    const sk = this._skip, st = this.state;
+    const t0 = this.workClock();
+    let n = 0;
+    // (The round's own time limit ends it; the last test is a guard against a round that never would.)
+    while (st.phase === 'play' && n < SKIP.CHUNK_STEPS && !(st.phaseEndTick >= 0 && st.tick > st.phaseEndTick + C.TICK_HZ)) {
+      step(st, null);
+      n++;
+      if (n % SKIP.CHECK_EVERY === 0 && this.workClock() - t0 >= SKIP.BUDGET_MS) break;
+    }
+    sk.steps += n;
+    sk.updates++;
+    sk.longest = Math.max(sk.longest, this.workClock() - t0);
+    this.stats.steps += n;
+    if (st.phase !== 'play' || (st.phaseEndTick >= 0 && st.tick > st.phaseEndTick + C.TICK_HZ)) this._skipDone();
+  }
+
+  /**
+   * The skip is over: the host's clock moves on to the match's step (so no step is due and none is
+   * dropped), everyone is told by how much, a snapshot goes at once, the heir gets a checkpoint at
+   * the next update, and hellos that waited are answered.
+   */
+  _skipDone() {
+    const sk = this._skip;
+    this._skip = null;
+    const before = this.hostTime();
+    this._zero = this.clock() - this.dropped - this.state.tick * TICK_MS;
+    const j = this.hostTime() - before;
+    const msg = skipMsg(sk.q, this.state.tick, Math.round(j * 1000) / 1000);
+    for (const p of this.peers.values()) if (p.helloed) p.conn.send(msg);
+    this.lastSkip = { q: sk.q, from: sk.from, to: this.state.tick, steps: sk.steps, updates: sk.updates, longestMs: sk.longest, ms: this.clock() - sk.at, jumpMs: j };
+    this._ckAt = -1e12;
+    this._sendSnaps();
+    this.emit('skip', { q: sk.q, on: false, k: this.state.tick, j });
+    this._flushDeferred();
+  }
+
+  /** A skip is abandoned (the match ended or restarted under it): hellos that waited are answered. */
+  _dropSkip() {
+    if (!this._skip) return;
+    this._skip = null;
+    this._flushDeferred();
+  }
+
+  /** Answers the hellos that waited for a skip to end. */
+  _flushDeferred() {
+    const list = this._deferred;
+    this._deferred = [];
+    for (const [peer, raw] of list) if (this.peers.has(peer.conn)) this._onMessage(peer, raw);
   }
 
   /** In the lobby: seats kept for people who dropped out open after LOBBY.GRACE_MS. */
@@ -1036,7 +1156,7 @@ export class HostSession extends Emitter {
     const w = this._holdLeft();
     this.stats.snaps++;
     for (const p of this.peers.values()) {
-      if (p.helloed) p.conn.sendFast(snapMsg(this.state.tick, p.ack, p.ackTick, this.dropped, s, this.matchNo, w));
+      if (p.helloed) p.conn.sendFast(snapMsg(this.state.tick, p.ack, p.ackTick, this.dropped, s, this.matchNo, w, this.skipNo));
     }
   }
 

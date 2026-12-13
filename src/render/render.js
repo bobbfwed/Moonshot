@@ -7,9 +7,12 @@
 // 0.0.09: a short camera shake when you are hit (opts.shake), a ring shot's gold ring round the world
 // (ringFlourish), the first-game coach's dotted ring at hand height (opts.coachRing), and the camera swinging
 // back to you after watching someone (follow(seat, true)).
+// 0.0.11: lives on every pawn (Last One Standing: the ring at the feet in one arc per life, src/render/lives.js),
+// and the rocks' trails dropped when the match's time jumps (a skip to the end of a round).
 // The frame loop creates no objects: every vector, matrix and colour it needs is made once here.
 import { C, predictPath, launchState, worldOf, heightXYZ, zoneXYZ, ZONE, moonAt, KIND, kindOf, throwSpeed } from '../sim/index.js';
 import { buildWorldScene, disposeWorldScene } from './worldmesh.js';
+import { lifeArcCount, livesLeft, lifeTrack, lifeUpdate, arcLook, lifeBlinking } from './lives.js';
 
 const THREE = globalThis.THREE;
 
@@ -175,6 +178,29 @@ export function createRenderer(canvas) {
   const ringMarkGeo = new THREE.TorusGeometry(0.37, 0.055, 6, 24).rotateX(Math.PI / 2);
   const diamondMarkGeo = new THREE.TorusGeometry(0.46, 0.06, 4, 4).rotateX(Math.PI / 2);
   const xBarGeo = new THREE.BoxGeometry(1.0, 0.06, 0.14);
+  // Lives (0.0.11, Last One Standing): the seat's coloured ring at the feet is split into one arc per
+  // life, lit for a life left and dark for one lost, in the same lit/dark language as the ammo rings
+  // on the body (rocks are bands round the body, team marks a ring or a diamond on the light band:
+  // lives alone lie flat on the ground, in pieces). A life lost blinks white, then goes dark. The arcs
+  // of n lives are made once for each n met (a match's lives never change during it). Respawn has no
+  // lives: the whole ring as before.
+  const LIFE = Object.freeze({ IN: 0.6, OUT: 0.9, GAP: 0.28 });
+  const lifeGeos = new Map();
+  /** The n arcs of n lives (flat, facing up), the first behind the pawn, going round. */
+  function lifeArcs(n) {
+    let list = lifeGeos.get(n);
+    if (!list) {
+      list = [];
+      const gap = n > 1 ? LIFE.GAP : 0, span = (Math.PI * 2 - gap * n) / n;
+      for (let k = 0; k < n; k++) {
+        const start = Math.PI / 2 - span / 2 + k * (span + gap);
+        list.push(new THREE.RingGeometry(LIFE.IN, LIFE.OUT, Math.max(6, Math.ceil(64 / n)), 1, start, span).rotateX(-Math.PI / 2));
+      }
+      lifeGeos.set(n, list);
+    }
+    return list;
+  }
+  const lifeFlashMat = new THREE.MeshBasicMaterial({ color: 0xFFFFFF, transparent: true, opacity: 1, depthWrite: false });
 
   /** One seat's pawn. */
   function makePlayerView(i) {
@@ -233,9 +259,18 @@ export function createRenderer(canvas) {
     xg.position.y = 0.06;
     xg.visible = false;
     g.add(xg);
+    // Lives (0.0.11): arcs made when a match's number of lives is first seen (see LIFE above).
+    const lives = new THREE.Group();
+    lives.position.y = 0.055;
+    lives.visible = false;
+    g.add(lives);
+    const lifeOn = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95, depthWrite: false, side: THREE.DoubleSide });
+    // A life lost: the seat's colour, dark (as an empty ammo ring is), so the slots still count to the match's lives.
+    const lifeOff = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(0.28), transparent: true, opacity: 0.85, depthWrite: false, side: THREE.DoubleSide });
     g.visible = false;
     scene.add(g);
-    return { group: g, base, body, band, markA, markB, ammo, ammoOn: -1, ammoLit: light, ammoOff, marker, ring, catchRing, out: xg, mat, baseMat, hex: color, dim: false };
+    return { group: g, base, body, band, markA, markB, ammo, ammoOn: -1, ammoLit: light, ammoOff, marker, ring, catchRing, out: xg, mat, baseMat, hex: color, dim: false,
+      lives, lifeArcs: [], lifeN: 0, lifeOn, lifeOff, life: lifeTrack(), lifeLooks: new Int8Array(9).fill(-1) };
   }
   const playerViews = SEAT_HEX.map((_, i) => makePlayerView(i));
 
@@ -249,6 +284,23 @@ export function createRenderer(canvas) {
       v.baseMat.color.setHex(hex).multiplyScalar(0.55);
       v.ammoOff.color.setHex(hex).multiplyScalar(0.35);
       v.ring.material.color.setHex(hex);
+      v.lifeOn.color.setHex(hex);
+      v.lifeOff.color.setHex(hex).multiplyScalar(0.28);
+    }
+  }
+
+  /** Gives a pawn the arcs of n lives (0: none); made when a match's lives are first seen, not per frame. */
+  function setLifeArcs(v, n) {
+    for (const m of v.lifeArcs) v.lives.remove(m);
+    v.lifeArcs.length = 0;
+    v.lifeN = n;
+    v.life = lifeTrack();
+    v.lifeLooks.fill(-1);
+    if (!n) { v.lives.visible = false; return; }
+    for (const geo of lifeArcs(n)) {
+      const m = new THREE.Mesh(geo, v.lifeOn);
+      v.lives.add(m);
+      v.lifeArcs.push(m);
     }
   }
 
@@ -634,6 +686,21 @@ export function createRenderer(canvas) {
       v.marker.visible = pl.alive;
       v.out.visible = !pl.alive;
       v.ring.material.opacity = pl.alive ? 0.65 : 0.2;
+      // Lives (0.0.11): the ring split into one arc per life, in a mode with lives.
+      const lifeN = lifeArcCount(view.rules);
+      if (v.lifeN !== lifeN) setLifeArcs(v, lifeN);
+      if (lifeN) {
+        lifeUpdate(v.life, livesLeft(pl, lifeN), clock);
+        const showArcs = pl.alive || lifeBlinking(v.life, clock);
+        v.lives.visible = showArcs;
+        v.ring.visible = !showArcs;
+        if (showArcs) {
+          for (let k = 0; k < lifeN; k++) {
+            const look = arcLook(v.life, k, clock);
+            if (v.lifeLooks[k] !== look) { v.lifeLooks[k] = look; v.lifeArcs[k].material = look === 1 ? v.lifeOn : look === 2 ? lifeFlashMat : v.lifeOff; }
+          }
+        }
+      } else v.ring.visible = true;
       const lit = pl.alive ? pl.carried : 0;
       if (v.ammoOn !== lit) {
         v.ammoOn = lit;
@@ -1033,6 +1100,8 @@ export function createRenderer(canvas) {
   }
 
   const timing = { update: 0, gl: 0 };
+  /** The view's skip count last drawn (0.0.11). */
+  let lastJumps = 0;
   const api = {
     camera,
     cam,
@@ -1107,6 +1176,11 @@ export function createRenderer(canvas) {
       updateFlourish(opts.dt);
       updateCoachRing(opts.coachRing ? pl : null, opts.clock);
       updatePlayers(view, opts.clock, opts);
+      // After a skip (0.0.11) the match's time jumped: the rocks' trails belong to before it.
+      if (view.jumps !== undefined && view.jumps !== lastJumps) {
+        lastJumps = view.jumps;
+        for (const rv of rockViews) { rv.count = 0; rv.head = 0; rv.trail.geometry.setDrawRange(0, 0); }
+      }
       updateRocks(view, opts.frozen ? 0 : opts.dt, opts.clock);
       updateAimPath(opts.aim, opts.clock, time);
       updateJump(opts.jump, opts.mySeat >= 0 ? SEAT_HEX[opts.mySeat] : 0xffffff, opts.clock);

@@ -191,7 +191,8 @@ export function createChat({ send, isMine, overlayRoot, feedRoot }) {
 
   // Enter anywhere in the game opens the chat.
   const onKey = (e) => {
-    if (mode !== 'game' || e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.altKey || open) return;
+    // (0.0.11: not when the game already used the key: Enter skips a round only computer players are left in.)
+    if (mode !== 'game' || e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.altKey || open || e.defaultPrevented) return;
     const tag = e.target && e.target.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
     e.preventDefault();

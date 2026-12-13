@@ -274,11 +274,18 @@ html, body {
   gap: 6px;
 }
 
-#status {
+/* The status label and, beside it (0.0.11), "watch the next player" and the skip. */
+#status-row {
   position: absolute;
   left: 50%;
   top: 58px;
   transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+#status {
   color: var(--muted);
   letter-spacing: 0.16em;
   font-size: 11px;
@@ -377,7 +384,7 @@ html, body {
   .g-labels { font-size: 11px; }
   .g-head { font-size: 9px; }
   .g-num { font-size: 15px; }
-  #status { top: 46px; }
+  #status-row { top: 46px; }
   .modal { padding: 12px 14px; }
   #help .row { height: 23px; }
   .end-title { font-size: 24px; }
@@ -1129,7 +1136,7 @@ body:not([data-screen="game"]) .notice.standing { display: none; }
 
 #pad { position: absolute; bottom: var(--pad); right: var(--pad); display: flex; gap: 8px; align-items: flex-end; }
 #turn .btn { width: var(--turnb); height: var(--turnb); }
-#turn .btn .ico { width: 18px; height: 18px; }
+#turn .btn .ico { width: 24px; height: 24px; }
 
 #stick { position: absolute; bottom: var(--pad); right: var(--pad); width: var(--stick); height: var(--stick); border-radius: 50%;
   background: rgba(18, 24, 40, 0.32); border: 1.5px solid rgba(154, 166, 192, 0.45); display: none; touch-action: none;
@@ -1293,3 +1300,81 @@ body:not([data-screen="game"]) .notice.standing { display: none; }
   .tally.scores.many .sb-team + .sb-row:not(.sb-team) { margin-top: 0; border-top: none; padding-top: 0; height: 19px; }
   .tally.scores.many.teams .sb-row:nth-child(3), .tally.scores.many.teams .sb-row:nth-child(4) { margin-top: 3px; border-top: 1px solid var(--border); padding-top: 3px; height: 22px; }
 }
+
+/* ======================================================================================
+   0.0.11: the skip to the end of a round, key caps on the buttons, the help panel's key table,
+   the names over the other players.
+   ====================================================================================== */
+/* The skip (the host's button; a guest's small mark), "watch the next player", the "skipped" mark. */
+#status-row .btn { width: 34px; height: 34px; border-radius: 9px; }
+#status-row .btn .ico { width: 18px; height: 18px; }
+#btn-skip { width: auto !important; padding: 0 11px; gap: 6px; border-color: var(--amber); background: rgba(255, 191, 60, 0.16); letter-spacing: 0.14em; font-size: 12px; font-weight: 700; }
+#btn-skip .ico { stroke: var(--amber); }
+#btn-skip .ico .fill { fill: var(--amber); }
+.skip-note { height: 28px; padding: 0 7px; opacity: 0.75; }
+.skip-note .ico { width: 16px; height: 16px; stroke: var(--muted); }
+.skip-note .ico .fill { fill: var(--muted); }
+#status .st-ico { display: inline-flex; }
+#status .st-ico .ico { width: 15px; height: 15px; stroke: var(--amber); }
+#status .st-ico .ico .fill { fill: var(--amber); }
+#status.skip-mark { color: var(--amber); border-color: rgba(255, 191, 60, 0.5); }
+@media (max-height: 500px), (max-width: 900px) {
+  #status-row .btn { width: 32px; height: 32px; }
+  #btn-skip { font-size: 11px; padding: 0 9px; }
+}
+
+/* Key caps: the key that does what a button does, in its corner; only with a keyboard (body.kbd). */
+#hud .btn { position: relative; }
+.kc { display: none; }
+body.kbd .kc {
+  display: block; position: absolute; right: 2px; bottom: 2px; min-width: 11px; height: 11px; padding: 0 2px;
+  border: 1px solid rgba(244, 241, 234, 0.4); border-radius: 3px; background: rgba(11, 16, 32, 0.85);
+  color: var(--text); font-size: 8px; line-height: 9px; font-weight: 700; letter-spacing: 0.02em; text-align: center;
+  pointer-events: none; z-index: 2; font-family: var(--mono);
+}
+body.kbd #btn-skip .kc { position: static; margin-left: 2px; }
+body.kbd .ammo.swap { position: relative; }
+body.kbd .kc.kc-swap { right: -7px; bottom: auto; top: -2px; }
+
+/* Help: how to play by touch and mouse beside every key in one table. */
+#help { max-width: calc(100vw - 2 * var(--pad)); }
+.help-cols { display: flex; gap: 20px; align-items: flex-start; }
+.help-how { flex: none; }
+.key-table { display: grid; grid-template-columns: auto auto; column-gap: 9px; row-gap: 3px; align-items: center; font-size: 11px; color: var(--muted); padding-left: 16px; border-left: 1px solid var(--border); }
+.key-table .kh { grid-column: 1 / span 2; color: var(--muted); font-size: 9.5px; letter-spacing: 0.2em; margin-bottom: 2px; }
+.key-table .kk { display: inline-flex; gap: 3px; justify-content: flex-end; }
+.key-table .kk b { display: inline-block; min-width: 17px; padding: 1px 4px; border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 4px; color: var(--text); font-size: 10px; font-weight: 600; text-align: center; line-height: 13px; }
+.key-table .kt { white-space: nowrap; }
+@media (max-height: 500px) {
+  .help-cols { gap: 14px; }
+  .key-table { row-gap: 1px; padding-left: 12px; font-size: 10.5px; }
+  .key-table .kk b { line-height: 12px; padding: 0 3px; font-size: 9.5px; }
+  #help .row { height: 21px; }
+  #help .btn { margin-top: 6px; height: 36px; }
+}
+@media (max-width: 700px) {
+  .key-table .kt { white-space: normal; max-width: 190px; }
+}
+
+/* Names over the other players (src/ui/names.js): placed by transform each frame; hidden unless .on. */
+#names { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.nm {
+  position: absolute; left: 0; top: 0; display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 6px 0 4px;
+  border-radius: 6px; background: rgba(11, 16, 32, 0.62); border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--text); font-size: 11px; font-weight: 600; white-space: nowrap; visibility: hidden; will-change: transform, opacity;
+}
+.nm.on { visibility: visible; }
+.nm.bot { color: var(--muted); font-weight: 500; }
+.nm-sw { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.nm .tm { width: 8px; height: 8px; border-width: 1.5px; }
+.nm .tm.b { width: 6px; height: 6px; }
+.nm-n { max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
+.nm-pips { display: inline-flex; gap: 2px; margin-left: 1px; }
+.nm-pips i { width: 5px; height: 5px; border-radius: 50%; border: 1px solid var(--c); opacity: 0.8; }
+.nm-pips i.on { background: var(--c); opacity: 1; }
+@media (max-height: 500px) {
+  .nm { height: 16px; font-size: 10px; padding: 0 5px 0 3px; gap: 3px; }
+  .nm-n { max-width: 84px; }
+}
+/* The view-turn icons' planet has a faint line across it (its horizon). */
+.ico .thin { stroke-width: 1.1; opacity: 0.6; }

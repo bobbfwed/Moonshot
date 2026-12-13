@@ -28,6 +28,8 @@
 //                    kick {i}                             removes the person on seat i
 //                    start {}                             starts the match (when allowed)
 //                    toLobby {}                           ends the match: everyone back to the lobby
+//                    skip {}                              Last One Standing, only computer players still in
+//                                                         the round: work the rest of it out now (0.0.11)
 //   host -> client   proof {mac} / not-room {}            the answer to a knock (src/net/knock.js)
 //                    welcome {v, ok, you, lobby, rules, started, chat, away, owner, gid, key}   gid, key: your
 //                                                         link key in this room (keep it; knock with it)
@@ -41,13 +43,19 @@
 //                                                the only address a guest ever tries besides his host's);
 //                                                heirYou: it is you
 //                    start {you, rules, seats, n}         the match begins (also: a restart); n: its number
-//                    snap {k, a, at, z, s, n, w?}         snapshot (fast lane, of match n): host step k, the
+//                    snap {k, a, at, z, s, n, w?, q?}     snapshot (fast lane, of match n): host step k, the
 //                                                         last command number applied from you (a)
 //                                                         and the step it took effect (at), the
 //                                                         host's dropped time in ms (z), and the
 //                                                         snapshot itself (s; see src/sim/snapshot.js);
 //                                                         w: ms until a new host's "NEW HOST" hold ends
-//                                                         (nothing moves until then; 0 or absent: none)
+//                                                         (nothing moves until then; 0 or absent: none);
+//                                                         q: how many skips this match has had (0 or absent:
+//                                                         none): a snapshot from before the last skip is dropped
+//                    skip {q, on: true} / skip {q, k, j}  (0.0.11) the host is working the rest of the round out
+//                                                         (nothing moves meanwhile), then: it is done, the match
+//                                                         is at step k and the host's clock jumped j ms (the
+//                                                         clock estimate moves with it)
 //                    ckpt {ck}                            to the heir only: everything a new host needs
 //                                                         (src/net/checkpoint.js); never shown or logged
 //                    handover {gen, addr}                 the room moves to `addr` as generation `gen`: the
@@ -82,14 +90,17 @@ import { GID_RE, KEY_RE, NONCE_RE, MAC_RE } from './knock.js';
  * the hold, room tokens in the hello. 7 (0.0.08): the link key in the welcome (gid, key), the knock and
  * its answers (proof, not-room). 5 and 6 were versions of 0.0.08 never published. 8 (0.0.09): ring
  * shots (ring: true on a hit event), snapshot version 4 (the awards' counters once a match has ended).
+ * 9 (0.0.11): the skip to the end of a round (skip both ways, q on snap, nope 'skip').
  */
-export const PROTOCOL = 8;
+export const PROTOCOL = 9;
 /** The highest generation a message may carry (a counter, not a limit on hand-overs). */
 export const GEN_MAX = 1e6;
 /** Longest address (a PeerJS id or a channel name; see src/net/transports.js). */
 const ADDR_RE = /^moonshot-v1-[A-Za-z0-9_-]{1,64}$/;
 /** The longest "NEW HOST" hold a snapshot may announce (ms). */
 const HOLD_MAX_MS = 60000;
+/** The largest jump of the host's clock a skip may announce (ms; a round is at most a few minutes). */
+const SKIP_JUMP_MAX_MS = 1e7;
 /** Longest player name in a message (names are cleaned to 14 characters; see src/net/chat.js). */
 export const NAME_MAX = 16;
 /** Player colours to choose from (src/render/render.js PALETTE_CSS). */
@@ -112,7 +123,7 @@ export const SEED_MAX = 4294967295;
 /** Reasons a lobby gives for not being able to start. */
 export const START_WHY = Object.freeze(['', 'started', 'players', 'ready', 'teams']);
 /** Reasons for 'nope'. */
-export const NOPE_WHY = Object.freeze(['chat-fast', 'color', 'start', 'seat', 'cfg', 'kick', 'owner', 'team', 'level', 'even']);
+export const NOPE_WHY = Object.freeze(['chat-fast', 'color', 'start', 'seat', 'cfg', 'kick', 'owner', 'team', 'level', 'even', 'skip']);
 /** Longest token. */
 const TOKEN_MAX = 64;
 /** Most chat lines in a welcome. */
@@ -148,7 +159,14 @@ export const knockMsg = (gid, nonce, addr) => ({ t: 'knock', gid, nonce, addr })
 export const refuse = (why) => ({ t: 'welcome', v: PROTOCOL, ok: false, why });
 export const lobbyMsg = (lobby, you, owner = false, heirYou = false) => ({ t: 'lobby', you, owner, heirYou, ...lobby });
 export const startMsg = ({ you, rules, seats, n = 0 }) => ({ t: 'start', you, rules, seats, n });
-export const snapMsg = (k, a, at, z, s, n = 0, w = 0) => (w > 0 ? { t: 'snap', k, a, at, z, s, n, w: Math.ceil(w) } : { t: 'snap', k, a, at, z, s, n });
+export const snapMsg = (k, a, at, z, s, n = 0, w = 0, q = 0) => {
+  const m = { t: 'snap', k, a, at, z, s, n };
+  if (w > 0) m.w = Math.ceil(w);
+  if (q > 0) m.q = q;
+  return m;
+};
+/** The skip (0.0.11): begun (no `k`), or done at step k with the host's clock moved on by j ms. */
+export const skipMsg = (q, k = -1, j = 0) => (k < 0 ? { t: 'skip', q, on: true } : { t: 'skip', q, k, j });
 export const ckptMsg = (ck) => ({ t: 'ckpt', ck });
 export const handoverMsg = (gen, addr) => ({ t: 'handover', gen, addr });
 export const evMsg = (k, e) => ({ t: 'ev', k, e });
@@ -233,6 +251,7 @@ function fromClient(m) {
     case 'even': return { t: 'even' };
     case 'start': return { t: 'start' };
     case 'toLobby': return { t: 'toLobby' };
+    case 'skip': return { t: 'skip' };
     default: return null;
   }
 }
@@ -322,8 +341,12 @@ function fromHost(m) {
       if (!isInt(m.k, 0, 2 ** 40) || !isInt(m.a, 0, MAX_SEQ) || !isInt(m.at, -1, 2 ** 40) || !isNum(m.z, 0, 1e12)) return null;
       const s = decodeSnapshot(m.s);
       if (!s || s[1] !== m.k) return null;
-      return { t: 'snap', k: m.k, a: m.a, at: m.at, z: m.z, s, n: isInt(m.n, 0, MAX_SEQ) ? m.n : 0, w: isInt(m.w, 0, HOLD_MAX_MS) ? m.w : 0 };
+      return { t: 'snap', k: m.k, a: m.a, at: m.at, z: m.z, s, n: isInt(m.n, 0, MAX_SEQ) ? m.n : 0, w: isInt(m.w, 0, HOLD_MAX_MS) ? m.w : 0, q: isInt(m.q, 0, MAX_SEQ) ? m.q : 0 };
     }
+    case 'skip':
+      if (!isInt(m.q, 1, MAX_SEQ)) return null;
+      if (m.on === true) return { t: 'skip', q: m.q, on: true };
+      return isInt(m.k, 0, 2 ** 40) && isNum(m.j, -SKIP_JUMP_MAX_MS, SKIP_JUMP_MAX_MS) ? { t: 'skip', q: m.q, k: m.k, j: m.j, on: false } : null;
     // A checkpoint is only kept on arrival; it is checked field by field when it is used (a new
     // host is built from it by HostSession.fromCheckpoint, which refuses anything malformed).
     case 'ckpt': return isObj(m.ck) && isInt(m.ck.gen, 0, GEN_MAX - 1) ? { t: 'ckpt', ck: m.ck } : null;

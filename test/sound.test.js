@@ -86,9 +86,10 @@ test('screen preferences: defaults, saving, bad values, storage that throws', ()
   assert.equal(p.set('renderScale', 'huge'), false);
   assert.equal(p.set('wakeLock', 'no'), false);
   assert.equal(p.set('other', true), false);
+  assert.equal(p.set('names', 'yes'), false); // 0.0.11: names over other players, on or off
   assert.equal(heard, 2);
-  assert.deepEqual(JSON.parse(store.m.get(PREFS_KEY)), { renderScale: 'half', wakeLock: false, controls: 'auto', stickSide: 'right', vibrate: true, shake: 'auto' });
-  assert.deepEqual(createPrefs(store).all(), { renderScale: 'half', wakeLock: false, controls: 'auto', stickSide: 'right', vibrate: true, shake: 'auto' });
+  assert.deepEqual(JSON.parse(store.m.get(PREFS_KEY)), { renderScale: 'half', wakeLock: false, controls: 'auto', stickSide: 'right', vibrate: true, shake: 'auto', names: true });
+  assert.deepEqual(createPrefs(store).all(), { renderScale: 'half', wakeLock: false, controls: 'auto', stickSide: 'right', vibrate: true, shake: 'auto', names: true });
   assert.deepEqual(readPrefs(memStore({ [PREFS_KEY]: JSON.stringify({ renderScale: 7, wakeLock: 'x' }) })), PREF_DEFAULTS);
   assert.deepEqual(readPrefs(memStore({ [PREFS_KEY]: '{oops' })), PREF_DEFAULTS);
   const broken = createPrefs(memStore({}, true));

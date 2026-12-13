@@ -20,6 +20,11 @@
 // the screen's edge when you are hit, a mark at the centre when your rock hits someone, "+1" or
 // "+2" (a ring shot) rising from the thrower's chip in Respawn, an eye on the chip of the player you
 // watch while out, the moves' controls dimmed while out, and the awards under the end panel's table.
+// 0.0.11: a key cap in the corner of every button that has a key (shown only with a keyboard: body.kbd),
+// the view-turn buttons drawn as the planet under a curved arrow, every key in one table in help, the
+// skip to the end of a round beside the status label (the host's button; a guest's mark), "watch the
+// next player" there while watching, and the layer for the names over other players (src/ui/names.js).
+// ui.skip: 'host' | 'guest' | '' (whether the skip shows, and as what); ui.skipAgo: s since the last skip ended.
 import { h, setText, setClass, setStyle } from './dom.js';
 import { SEAT_CSS, OUTCOME_CSS } from '../render/render.js';
 import { C, LAND_LIMIT_SPEED, LOST_SPEED, CIRCULAR_SPEED, modeOf } from '../sim/index.js';
@@ -32,8 +37,13 @@ const ICONS = {
   timer: '<svg viewBox="0 0 36 36" class="ring"><circle cx="18" cy="18" r="15" class="track"></circle><circle cx="18" cy="18" r="15" class="arc"></circle></svg>',
   restart: '<svg viewBox="0 0 24 24" class="ico"><path d="M19 12a7 7 0 1 1-2.05-4.95"></path><path d="M19 4.5v4h-4" class="join"></path></svg>',
   pause: '<svg viewBox="0 0 24 24" class="ico ico-pause"><path d="M9 6v12M15 6v12"></path></svg><svg viewBox="0 0 24 24" class="ico ico-play hidden"><path d="M8 5.5l11 6.5-11 6.5z" class="join"></path></svg>',
-  left: '<svg viewBox="0 0 24 24" class="ico"><path d="M8 7a8 8 0 1 1-2.5 7"></path><path d="M4 4.5l4 2.5-1 4.5" class="join"></path></svg>',
-  right: '<svg viewBox="0 0 24 24" class="ico"><path d="M16 7a8 8 0 1 0 2.5 7"></path><path d="M20 4.5l-4 2.5 1 4.5" class="join"></path></svg>',
+  // 0.0.11: turning the view is the planet with a curved arrow over it (the restart's round arrow is
+  // a different picture), the arrow's head on the side the view turns to.
+  left: '<svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="15.5" r="4.4"></circle><path d="M9.6 14.2h4.8" class="thin"></path><path d="M19.6 11A8.6 8.6 0 0 0 4.4 11"></path><path d="M3.4 7.4l1 3.6 3.6-1.1" class="join"></path></svg>',
+  right: '<svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="15.5" r="4.4"></circle><path d="M9.6 14.2h4.8" class="thin"></path><path d="M4.4 11A8.6 8.6 0 0 1 19.6 11"></path><path d="M20.6 7.4l-1 3.6-3.6-1.1" class="join"></path></svg>',
+  // 0.0.11: the skip to the end of a round (fast forward to a bar), and "watch the next player".
+  skip: '<svg viewBox="0 0 24 24" class="ico"><path d="M3.5 6.5l7 5.5-7 5.5zM11 6.5l7 5.5-7 5.5z" class="fill"></path><path d="M20.2 6.5v11"></path></svg>',
+  watchNext: '<svg viewBox="0 0 24 24" class="ico"><path d="M1.5 12C3.8 8.2 6.6 6.6 10 6.6S16.2 8.2 18.5 12C16.2 15.8 13.4 17.4 10 17.4S3.8 15.8 1.5 12z" class="join"></path><circle cx="10" cy="12" r="2.4" class="fill"></circle><path d="M19.6 8.6l3 3.4-3 3.4" class="join"></path></svg>',
   rotate: '<svg viewBox="0 0 48 48" class="ico big"><rect x="15" y="6" width="18" height="30" rx="3"></rect><path d="M8 40a18 18 0 0 0 26 2"></path><path d="M30 38l4 4-5 2" class="join"></path></svg>',
   menu: '<svg viewBox="0 0 24 24" class="ico"><path d="M5 7h14M5 12h14M5 17h14"></path></svg>',
   drag: '<svg id="drag" class="hidden" aria-hidden="true"><line id="drag-line" x1="0" y1="0" x2="0" y2="0"></line><circle id="drag-origin" cx="0" cy="0" r="7"></circle><circle id="drag-tip" cx="0" cy="0" r="4"></circle></svg>',
@@ -100,6 +110,8 @@ const shortName = (name, max) => {
 
 /** Respawn's 'back in n' texts, made once (the status is compared every frame). */
 const BACK_IN = Array.from({ length: 10 }, (_, n) => `BACK IN ${n}`);
+/** s the "skipped to the end" mark shows after a skip (0.0.11). */
+const SKIP_MARK_S = 2.5;
 /** Chips turn compact above this many players. */
 const COMPACT_OVER = 4;
 /** s a chip's name shows after a tap on a compact chip. */
@@ -118,13 +130,18 @@ const STD_SPEEDS = { ring: CIRCULAR_SPEED, landLimit: LAND_LIMIT_SPEED, lost: LO
  * Builds the HUD inside `root`. `on` holds the buttons' actions:
  *   restart(), pause(), help(force), again(), canAgain(), chip(seat), leave(), lobby(), canLobby(),
  *   mute() (toggles the sound's mute), settings() (opens the settings panel)
- * and (0.0.07) swap() (the rocks in hand), with the moves' elements jumpBtn, catchBtn, stick, stickKnob.
+ * and (0.0.07) swap() (the rocks in hand), with the moves' elements jumpBtn, catchBtn, stick, stickKnob;
+ * (0.0.11) skip() (the host skips to the end of a round only computer players are left in) and
+ * watchNext() (while watching: the next player still in).
  * Returns { update(view, ui), layoutGauge(gaugeFrac), flashHit(seat), flashNoRock(seat), flashCatch(),
  *   radarCanvas, turnLeft, turnRight, chatSlot, setMenu(open), menuOpen(), setMuted(on), setControls(scheme, side) }.
  */
 export function createHud(root, on) {
   const el = {};
-  const btn = (id, title, icon, fn) => h('button', { class: 'btn', id, title, 'aria-label': title, html: icon, onclick: fn });
+  // A button's key cap (0.0.11): the key that does the same, in the button's corner; shown only on a
+  // device with a keyboard (style.css: body.kbd). The text is this file's own (never a player's).
+  const kc = (key) => (key ? `<span class="kc" aria-hidden="true">${key}</span>` : '');
+  const btn = (id, title, icon, fn, key = '') => h('button', { class: 'btn', id, title, 'aria-label': title, html: icon + kc(key), onclick: fn });
 
   el.dragLayer = h('div', { class: 'drag-layer', html: ICONS.drag });
   el.players = h('div', { id: 'players' });
@@ -134,13 +151,13 @@ export function createHud(root, on) {
   el.timer = h('div', { class: 'chip stat', id: 'timer', title: 'round time', html: ICONS.timer });
   el.timer.append(el.timerN = h('span', { id: 'timer-n' }, '3:00'));
   el.timerArc = el.timer.querySelector('.arc');
-  el.pause = btn('btn-pause', 'pause (P)', ICONS.pause, () => on.pause());
-  el.restart = btn('btn-restart', 'restart (R)', ICONS.restart, () => on.restart());
-  el.help = h('button', { class: 'btn', id: 'btn-help', title: 'help (H)', 'aria-label': 'help', onclick: () => on.help() }, h('span', { class: 'q' }, '?'));
+  el.pause = btn('btn-pause', 'pause (P)', ICONS.pause, () => on.pause(), 'P');
+  el.restart = btn('btn-restart', 'restart (R)', ICONS.restart, () => on.restart(), 'R');
+  el.help = h('button', { class: 'btn', id: 'btn-help', title: 'help (H)', 'aria-label': 'help', onclick: () => on.help(), html: `<span class="q">?</span>${kc('H')}` });
   el.chatSlot = h('span', { class: 'chat-slot' });
   el.menuBtn = btn('btn-menu', 'menu', ICONS.menu, () => setMenu(!menuOpen));
   // Mute: its own sound would be muted by the tap that turns it off, so it plays none of the clicks.
-  el.mute = btn('btn-mute', 'mute (M)', SETTINGS_ICONS.sound + SETTINGS_ICONS.muted, () => on.mute());
+  el.mute = btn('btn-mute', 'mute (M)', SETTINGS_ICONS.sound + SETTINGS_ICONS.muted, () => on.mute(), 'M');
   el.mute.dataset.sound = 'none';
   el.mute.setAttribute('aria-pressed', 'false');
   el.soundIco = el.mute.querySelector('.ico-sound');
@@ -183,8 +200,8 @@ export function createHud(root, on) {
       h('div', { class: 'g-bar' }, el.zDrop, el.zOrbit, el.zEsc, el.gCirc, el.gGhost, el.gFill, el.gMarker)),
     h('div', { class: 'g-num' }, el.gSpeed = h('span', null, '--'), h('small', null, 'u/s')));
 
-  el.left = btn('btn-left', 'turn view (Z)', ICONS.left, null);
-  el.right = btn('btn-right', 'turn view (X)', ICONS.right, null);
+  el.left = btn('btn-left', 'turn the view left (Z or ,)', ICONS.left, null, 'Z');
+  el.right = btn('btn-right', 'turn the view right (X or .)', ICONS.right, null, 'X');
   // Held to turn, many times a minute: no click sound each time.
   el.left.dataset.sound = 'none';
   el.right.dataset.sound = 'none';
@@ -192,10 +209,10 @@ export function createHud(root, on) {
   // The moves: Jump (hold) and Catch (a press), each with its own finger (src/ui/input.js), so they
   // make their own sounds, not the button click.
   el.jumpFill = h('span', { class: 'act-fill' });
-  el.jumpBtn = h('button', { class: 'btn act touch-own', id: 'btn-jump', title: 'jump: hold to charge (Space)', 'aria-label': 'jump: hold to charge, let go to jump', 'data-sound': 'none', html: ICONS.jump });
+  el.jumpBtn = h('button', { class: 'btn act touch-own', id: 'btn-jump', title: 'jump: hold to charge (Space)', 'aria-label': 'jump: hold to charge, let go to jump', 'data-sound': 'none', html: ICONS.jump + kc('SPACE') });
   el.jumpBtn.prepend(el.jumpFill);
   el.catchSweep = h('span', { class: 'act-sweep' });
-  el.catchBtn = h('button', { class: 'btn act touch-own', id: 'btn-catch', title: 'catch (E)', 'aria-label': 'catch an incoming rock', 'data-sound': 'none', html: ICONS.catch });
+  el.catchBtn = h('button', { class: 'btn act touch-own', id: 'btn-catch', title: 'catch (E)', 'aria-label': 'catch an incoming rock', 'data-sound': 'none', html: ICONS.catch + kc('E') });
   el.catchBtn.prepend(el.catchSweep);
   el.pad = h('div', { id: 'pad' }, el.catchBtn, el.jumpBtn);
   // The joystick (the joystick scheme only): a base and a knob that follows the thumb.
@@ -222,7 +239,18 @@ export function createHud(root, on) {
   el.edge = h('div', { id: 'edge' });
   el.hitMark = h('div', { id: 'hitmark', html: ICONS.hitmark });
 
-  el.status = h('div', { id: 'status', class: 'chip hidden' });
+  // The status label, and beside it (0.0.11): "watch the next player" while you watch, and once only
+  // computer players are left in a Last One Standing round the skip to its end (the host's button;
+  // a guest sees a small mark that the host can skip).
+  el.statusIco = h('span', { class: 'st-ico hidden', html: ICONS.skip });
+  el.statusText = h('span', { class: 'st-text' });
+  el.status = h('div', { id: 'status', class: 'chip hidden' }, el.statusIco, el.statusText);
+  el.watchNext = btn('btn-watch', 'watch the next player (V)', ICONS.watchNext, () => on.watchNext && on.watchNext(), 'V');
+  el.skipBtn = h('button', { class: 'btn', id: 'btn-skip', title: 'skip to the end of the round (Enter)', 'aria-label': 'skip to the end of the round',
+    html: `${ICONS.skip}<span class="sk-t">SKIP</span>${kc('ENTER')}`, onclick: () => on.skip && on.skip() });
+  el.skipNote = h('span', { class: 'chip skip-note', id: 'skip-note', title: 'only computer players are left: the host can skip to the end of the round', 'aria-label': 'the host can skip to the end of the round', html: ICONS.skip });
+  el.statusRow = h('div', { id: 'status-row' }, el.status, el.watchNext, el.skipBtn, el.skipNote);
+  for (const e of [el.watchNext, el.skipBtn, el.skipNote]) e.classList.add('hidden');
   // Respawn's scoreboard: team totals (team play), then everyone by score, yours marked.
   el.board = h('div', { id: 'board', class: 'panel hidden', 'aria-label': 'scores' });
   el.countLabel = h('div', { class: 'count-label' });
@@ -232,18 +260,35 @@ export function createHud(root, on) {
   const row = (key, text, cls = '') => h('div', { class: `row${cls ? ` ${cls}` : ''}` }, typeof key === 'string' ? h('span', { class: 'key' }, key) : key, h('span', null, text));
   const iconKey = (icon) => h('span', { class: 'key key-ico', html: icon });
   const kindMarks = h('span', { class: 'key key-kinds' }, h('i', { class: 'k-heavy' }), h('i', { class: 'k-split' }), h('i', { class: 'k-mine' }));
+  // Every key in one compact table (0.0.11), beside how to play by touch and mouse.
+  const keyRow = (keys, text) => [h('span', { class: 'kk' }, ...keys.map((k) => h('b', null, k))), h('span', { class: 'kt' }, text)];
+  el.keyTable = h('div', { class: 'key-table', 'aria-label': 'keys' },
+    h('div', { class: 'kh' }, 'KEYS'),
+    ...keyRow(['W', 'A', 'S', 'D'], 'walk (or the arrows)'),
+    ...keyRow(['SPACE'], 'hold, let go: jump'),
+    ...keyRow(['E', 'F'], 'catch'),
+    ...keyRow(['Q'], 'swap the rocks in hand'),
+    ...keyRow(['Z', ','], 'turn the view left'),
+    ...keyRow(['X', '.'], 'turn the view right'),
+    ...keyRow(['ESC'], 'cancel a throw'),
+    ...keyRow(['V'], 'when out: watch the next (Shift: back)'),
+    ...keyRow(['ENTER'], 'chat · host: skip (only CPUs left)'),
+    ...keyRow(['P', 'R'], 'pause, restart (solo)'),
+    ...keyRow(['H', '?'], 'help'),
+    ...keyRow(['M'], 'sound on / off'));
   el.helpPanel = h('div', { id: 'help', class: 'panel modal hidden' },
-    row('STICK', 'push: walk that way', 'only-stick'),
-    row('TAP', 'walk there', 'only-tap'),
-    row('DRAG', 'pull back, release: throw'),
-    row('LEN', 'drag length = power'),
-    row(iconKey(ICONS.jump), 'hold, let go: jump (Space)'),
-    row(iconKey(ICONS.catch), 'as it arrives: catch (E)'),
-    row(kindMarks, 'heavy · splitter · mine (Q swaps)'),
-    row('WASD', 'walk'),
-    row('Z X', 'turn view'),
-    row('CHIP · V', 'when out: watch another player'),
-    row('M', 'sound on / off'),
+    h('div', { class: 'help-cols' },
+      h('div', { class: 'help-how' },
+        row('STICK', 'push: walk that way', 'only-stick'),
+        row('TAP', 'walk there', 'only-tap'),
+        row('DRAG', 'pull back, release: throw'),
+        row('LEN', 'drag length = power'),
+        row(iconKey(ICONS.jump), 'hold, let go: jump'),
+        row(iconKey(ICONS.catch), 'as it arrives: catch'),
+        row(kindMarks, 'heavy · splitter · mine'),
+        row(iconKey(ICONS.left), 'turn the view'),
+        row('CHIP', 'when out: watch another player')),
+      el.keyTable),
     h('button', { class: 'btn wide', onclick: () => on.help(false) }, 'OK'),
     h('div', { class: 'version' }, `v${versionText()}`));
 
@@ -265,7 +310,9 @@ export function createHud(root, on) {
   el.matchPanel = h('div', { id: 'match-end', class: 'panel modal hidden' }, el.matchTitle, el.matchSub, el.matchTally, el.awards,
     h('div', { class: 'end-buttons' }, el.again, el.lobbyBtn), el.matchNote);
 
-  el.hud = h('div', { id: 'hud', class: 'ctl-tap side-right' }, el.edge, topbar, el.board, el.feed, radar, el.gauge, el.stick, el.pad, turn, el.status, el.count, el.hitMark, el.helpPanel, el.roundPanel, el.matchPanel, el.menuPanel);
+  // The names over other players (0.0.11, src/ui/names.js) live in their own layer, under everything else.
+  el.names = h('div', { id: 'names', 'aria-hidden': 'true' });
+  el.hud = h('div', { id: 'hud', class: 'ctl-tap side-right' }, el.names, el.edge, topbar, el.board, el.feed, radar, el.gauge, el.stick, el.pad, turn, el.statusRow, el.count, el.hitMark, el.helpPanel, el.roundPanel, el.matchPanel, el.menuPanel);
   el.rotate = h('div', { id: 'rotate', html: ICONS.rotate }, h('div', null, 'ROTATE'));
   root.append(el.dragLayer, el.hud, el.rotate);
   el.drag = el.dragLayer.querySelector('#drag');
@@ -318,7 +365,7 @@ export function createHud(root, on) {
       // The name sits beside the marks on a wide screen and above them on a small one (style.css).
       // Your own rock marks swap the two rocks in hand when tapped (not the chip's own tap).
       const ammoBox = ammo.length ? h('div', { class: `ammo${i === mySeat ? ' swap' : ''}`, title: i === mySeat ? 'swap the rocks in hand (Q)' : null,
-        onclick: i === mySeat ? (e) => { e.stopPropagation(); if (on.swap) on.swap(); } : null }, ammo) : null;
+        onclick: i === mySeat ? (e) => { e.stopPropagation(); if (on.swap) on.swap(); } : null }, ammo, i === mySeat ? h('span', { class: 'kc kc-swap', 'aria-hidden': 'true' }, 'Q') : null) : null;
       const chip = h('div', { class: `chip pchip${compact ? ' compact' : ''}${i === mySeat ? ' me' : ''}${name ? ' named' : ''}`, onclick: () => { on.chip(i); showName(i); }, title: nameOf(names, i, mySeat) },
         pl.team >= 0 ? teamMark(pl.team) : null,
         name ? h('span', { class: 'pname' }, shortName(name, maxName)) : null,
@@ -606,8 +653,11 @@ export function createHud(root, on) {
     // Status chip.
     const me = view.players[ui.mySeat];
     let status = '';
+    // The skip (0.0.11): under way, then "skipped" for a moment on every page.
+    const skipMark = view.skipping ? 'SKIPPING TO THE END' : ui.skipAgo >= 0 && ui.skipAgo < SKIP_MARK_S ? 'SKIPPED TO THE END' : '';
     // Help and settings cover the middle of the screen: no label peeks out from behind them.
     if (ui.helpOpen || ui.settingsOpen) status = '';
+    else if (skipMark) status = skipMark;
     else if (ui.paused) status = 'PAUSED';
     else if (ui.demo) status = view.sudden ? 'DEMO · SUDDEN DEATH' : 'DEMO';
     else if (ui.mySeat < 0) status = ui.online && ui.seatFree ? (lifeMode ? 'WATCHING · YOU PLAY NEXT ROUND' : 'WATCHING · YOU PLAY IN A MOMENT') : 'WATCHING';
@@ -616,9 +666,19 @@ export function createHud(root, on) {
     else if (view.sudden && view.phase === 'play') status = 'SUDDEN DEATH · NEXT POINT WINS';
     if (cache.status !== status) {
       cache.status = status;
-      setText(el.status, status);
+      setText(el.statusText, status);
       setClass(el.status, 'hidden', !status);
+      setClass(el.statusIco, 'hidden', !skipMark || status !== skipMark);
+      setClass(el.status, 'skip-mark', !!skipMark && status === skipMark);
     }
+    // Beside it (0.0.11): watch the next player while watching in play; the skip (the host's button, a
+    // guest's mark). Nothing while help or the settings are open.
+    const covered = ui.helpOpen || ui.settingsOpen;
+    const watchOn = !covered && !ui.demo && view.phase === 'play' && !view.skipping && (ui.mySeat < 0 || (me && !me.alive));
+    const skipOn = !covered && ui.skip === 'host', noteOn = !covered && ui.skip === 'guest';
+    if (cache.watchOn !== watchOn) { cache.watchOn = watchOn; setClass(el.watchNext, 'hidden', !watchOn); }
+    if (cache.skipOn !== skipOn) { cache.skipOn = skipOn; setClass(el.skipBtn, 'hidden', !skipOn); }
+    if (cache.noteOn !== noteOn) { cache.noteOn = noteOn; setClass(el.skipNote, 'hidden', !noteOn); }
 
     // Countdown, then GO for a moment.
     // A new host's hold (0.0.08) counts down the same way, under NEW HOST.
@@ -774,6 +834,8 @@ export function createHud(root, on) {
     gauge: el.gauge,
     /** The HUD's root, for layers that live with it (the coach). */
     root: el.hud,
+    /** The layer the names over other players go in (0.0.11, src/ui/names.js). */
+    namesLayer: el.names,
     /** A player was hit: their chip flashes. */
     flashHit(seat) { if (chips[seat]) pulse(chips[seat].chip, 'flash'); },
     /** No rock to throw: your rock marks blink and the gauge shakes. */
