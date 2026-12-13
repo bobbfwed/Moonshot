@@ -237,6 +237,12 @@ code could occupy in advance and so draw the players to himself. Decided instead
   the room in two.
 - After taking over, the new host also claims the plain code as soon as it is free, so joining
   by code works as before.
+- A host must prove it is the room before a returning player tells it anything (added after a
+  second review). An address alone proves nothing: when a host's page dies, its address is free
+  for anyone who knows it. So each player gets a secret key from the host when first welcomed;
+  the keys travel to the heir with the copy of the match. A returning player first asks the
+  page at the address to prove it knows his key, and only then says who he is. A newcomer
+  joining by code has nothing to check, exactly as before.
 - A player's permanent identity never leaves his browser: each room gets a token made from it
   and the room code, so a host learns nothing he could use in another room.
 
