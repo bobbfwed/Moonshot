@@ -176,8 +176,10 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
 - After taking over, the new host tries to claim the plain room code: often at first, then
   every 30 seconds, giving up after 5 minutes with one notice ("New players cannot join by
   code right now").
-- Rejoin after a reload is offered for 10 minutes and forgotten when the player leaves on
-  purpose or the room is gone.
+- Rejoin after a reload is offered for 10 minutes. (Changed in 0.0.10: it is also offered
+  after pressing Leave, since a host who leaves may want back into the room another player now
+  hosts, and a Leave can be a slip. It is forgotten only when the room is known to be over or
+  closed to this player.)
 - The hand-over on closing a page uses the browser's "page hidden for good" event only, and is
   best effort: a phone that does not let the messages out falls back to the 12-second path.
 - Known limits, accepted: the heir holds what a host holds (he is trusted like a host);
@@ -325,6 +327,7 @@ One release per push. Every commit message ends with the release it belongs to.
 | 6 | Sound effects, settings, install as an app (done, 0.0.04); a pass on real phones (open) | 0.0.04 | mostly done |
 | 7 | The room survives its host (another player's browser takes over the match; a Rejoin button after a reload), tuning by many matches | 0.0.08 | done, pushed |
 | 8 | Feel and feedback (section 3.8; maintainer's additions under the owner's "add what makes it more fun") | 0.0.09 | done, pushed |
+| 9 | Polish from a test of the published 0.0.09 in a real browser: Rejoin still offered after pressing Leave, end panel names beside their colour marks, the menu's gear and the settings panel on a phone held sideways | 0.0.10 | in progress |
 
 Everything the owner listed is now built. What stands between this and 0.1.00 is the pass on
 real phones (step 6), which needs the owner, and fixing what it finds.
