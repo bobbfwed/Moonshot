@@ -20,8 +20,9 @@
 //                                            seq is the thrower's command number modulo SEQ_MOD)
 //     [3, mx, my, mz, timer]                 lost; a meteor comes down at m in `timer` s
 //     [4, x, y, z, vx, vy, vz]               a meteor, falling
-import { C, R0, LAND_R } from './constants.js';
-import { rockStep } from './physics.js';
+import { C } from './constants.js';
+import { rockStep, rockContact, groundBelow, handRadius, CONTACT } from './physics.js';
+import { worldOf } from './worlds.js';
 import { tangentInto } from './vec.js';
 
 export const SNAP_VERSION = 1;
@@ -44,7 +45,7 @@ const maskOf = (seats) => seats.reduce((m, s) => m | (1 << s), 0);
 /** Seats in a bit mask, written into `out`. */
 function seatsOf(mask, out) {
   out.length = 0;
-  for (let s = 0; s < C.MAX_SEATS; s++) if (mask & (1 << s)) out.push(s);
+  for (let s = 0; s < C.SIM_MAX_SEATS; s++) if (mask & (1 << s)) out.push(s);
   return out;
 }
 
@@ -98,7 +99,7 @@ function newViewRock(id) {
 
 /** An empty view, ready for applySnapshot(). */
 export function createView() {
-  return { tick: 0, t: 0, phase: 'countdown', phaseEndTick: 0, round: 0, playStartTick: 0, winners: [],
+  return { tick: 0, t: 0, rockT: 0, phase: 'countdown', phaseEndTick: 0, round: 0, playStartTick: 0, winners: [],
     endReason: '', matchWinners: [], players: [], rocks: [] };
 }
 
@@ -106,9 +107,10 @@ export function createView() {
  * Writes a snapshot into a view (made by createView), reusing its objects. The snapshot must
  * already be checked (see decodeSnapshot in src/net/protocol.js). Returns the view.
  */
-export function applySnapshot(view, snap) {
+export function applySnapshot(view, snap, W = worldOf(view)) {
   view.tick = snap[1];
   view.t = snap[1] * C.DT;
+  view.rockT = view.t;
   view.phase = PHASE_CODES[snap[2]];
   view.phaseEndTick = snap[3];
   view.round = snap[4];
@@ -122,7 +124,7 @@ export function applySnapshot(view, snap) {
   for (let i = 0; i < ps.length; i++) applyPlayer(view, view.players[i], ps[i]);
   while (view.rocks.length < rs.length) view.rocks.push(newViewRock(view.rocks.length));
   view.rocks.length = rs.length;
-  for (let k = 0; k < rs.length; k++) applyRock(view, view.rocks[k], rs[k]);
+  for (let k = 0; k < rs.length; k++) applyRock(view, view.rocks[k], rs[k], W);
   return view;
 }
 
@@ -147,7 +149,7 @@ function applyPlayer(view, pl, e) {
 }
 
 /** One rock's entry into a view rock. */
-function applyRock(view, rk, e) {
+function applyRock(view, rk, e, W) {
   const kind = e[0];
   const prevMode = rk.mode, prevOwner = rk.owner, prevSeq = rk.seq;
   rk.mp = null; rk.timer = 0; rk.meteor = false; rk.owner = -1; rk.holder = -1; rk.seq = 0;
@@ -156,7 +158,7 @@ function applyRock(view, rk, e) {
     rk.mode = 'held';
     rk.holder = e[1];
     const h = view.players[e[1]];
-    if (h) { rk.p[0] = h.u[0] * R0; rk.p[1] = h.u[1] * R0; rk.p[2] = h.u[2] * R0; }
+    if (h) { const hr = handRadius(W, h.u); rk.p[0] = h.u[0] * hr; rk.p[1] = h.u[1] * hr; rk.p[2] = h.u[2] * hr; }
   } else if (kind === RK.FLYING || kind === RK.METEOR) {
     const was = prevMode === 'flying' && prevOwner === (kind === RK.FLYING ? e[7] : -1) &&
       prevSeq === (kind === RK.FLYING ? e[8] : 0);
@@ -178,27 +180,27 @@ function applyRock(view, rk, e) {
 }
 
 /**
- * Carries one flying rock forward by dt seconds with the host's integrator (in steps of at most
- * C.DT). A rock that reaches the ground is put down there; one that flies past ESCAPE_R is
- * marked 'gone' until the host says where its meteor will fall. Returns the rock's mode.
+ * Carries one flying rock forward by dt seconds with the host's integrator and contact test (in
+ * steps of at most C.DT), from sim time t (for the moon). A rock that reaches the ground is put
+ * down there; one that is lost (escape, lava, the moon) is marked 'gone' until the host says
+ * where its meteor will fall. Returns the rock's mode. Makes no objects.
  */
-export function advanceRock(rk, dt) {
+export function advanceRock(rk, dt, W, t = 0) {
   if (rk.mode !== 'flying' || !(dt > 0)) return rk.mode;
   const n = Math.max(1, Math.ceil(dt / C.DT - 1e-6));
   const h = dt / n;
   const p = rk.p;
   for (let i = 0; i < n; i++) {
-    rockStep(p, rk.v, h);
-    const r = Math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
-    if (r <= LAND_R) {
-      const k = C.R / r;
-      p[0] *= k; p[1] *= k; p[2] *= k;
+    rockStep(p, rk.v, h, W, t + i * h);
+    const c = rockContact(W, p, t + (i + 1) * h);
+    if (c === CONTACT.GROUND) {
+      groundBelow(W, p, p);
       rk.v[0] = 0; rk.v[1] = 0; rk.v[2] = 0;
       rk.mode = 'ground';
       rk.meteor = false;
       break;
     }
-    if (r > C.ESCAPE_R) { rk.mode = 'gone'; break; }
+    if (c !== CONTACT.NONE) { rk.mode = 'gone'; break; }
   }
   return rk.mode;
 }
@@ -206,27 +208,31 @@ export function advanceRock(rk, dt) {
 /**
  * Carries a view's rocks forward by dt seconds without a new snapshot: flying rocks follow
  * gravity exactly as on the host, a lost rock's meteor timer runs down and its meteor starts to
- * fall on time, and held rocks stay at their holder's hand. Hits are left to the host.
+ * fall on time, and held rocks stay at their holder's hand. Hits are left to the host. The
+ * view keeps the sim time its rocks are at in `rockT` (set by applySnapshot), for the moon.
+ * W: the world (a view made by createView has no rules of its own: pass it).
  */
-export function advanceRocks(view, dt) {
+export function advanceRocks(view, dt, W = worldOf(view)) {
   if (!(dt > 0)) return view;
+  const t0 = view.rockT != null ? view.rockT : view.t;
   for (const rk of view.rocks) {
-    if (rk.mode === 'flying') advanceRock(rk, dt);
+    if (rk.mode === 'flying') advanceRock(rk, dt, W, t0);
     else if (rk.mode === 'incoming') {
       rk.timer -= dt;
       if (rk.timer <= 0 && rk.mp) {
         const late = -rk.timer;
         rk.mode = 'flying'; rk.meteor = true; rk.owner = -1; rk.seq = 0; rk.timer = 0;
-        const a = C.R + C.METEOR_START_ALT;
+        const a = W.radius + C.METEOR_START_ALT;
         rk.p[0] = rk.mp[0] * a; rk.p[1] = rk.mp[1] * a; rk.p[2] = rk.mp[2] * a;
         rk.v[0] = -rk.mp[0] * C.METEOR_START_SPEED; rk.v[1] = -rk.mp[1] * C.METEOR_START_SPEED; rk.v[2] = -rk.mp[2] * C.METEOR_START_SPEED;
         rk.mp = null;
-        advanceRock(rk, late);
+        advanceRock(rk, late, W, t0 + dt - late);
       }
     } else if (rk.mode === 'held') {
       const h = view.players[rk.holder];
-      if (h) { rk.p[0] = h.u[0] * R0; rk.p[1] = h.u[1] * R0; rk.p[2] = h.u[2] * R0; }
+      if (h) { const hr = handRadius(W, h.u); rk.p[0] = h.u[0] * hr; rk.p[1] = h.u[1] * hr; rk.p[2] = h.u[2] * hr; }
     }
   }
+  view.rockT = t0 + dt;
   return view;
 }

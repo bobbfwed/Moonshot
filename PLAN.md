@@ -89,6 +89,21 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
 - The service worker does nothing; it exists only so a phone offers "install". There is no
   offline play.
 
+### Worlds and terrain (0.1.02), decided while building it
+- The seven worlds are standard, pebble, giant, rift, cinder, frost and twin; `docs/WORLDS.md`
+  describes the data and how to add one. Until the lobby offers them, a solo match takes
+  `?world=<id>`.
+- Slopes never stop a walker; only cover and lava do. A walker finds his way round them over a
+  coarse grid of the world, re-planned every 8 steps so each browser plans the same path as the
+  host.
+- A rock that lands on cover drops to its foot. A rock lying on dust is half buried and takes
+  0.6 seconds to dig out.
+- Lava swallows rocks; they come back as meteors. Meteors land on free ground only.
+- Every world must still allow some full ring orbits, and every spawn must be reachable from
+  every other: both are tested for twenty seeds of each world.
+- Measured over twenty all-computer matches per world: rounds average 50 seconds (pebble) to
+  98 seconds (twin), with 6 to 13 hits a minute. No world needed retuning on those numbers.
+
 ## 3. Design of what is still to be built
 
 These are the maintainer's working designs for the owner's choices. Numbers are starting points
@@ -155,7 +170,7 @@ One release per push. Every commit message ends with the release it belongs to.
 | 0 | The single-device toy, published | 0.0.01 | done, pushed |
 | 1 | Multiplayer-ready core: host and client parts, 2-4 seats, rounds and matches, solo play through the same path with simulated lag | 0.0.02 | done, pushed |
 | 2 | Online play: connections, relay, room codes, menu, lobby, chat, lost-connection handling | 0.1.00 | done, pushed |
-| 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon | 0.1.01 on | in progress |
+| 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon (done, 0.1.02); the host choosing a world in the lobby (next) | 0.1.02 | mostly done |
 | 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | | planned |
 | 5 | Moves and rocks: jump, catch, the special rock kinds | | planned |
 | 6 | Sound effects, settings, install as an app (done, 0.1.01); a pass on real phones (open) | 0.1.01 | mostly done |
