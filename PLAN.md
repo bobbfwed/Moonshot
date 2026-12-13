@@ -312,6 +312,37 @@ the world, is not recognised. All of it with pictures and marks, not words.
 - Up to three awards under the end-of-match table (ring shots, best aim, catches, longest shot).
 - A first-game coach shown as moving pictures: the throw, the walk, the orbit mark.
 
+### 3.9 The owner's six changes of 2026-12-13, then version 0.1.00
+(owner) After playing, the owner asked for six changes and said the release with them is 0.1.00.
+His words are in the two briefs under `.claude/briefs/`. How they are being built:
+
+Release 0.0.11:
+- Skip when only computer players are left: in Last One Standing, once no person is still in
+  the round, the host has a button that works the rest of the round out at once, with the same
+  result as playing it. (Read as "the rest of the round": everyone is back in the next round.)
+- Turning the view: the keys Z and X stay; the arrow keys and comma / full stop are added; with
+  a keyboard, every on-screen button that has a key shows it; the view buttons get their own
+  icon (they looked like restart).
+- Names over the other players, shown only while most of that player is truly visible (not
+  behind the horizon, terrain or cover), so a name never gives a hidden player away. Computer
+  players are named by seat, dimmer. A setting turns names off.
+- Lives on the player model in the same language as the rings for rocks carried, and as pips
+  after the name.
+
+Release 0.1.00, the end of a round as one sequence:
+- The winner (camera on him, name large), then the highlights (at most 15 seconds, at most 5
+  clips), then the standings, then the next round.
+- Highlights are chosen by a score that puts people first: a person hitting a person counts
+  three times a hit between computer players; ring shots, jump shots, catches, close calls and
+  the hit that decided the round count extra; a clip between computer players is used only
+  when fewer than three clips involve a person.
+- Each player can skip his own highlights; the next round starts when everyone has finished or
+  skipped, and never later than the full length. A setting turns highlights off.
+- Standings: taken from the game the owner named is the idea only (results that build up: this
+  round's win pops in, rows slide to their new order, the leader marked), in this game's own
+  look. One pip per round win needed, so "who is winning and how far from the match" is read
+  at a glance; the top bar shows the round and the pips during play.
+
 ## 4. Build order and status
 
 One release per push. Every commit message ends with the release it belongs to.
@@ -328,9 +359,11 @@ One release per push. Every commit message ends with the release it belongs to.
 | 7 | The room survives its host (another player's browser takes over the match; a Rejoin button after a reload), tuning by many matches | 0.0.08 | done, pushed |
 | 8 | Feel and feedback (section 3.8; maintainer's additions under the owner's "add what makes it more fun") | 0.0.09 | done, pushed |
 | 9 | Polish from a test of the published 0.0.09 in a real browser: Rejoin still offered after pressing Leave, end panel names beside their colour marks, the menu's gear and the settings panel on a phone held sideways | 0.0.10 | done, pushed |
+| 10 | The owner's changes after playing, part 1: skip when only computer players are left, view keys and key labels, names over visible players, lives on the player (section 3.9) | 0.0.11 | in progress |
+| 11 | The owner's changes, part 2: the end of a round as winner, highlights, standings (section 3.9) | 0.1.00 | planned |
 
-Everything the owner listed is now built. What stands between this and 0.1.00 is the pass on
-real phones (step 6), which needs the owner, and fixing what it finds.
+Everything the owner listed is now built. (owner, 2026-12-13) The owner has played it and decided: the release that
+completes steps 10 and 11 is version 0.1.00.
 
 ## 5. Open questions for the owner
 
