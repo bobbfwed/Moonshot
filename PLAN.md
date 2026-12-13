@@ -274,6 +274,19 @@ code could occupy in advance and so draw the players to himself. Decided instead
 - A player's permanent identity never leaves his browser: each room gets a token made from it
   and the room code, so a host learns nothing he could use in another room.
 
+### 3.8 Feel and feedback (maintainer's addition, release 0.0.09)
+Added under the owner's "add what makes it more fun". Reason: the rules are complete, but a
+match is hard to read at a glance and the game's signature skill, a rock thrown right round
+the world, is not recognised. All of it with pictures and marks, not words.
+- Feeling a hit: a short screen shake, a red edge flash, a phone vibration; settings for both.
+- A hit feed without words: who, how (which rock kind), whom.
+- Ring shots: a hit by a rock that went at least three quarters of the way round the world is
+  marked, has its own sound, and scores 2 points in Respawn (1 life as usual otherwise). To be
+  undone or retuned if it gives more than about a third of the points.
+- After being knocked out, the camera follows a player who is still in.
+- Up to three awards under the end-of-match table (ring shots, best aim, catches, longest shot).
+- A first-game coach shown as moving pictures: the throw, the walk, the orbit mark.
+
 ## 4. Build order and status
 
 One release per push. Every commit message ends with the release it belongs to.
@@ -288,7 +301,7 @@ One release per push. Every commit message ends with the release it belongs to.
 | 5 | Moves and rocks: jump, catch, the special rock kinds; joystick controls | 0.0.07 | done, pushed |
 | 6 | Sound effects, settings, install as an app (done, 0.0.04); a pass on real phones (open) | 0.0.04 | mostly done |
 | 7 | The room survives its host (another player's browser takes over the match; a Rejoin button after a reload), tuning by many matches | 0.0.08 | done, pushed |
-| 8 | Feel and feedback, from play-testing (maintainer's additions under the owner's "add what makes it more fun") | 0.0.09 | planned |
+| 8 | Feel and feedback (section 3.8; maintainer's additions under the owner's "add what makes it more fun") | 0.0.09 | in progress |
 
 Everything the owner listed is now built. What stands between this and 0.1.00 is the pass on
 real phones (step 6), which needs the owner, and fixing what it finds.
