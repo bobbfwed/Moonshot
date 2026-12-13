@@ -115,6 +115,10 @@ class Page {
   async touchAt(type, x, y) {
     await this.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y, id: 1, radiusX: 4, radiusY: 4, force: 1 }] });
   }
+  /** Several fingers at once: `points` is [{ id, x, y }] (the fingers down after this event). */
+  async touches(type, points) {
+    await this.send('Input.dispatchTouchEvent', { type, touchPoints: points.map((q) => ({ x: q.x, y: q.y, id: q.id, radiusX: 4, radiusY: 4, force: 1 })) });
+  }
   async tap(x, y) { await this.touchAt('touchStart', x, y); await sleep(30); await this.touchAt('touchEnd', x, y); }
   /** A press here, use the page's own buttons and fields: it clicks (or taps) the element's middle. */
   async press(selector) {

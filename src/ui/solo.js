@@ -1,6 +1,7 @@
 // The solo panel: what Solo in the menu opens before a match against computer players. The world
 // (src/ui/worldpick.js, with "random" and a new layout), how many computer players, how strong
-// they are (one level for all), and the mode; then Start. The last choice is kept in this browser
+// they are (one level for all), the mode, and whether some rocks are special (heavy, splitters,
+// mines); then Start. The last choice is kept in this browser
 // (moonshot.solo). Until a first match has been played to its end (moonshot.played), the strength
 // starts at easy; after that at normal, unless the player picked one himself.
 import { h, setText, setClass } from './dom.js';
@@ -38,6 +39,7 @@ export function loadSoloChoice() {
     level: levelPicked ? s.level : hasPlayed() ? 'normal' : 'easy',
     levelPicked,
     mode: MODE_IDS.includes(s.mode) ? s.mode : 'lms',
+    specialRocks: s.specialRocks !== false,
   };
 }
 /** Keeps the solo choice for next time. */
@@ -70,6 +72,7 @@ export function createSoloPanel(root, { choice, onStart, onBack }) {
   };
   const levelSeg = seg(LEVEL_IDS, 'STRENGTH', (v) => h('span', { class: 'seg-lvl' }, levelMark(v), LEVEL_TEXT[v]), 'level', 'solo-level', () => { c.levelPicked = true; });
   const modeSeg = seg(MODE_IDS, 'MODE', (m) => MODES[m].short, 'mode', 'solo-mode');
+  const rocksSeg = seg([true, false], 'SPECIAL ROCKS', (v) => (v ? 'ON' : 'OFF'), 'specialRocks', 'solo-rocks');
   const botsN = h('span', { class: 'step-n', id: 'solo-bots-n', 'aria-live': 'polite' });
   const down = h('button', { type: 'button', class: 'btn step', id: 'solo-bots-down', title: 'Fewer computer players', 'aria-label': 'Fewer computer players', html: ICONS.minus, onclick: () => { c.bots = Math.max(1, c.bots - 1); refresh(); } });
   const up = h('button', { type: 'button', class: 'btn step', id: 'solo-bots-up', title: 'More computer players', 'aria-label': 'More computer players', html: ICONS.plus, onclick: () => { c.bots = Math.min(C.MAX_SEATS - 1, c.bots + 1); refresh(); } });
@@ -81,7 +84,7 @@ export function createSoloPanel(root, { choice, onStart, onBack }) {
       h('div', { class: 'solo-head' }, back, h('h2', { class: 'solo-title' }, 'SOLO')),
       h('div', { class: 'solo-body' },
         h('div', { class: 'solo-world' }, h('small', { class: 'solo-label' }, 'WORLD'), world.el),
-        h('div', { class: 'solo-side settings' }, botsRow, levelSeg.row, modeSeg.row, start))));
+        h('div', { class: 'solo-side settings' }, botsRow, levelSeg.row, modeSeg.row, rocksSeg.row, start))));
   root.replaceChildren(el);
 
   function refresh() {
@@ -89,7 +92,7 @@ export function createSoloPanel(root, { choice, onStart, onBack }) {
     setText(botsN, String(c.bots));
     down.disabled = c.bots <= 1;
     up.disabled = c.bots >= C.MAX_SEATS - 1;
-    for (const s of [levelSeg, modeSeg]) {
+    for (const s of [levelSeg, modeSeg, rocksSeg]) {
       s.buttons.forEach((b, k) => {
         const on = s.values[k] === c[s.key];
         setClass(b, 'on', on);

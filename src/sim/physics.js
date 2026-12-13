@@ -15,10 +15,11 @@ const mA = [0, 0, 0];
 
 /**
  * One velocity-Verlet step, in place: gravity from the planet (and the moon, if the world has
- * one, at sim time t and t + dt). Symplectic, so orbits keep their energy and do not spiral.
+ * one, at sim time t and t + dt; `withMoon` false leaves it out: the moon does not pull players
+ * in the air). Symplectic, so orbits keep their energy and do not spiral.
  */
-export function rockStep(p, v, dt, W, t = 0) {
-  const mu = W.mu, moon = W.moon;
+export function rockStep(p, v, dt, W, t = 0, withMoon = true) {
+  const mu = W.mu, moon = withMoon ? W.moon : null;
   let r2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
   let k = -mu / (r2 * Math.sqrt(r2));
   let ax = k * p[0], ay = k * p[1], az = k * p[2];
@@ -111,7 +112,7 @@ const pp = [0, 0, 0], pv = [0, 0, 0];
  * Predicts a rock's free flight with exactly the integrator and contact test the simulation uses.
  * p0, v0: start position and velocity. opts.t0 (sim time at the start, for the moon),
  * opts.duration (s), opts.sampleEvery (steps between stored points), opts.out (Float32Array for
- * xyz points; optional), opts.onStep(p, time) (optional; return true to stop early).
+ * xyz points; optional), opts.onStep(p, time, v) (optional; return true to stop early).
  * Returns { outcome: 'land'|'orbit'|'escape', lost: ''|'lava'|'moon'|'escape', count, landPoint,
  * landTime, endTime }. A rock that lands in lava is 'land' (it is lost there); one that hits the
  * moon is 'escape'.
@@ -134,7 +135,7 @@ export function predictPath(W, p0, v0, opts = {}) {
     const time = i * C.DT;
     let store = i % every === 0;
     let stop = false;
-    if (opts.onStep && opts.onStep(p, time) === true) { endTime = time; outcome = 'stopped'; stop = true; store = true; }
+    if (opts.onStep && opts.onStep(p, time, v) === true) { endTime = time; outcome = 'stopped'; stop = true; store = true; }
     if (!stop) {
       const c = rockContact(W, p, t0 + time);
       if (c !== CONTACT.NONE) {
@@ -162,9 +163,13 @@ export function launchState(W, u, dir, speed) {
   return { p: scale(u, handRadius(W, u)), v: scale(w, speed), dir: w };
 }
 
-/** The centre of a player's hit sphere, written into `out` (gh: the ground height under him, if known). */
+/**
+ * The centre of a player's hit sphere, written into `out`. gh: the height of his feet above the
+ * world's radius, when known (the host's players; it includes a jump's height); a client's view
+ * player has alt instead (his feet's height above the ground, 0 unless in the air).
+ */
 export function bodyCentre(W, pl, out = [0, 0, 0]) {
-  const r = W.radius + (pl.gh != null ? pl.gh : height(W, pl.u)) + C.BODY_CENTRE_HEIGHT;
+  const r = W.radius + (pl.gh != null ? pl.gh : height(W, pl.u) + (pl.alt || 0)) + C.BODY_CENTRE_HEIGHT;
   out[0] = pl.u[0] * r; out[1] = pl.u[1] * r; out[2] = pl.u[2] * r;
   return out;
 }
@@ -185,8 +190,11 @@ export function findThreats(state, seat, horizon, radius, out = [], W = worldOf(
   const r2max = radius * radius;
   const steps = Math.ceil(horizon / C.DT);
   const t0 = state.t || 0;
-  for (let k = 0; k < state.rocks.length; k++) {
-    const rock = state.rocks[k];
+  // A splitter's parts (the host keeps them apart from the rocks, in state.frags) are threats too:
+  // they are numbered after the rocks (index = rocks.length + part slot).
+  const nr = state.rocks.length, nf = state.frags ? state.frags.length : 0;
+  for (let k = 0; k < nr + nf; k++) {
+    const rock = k < nr ? state.rocks[k] : state.frags[k - nr];
     if (rock.mode === 'flying') {
       // Quick reject: in `horizon` seconds a rock moves at most |v|T + g T^2 / 2 (gravity never
       // exceeds the surface value above the lowest ground), so far rocks cannot reach us.

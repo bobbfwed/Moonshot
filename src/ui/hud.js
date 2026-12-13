@@ -9,6 +9,12 @@
 // With more than four players the chips turn compact (colour, team mark, the mode's number; your
 // own also shows your rocks): names are in the scoreboard and on a tap of a chip. Team-mates' chips
 // sit together, team A (the ring) first.
+// Moves (0.0.07): the Jump button (hold: it fills as it charges; dim while a jump cannot start), the
+// Catch button (a press flashes it; the lockout after it shows as a sweep; dim while rooted), the
+// joystick (in the joystick scheme), and the rock marks on your chip, each the shape of its rock's
+// kind, first to be thrown first (a tap on them swaps the two). Where they sit depends on the control
+// scheme and the joystick's side (setControls): the stick in its corner, Jump and Catch in the other,
+// the radar moved up out of that corner; with tap to walk, Jump and Catch bottom right.
 import { h, setText, setClass, setStyle } from './dom.js';
 import { SEAT_CSS, OUTCOME_CSS } from '../render/render.js';
 import { C, LAND_LIMIT_SPEED, LOST_SPEED, CIRCULAR_SPEED, modeOf } from '../sim/index.js';
@@ -25,7 +31,12 @@ const ICONS = {
   rotate: '<svg viewBox="0 0 48 48" class="ico big"><rect x="15" y="6" width="18" height="30" rx="3"></rect><path d="M8 40a18 18 0 0 0 26 2"></path><path d="M30 38l4 4-5 2" class="join"></path></svg>',
   menu: '<svg viewBox="0 0 24 24" class="ico"><path d="M5 7h14M5 12h14M5 17h14"></path></svg>',
   drag: '<svg id="drag" class="hidden" aria-hidden="true"><line id="drag-line" x1="0" y1="0" x2="0" y2="0"></line><circle id="drag-origin" cx="0" cy="0" r="7"></circle><circle id="drag-tip" cx="0" cy="0" r="4"></circle></svg>',
+  jump: '<svg viewBox="0 0 24 24" class="ico"><path d="M5 19c2-9 12-9 14 0"></path><path d="M12 13V4M8.5 7.5L12 4l3.5 3.5" class="join"></path></svg>',
+  catch: '<svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="7.5"></circle><circle cx="12" cy="12" r="2.6" class="fill"></circle><path d="M12 1.5v3M12 19.5v3M1.5 12h3M19.5 12h3"></path></svg>',
 };
+
+/** The rock kinds' class names for their marks (src/sim/rocks.js ids: plain, heavy, splitter, mine). */
+const KIND_CLASS = ['k-plain', 'k-heavy', 'k-split', 'k-mine'];
 
 /** m:ss for a number of seconds (rounded up). */
 const fmtTime = (t) => {
@@ -62,8 +73,9 @@ const STD_SPEEDS = { ring: CIRCULAR_SPEED, landLimit: LAND_LIMIT_SPEED, lost: LO
  * Builds the HUD inside `root`. `on` holds the buttons' actions:
  *   restart(), pause(), help(force), again(), canAgain(), chip(seat), leave(), lobby(), canLobby(),
  *   mute() (toggles the sound's mute), settings() (opens the settings panel)
- * Returns { update(view, ui), layoutGauge(gaugeFrac), flashHit(seat), flashNoRock(seat),
- *   radarCanvas, turnLeft, turnRight, chatSlot, setMenu(open), menuOpen(), setMuted(on) }.
+ * and (0.0.07) swap() (the rocks in hand), with the moves' elements jumpBtn, catchBtn, stick, stickKnob.
+ * Returns { update(view, ui), layoutGauge(gaugeFrac), flashHit(seat), flashNoRock(seat), flashCatch(),
+ *   radarCanvas, turnLeft, turnRight, chatSlot, setMenu(open), menuOpen(), setMuted(on), setControls(scheme, side) }.
  */
 export function createHud(root, on) {
   const el = {};
@@ -124,12 +136,24 @@ export function createHud(root, on) {
       h('div', { class: 'g-bar' }, el.zDrop, el.zOrbit, el.zEsc, el.gCirc, el.gFill, el.gMarker)),
     h('div', { class: 'g-num' }, el.gSpeed = h('span', null, '--'), h('small', null, 'u/s')));
 
-  el.left = btn('btn-left', 'turn view (Q)', ICONS.left, null);
-  el.right = btn('btn-right', 'turn view (E)', ICONS.right, null);
+  el.left = btn('btn-left', 'turn view (Z)', ICONS.left, null);
+  el.right = btn('btn-right', 'turn view (X)', ICONS.right, null);
   // Held to turn, many times a minute: no click sound each time.
   el.left.dataset.sound = 'none';
   el.right.dataset.sound = 'none';
   const turn = h('div', { id: 'turn' }, el.left, el.right);
+  // The moves: Jump (hold) and Catch (a press), each with its own finger (src/ui/input.js), so they
+  // make their own sounds, not the button click.
+  el.jumpFill = h('span', { class: 'act-fill' });
+  el.jumpBtn = h('button', { class: 'btn act touch-own', id: 'btn-jump', title: 'jump: hold to charge (Space)', 'aria-label': 'jump: hold to charge, let go to jump', 'data-sound': 'none', html: ICONS.jump });
+  el.jumpBtn.prepend(el.jumpFill);
+  el.catchSweep = h('span', { class: 'act-sweep' });
+  el.catchBtn = h('button', { class: 'btn act touch-own', id: 'btn-catch', title: 'catch (E)', 'aria-label': 'catch an incoming rock', 'data-sound': 'none', html: ICONS.catch });
+  el.catchBtn.prepend(el.catchSweep);
+  el.pad = h('div', { id: 'pad' }, el.catchBtn, el.jumpBtn);
+  // The joystick (the joystick scheme only): a base and a knob that follows the thumb.
+  el.stickKnob = h('div', { class: 'stick-knob' });
+  el.stick = h('div', { id: 'stick', class: 'touch-own', role: 'application', 'aria-label': 'walk: push the stick the way to go' }, h('div', { class: 'stick-ring' }), el.stickKnob);
 
   el.status = h('div', { id: 'status', class: 'chip hidden' });
   // Respawn's scoreboard: team totals (team play), then everyone by score, yours marked.
@@ -138,14 +162,19 @@ export function createHud(root, on) {
   el.countN = h('div', { class: 'count-n' });
   el.count = h('div', { id: 'count', class: 'hidden' }, el.countLabel, el.countN);
 
-  const row = (key, text) => h('div', { class: 'row' }, h('span', { class: 'key' }, key), h('span', null, text));
+  const row = (key, text, cls = '') => h('div', { class: `row${cls ? ` ${cls}` : ''}` }, typeof key === 'string' ? h('span', { class: 'key' }, key) : key, h('span', null, text));
+  const iconKey = (icon) => h('span', { class: 'key key-ico', html: icon });
+  const kindMarks = h('span', { class: 'key key-kinds' }, h('i', { class: 'k-heavy' }), h('i', { class: 'k-split' }), h('i', { class: 'k-mine' }));
   el.helpPanel = h('div', { id: 'help', class: 'panel modal hidden' },
-    row('TAP', 'walk there'),
+    row('STICK', 'push: walk that way', 'only-stick'),
+    row('TAP', 'walk there', 'only-tap'),
     row('DRAG', 'pull back, release: throw'),
     row('LEN', 'drag length = power'),
+    row(iconKey(ICONS.jump), 'hold, let go: jump (Space)'),
+    row(iconKey(ICONS.catch), 'as it arrives: catch (E)'),
+    row(kindMarks, 'heavy · splitter · mine (Q swaps)'),
     row('WASD', 'walk'),
-    row('Q E', 'turn view'),
-    row('ESC', 'cancel throw'),
+    row('Z X', 'turn view'),
     row('CHIP', 'tap a player: watch them'),
     row('M', 'sound on / off'),
     h('button', { class: 'btn wide', onclick: () => on.help(false) }, 'OK'),
@@ -167,7 +196,7 @@ export function createHud(root, on) {
   el.matchPanel = h('div', { id: 'match-end', class: 'panel modal hidden' }, el.matchTitle, el.matchSub, el.matchTally,
     h('div', { class: 'end-buttons' }, el.again, el.lobbyBtn), el.matchNote);
 
-  el.hud = h('div', { id: 'hud' }, topbar, el.board, radar, el.gauge, turn, el.status, el.count, el.helpPanel, el.roundPanel, el.matchPanel, el.menuPanel);
+  el.hud = h('div', { id: 'hud', class: 'ctl-tap side-right' }, topbar, el.board, radar, el.gauge, el.stick, el.pad, turn, el.status, el.count, el.helpPanel, el.roundPanel, el.matchPanel, el.menuPanel);
   el.rotate = h('div', { id: 'rotate', html: ICONS.rotate }, h('div', null, 'ROTATE'));
   root.append(el.dragLayer, el.hud, el.rotate);
   el.drag = el.dragLayer.querySelector('#drag');
@@ -217,13 +246,16 @@ export function createHud(root, on) {
       const num = compact || !lifeMode ? h('span', { class: 'pnum' }, '0') : null;
       const bubble = compact ? h('span', { class: 'pbubble' }, nameOf(names, i, mySeat)) : null;
       // The name sits beside the marks on a wide screen and above them on a small one (style.css).
+      // Your own rock marks swap the two rocks in hand when tapped (not the chip's own tap).
+      const ammoBox = ammo.length ? h('div', { class: `ammo${i === mySeat ? ' swap' : ''}`, title: i === mySeat ? 'swap the rocks in hand (Q)' : null,
+        onclick: i === mySeat ? (e) => { e.stopPropagation(); if (on.swap) on.swap(); } : null }, ammo) : null;
       const chip = h('div', { class: `chip pchip${compact ? ' compact' : ''}${i === mySeat ? ' me' : ''}${name ? ' named' : ''}`, onclick: () => { on.chip(i); showName(i); }, title: nameOf(names, i, mySeat) },
         pl.team >= 0 ? teamMark(pl.team) : null,
         name ? h('span', { class: 'pname' }, shortName(name, maxName)) : null,
         h('div', { class: 'prow' },
           num,
           lives.length ? h('div', { class: 'pips' }, lives) : null,
-          ammo.length ? h('div', { class: 'ammo' }, ammo) : null,
+          ammoBox,
           wins.length ? h('div', { class: 'wins', title: 'rounds won' }, wins) : null),
         !compact && i === mySeat && !name ? h('span', { class: 'tag' }, 'YOU') : null,
         bubble);
@@ -231,7 +263,7 @@ export function createHud(root, on) {
       if (view.rules.teams && lastTeam !== null && pl.team !== lastTeam) el.players.append(h('span', { class: 'team-gap' }));
       lastTeam = pl.team;
       el.players.append(chip);
-      chips[i] = { chip, num, lives, ammo, wins, bubble, l: -1, a: -1, w: -1, sc: null, alive: null, watch: null, named: false };
+      chips[i] = { chip, num, lives, ammo, wins, bubble, l: -1, a: -1, w: -1, sc: null, alive: null, watch: null, named: false, hk: -1 };
     }
     measureTop();
   }
@@ -342,6 +374,14 @@ export function createHud(root, on) {
       if (!pl || !cv) continue;
       if (cv.l !== pl.lives) { cv.l = pl.lives; light(cv.lives, pl.lives); }
       if (cv.a !== pl.carried) { cv.a = pl.carried; light(cv.ammo, pl.carried); }
+      // Each rock mark has its rock's shape (the first is thrown first).
+      const hand = pl.hand;
+      const hk = hand ? (hand.length > 0 ? hand[0] + 1 : 0) * 8 + (hand.length > 1 ? hand[1] + 1 : 0) : 0;
+      if (cv.hk !== hk) {
+        cv.hk = hk;
+        for (let k = 0; k < cv.ammo.length; k++) cv.ammo[k].className = `${k < pl.carried ? 'on ' : ''}${hand && k < hand.length ? KIND_CLASS[hand[k]] || '' : ''}`;
+        cv.a = -1;
+      }
       if (cv.w !== pl.wins) { cv.w = pl.wins; light(cv.wins, pl.wins); }
       // The number a chip shows: lives in Last One Standing, the score in Respawn.
       const sc = lifeMode ? pl.lives : pl.score;
@@ -489,6 +529,20 @@ export function createHud(root, on) {
       }
     }
 
+    // The moves' buttons: Jump fills while charging and dims when it cannot start; Catch shows its
+    // lockout as a sweep and dims while rooted.
+    if (ui.moves) {
+      const mv = ui.moves;
+      const charge = mv.charge >= 0 ? Math.round(mv.charge * 100) : -1;
+      if (cache.jCharge !== charge) { cache.jCharge = charge; el.jumpFill.style.height = charge >= 0 ? `${charge}%` : '0%'; setClass(el.jumpBtn, 'charging', charge >= 0); }
+      if (cache.jCan !== mv.canJump) { cache.jCan = mv.canJump; setClass(el.jumpBtn, 'off', !mv.canJump); }
+      const lock = mv.lockTotal > 0 ? Math.round(100 * mv.lockLeft / mv.lockTotal) : 0;
+      if (cache.cLock !== lock) { cache.cLock = lock; el.catchSweep.style.setProperty('--lock', `${lock}%`); setClass(el.catchBtn, 'locked', lock > 0); }
+      if (cache.cOpen !== mv.catchOpen) { cache.cOpen = mv.catchOpen; setClass(el.catchBtn, 'open', mv.catchOpen); }
+      const offC = mv.rooted || !mv.canAct;
+      if (cache.cOff !== offC) { cache.cOff = offC; setClass(el.catchBtn, 'off', offC); }
+      if (cache.res !== mv.result) { cache.res = mv.result; setClass(el.catchBtn, 'caught', mv.result === 'caught'); setClass(el.catchBtn, 'missed', mv.result === 'miss'); }
+    }
     setClass(el.helpPanel, 'hidden', !ui.helpOpen);
     setClass(el.pauseIco, 'hidden', ui.paused);
     setClass(el.playIco, 'hidden', !ui.paused);
@@ -508,11 +562,30 @@ export function createHud(root, on) {
     setStyle(el.lDrop, 'bottom', `${pLand / 2}%`);
     setStyle(el.lOrbit, 'bottom', `${(pLand + pLost) / 2}%`);
     setStyle(el.lEsc, 'bottom', `${(pLost + 100) / 2}%`);
+    // A rock that cannot escape (a heavy one) has no escape zone: no label for it either.
+    setClass(el.lEsc, 'hidden', pLost > 99);
+  }
+
+  let ctlKey = '';
+  /** The control scheme ('stick' | 'tap') and the joystick's side ('right' | 'left'): the layout follows. */
+  function setControls(scheme, side) {
+    const k = `${scheme}/${side}`;
+    if (k === ctlKey) return;
+    ctlKey = k;
+    el.hud.className = `ctl-${scheme === 'stick' ? 'stick' : 'tap'} side-${side === 'left' ? 'left' : 'right'}`;
+    el.helpPanel.className = `panel modal${el.helpPanel.classList.contains('hidden') ? ' hidden' : ''} help-${scheme === 'stick' ? 'stick' : 'tap'}`;
   }
 
   return {
     update,
     layoutGauge,
+    setControls,
+    jumpBtn: el.jumpBtn,
+    catchBtn: el.catchBtn,
+    stick: el.stick,
+    stickKnob: el.stickKnob,
+    /** A catch was pressed: the button flashes. */
+    flashCatch() { pulse(el.catchBtn, 'flash'); },
     radarCanvas: el.radarCanvas,
     turnLeft: el.left,
     turnRight: el.right,

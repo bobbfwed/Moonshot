@@ -4,7 +4,10 @@
 // throws.
 //
 //   client -> host   hello {v, name, token, spectate}     (reliable; token only when there is one)
-//                    cmd {seq, seat, type, target | dir, power}   one command (reliable)
+//                    cmd {seq, seat, type, target | dir, power | charge | at}   one command (reliable);
+//                                                         types: walk, stop, aim, throw, jump {charge 0..1},
+//                                                         catch {at: the host step the press was at, by
+//                                                         the sender's clock}, swap
 //                    ping {c}                             (fast lane)
 //                    ready {on}                           your ready mark (lobby)
 //                    color {c}                            your colour, 0..PALETTE_SIZE-1 (lobby)
@@ -15,7 +18,7 @@
 //                                                         not ready
 //                  the room's owner (the host's own player) only; from anyone else they are refused:
 //                    cfg {seats?, roundWins?, roundTime?, botsFill?, world?, worldSeed?, mode?,
-//                         teams?, matchTime?, scoreTarget?}   settings (lobby)
+//                         teams?, matchTime?, scoreTarget?, specialRocks?}   settings (lobby)
 //                    seat {i, kind: 'bot'|'open'}         a computer player on a seat, or none
 //                    level {i, v: 'easy'|'normal'|'hard'} how strong seat i's computer player is
 //                    even {}                              balances the teams
@@ -25,8 +28,8 @@
 //   host -> client   welcome {v, ok, you, lobby, rules, started, chat, away, owner}
 //                      or {v, ok: false, why}  (why: 'full', 'version', 'kicked')
 //                    lobby {you, seats, cfg, botsFill, started, can, why, watchers, owner}
-//                    start {you, rules, seats}            the match begins (also: a restart)
-//                    snap {k, a, at, z, s}                snapshot (fast lane): host step k, the
+//                    start {you, rules, seats, n}         the match begins (also: a restart); n: its number
+//                    snap {k, a, at, z, s, n}             snapshot (fast lane, of match n): host step k, the
 //                                                         last command number applied from you (a)
 //                                                         and the step it took effect (at), the
 //                                                         host's dropped time in ms (z), and the
@@ -44,16 +47,17 @@
 //   { kind: 'human', name, color, ready, conn, host }   conn: connected now; host: the room's owner
 //   { kind: 'bot', name, color, hold }   hold: playing for a person who dropped out (name is theirs)
 import {
-  C, COMMAND_TYPES, SNAP_VERSION, SEQ_MOD, PHASE_CODES, REASON_CODES, RK, PF, S_FIELDS, makeRules, WORLD_IDS, MODE_IDS,
-  LEVEL_IDS, DEFAULT_LEVEL, DEFAULT_RULES,
+  C, COMMAND_TYPES, SNAP_VERSION, SEQ_MOD, PHASE_CODES, REASON_CODES, RK, RK_LEN, PF, PF_MAX, S_FIELDS, makeRules, WORLD_IDS, MODE_IDS,
+  LEVEL_IDS, DEFAULT_LEVEL, DEFAULT_RULES, ROCK_KINDS,
 } from '../sim/index.js';
 import { CHAT_RAW_MAX } from './chat.js';
 
 /**
  * Bumped whenever a message changes shape; host and client must match. 2: lobby, chat, tokens.
- * 3: worlds, modes, teams, levels, 8 seats; snapshot version 2.
+ * 3: worlds, modes, teams, levels, 8 seats; snapshot version 2. 4 (0.0.07): jump, catch and swap
+ * commands, their events, rock kinds, the special-rocks setting; snapshot version 3.
  */
-export const PROTOCOL = 3;
+export const PROTOCOL = 4;
 /** Longest player name in a message (names are cleaned to 14 characters; see src/net/chat.js). */
 export const NAME_MAX = 16;
 /** Player colours to choose from (src/render/render.js PALETTE_CSS). */
@@ -87,7 +91,16 @@ export const UNIT_TOL = 0.02;
 export const MAX_SEQ = 2 ** 31 - 1;
 /** Most events in one message, most rocks in a snapshot. */
 const MAX_EVENTS = 256, MAX_ROCKS = C.MAX_SEATS * 12;
-const EVENT_TYPES = ['thrown', 'landed', 'hit', 'pickup', 'eliminated', 'respawn', 'sudden', 'meteorWarn', 'meteorLand', 'phase'];
+/** Most splitter parts in a snapshot (three for every rock, far more than ever fly). */
+const MAX_FRAGS = MAX_ROCKS * 3;
+const EVENT_TYPES = ['thrown', 'landed', 'hit', 'pickup', 'eliminated', 'respawn', 'sudden', 'meteorWarn', 'meteorLand', 'phase',
+  'jump', 'jumpLand', 'catchOpen', 'caught', 'catchMiss', 'knock', 'split', 'mineArm', 'blast'];
+/** What caused a hit that was not a rock in flight. */
+const HIT_CAUSES = ['lava', 'mine'];
+/** The highest rock kind id. */
+const KIND_MAX = ROCK_KINDS.length - 1;
+/** The furthest back a catch command's step may be (2^40, like every step number). */
+const TICK_MAX = 2 ** 40;
 const SEAT_STATES = ['open', 'human', 'bot'];
 
 // ---- Constructors --------------------------------------------------------------------------
@@ -101,8 +114,8 @@ export const hello = ({ name = '', spectate = false, token = '' } = {}) => {
 export const welcome = ({ you, lobby, rules, started, chat = [], away = false, owner = false }) => ({ t: 'welcome', v: PROTOCOL, ok: true, you, lobby, rules, started, chat, away, owner });
 export const refuse = (why) => ({ t: 'welcome', v: PROTOCOL, ok: false, why });
 export const lobbyMsg = (lobby, you, owner = false) => ({ t: 'lobby', you, owner, ...lobby });
-export const startMsg = ({ you, rules, seats }) => ({ t: 'start', you, rules, seats });
-export const snapMsg = (k, a, at, z, s) => ({ t: 'snap', k, a, at, z, s });
+export const startMsg = ({ you, rules, seats, n = 0 }) => ({ t: 'start', you, rules, seats, n });
+export const snapMsg = (k, a, at, z, s, n = 0) => ({ t: 'snap', k, a, at, z, s, n });
 export const evMsg = (k, e) => ({ t: 'ev', k, e });
 export const ping = (c) => ({ t: 'ping', c });
 export const pong = (c, h, z) => ({ t: 'pong', c, h, z });
@@ -117,6 +130,8 @@ export function cmdMsg(seq, seat, c) {
   if (c.type === 'walk') m.target = c.target;
   if (c.type === 'aim' || c.type === 'throw') m.dir = c.dir;
   if (c.type === 'throw') m.power = c.power;
+  if (c.type === 'jump') m.charge = c.charge;
+  if (c.type === 'catch') m.at = c.at;
   return m;
 }
 
@@ -200,7 +215,7 @@ function checkCfg(m) {
     if (!CFG_CHOICES[k].includes(m[k])) return null;
     c[k] = m[k]; any = true;
   }
-  for (const k of ['botsFill', 'teams']) {
+  for (const k of ['botsFill', 'teams', 'specialRocks']) {
     if (m[k] === undefined) continue;
     if (typeof m[k] !== 'boolean') return null;
     c[k] = m[k]; any = true;
@@ -223,6 +238,12 @@ function checkCommand(m) {
     c.dir = unit3(m.dir);
     if (!c.dir || !isNum(m.power, C.MIN_THROW_SPEED, C.MAX_THROW_SPEED)) return null;
     c.power = m.power;
+  } else if (m.type === 'jump') {
+    if (!isNum(m.charge, 0, 1)) return null;
+    c.charge = m.charge;
+  } else if (m.type === 'catch') {
+    if (!isInt(m.at, 0, TICK_MAX)) return null;
+    c.at = m.at;
   }
   return c;
 }
@@ -257,12 +278,12 @@ function fromHost(m) {
     case 'away': return { t: 'away', on: m.on === true };
     case 'start':
       if (!isInt(m.you, -1, C.MAX_SEATS - 1) || !isInt(m.seats, 0, C.MAX_SEATS)) return null;
-      return { t: 'start', you: m.you, seats: m.seats, rules: makeRules(m.rules) };
+      return { t: 'start', you: m.you, seats: m.seats, rules: makeRules(m.rules), n: isInt(m.n, 0, MAX_SEQ) ? m.n : 0 };
     case 'snap': {
       if (!isInt(m.k, 0, 2 ** 40) || !isInt(m.a, 0, MAX_SEQ) || !isInt(m.at, -1, 2 ** 40) || !isNum(m.z, 0, 1e12)) return null;
       const s = decodeSnapshot(m.s);
       if (!s || s[1] !== m.k) return null;
-      return { t: 'snap', k: m.k, a: m.a, at: m.at, z: m.z, s };
+      return { t: 'snap', k: m.k, a: m.a, at: m.at, z: m.z, s, n: isInt(m.n, 0, MAX_SEQ) ? m.n : 0 };
     }
     case 'ev': {
       if (!isInt(m.k, 0, 2 ** 40) || !Array.isArray(m.e) || m.e.length > MAX_EVENTS) return null;
@@ -307,6 +328,7 @@ function checkLobby(l) {
     worldSeed: isInt(c.worldSeed, 0, SEED_MAX) ? c.worldSeed : 1,
     mode: pick('mode', DEFAULT_RULES.mode),
     teams: c.teams === true,
+    specialRocks: c.specialRocks !== false,
     matchTime: pick('matchTime', DEFAULT_RULES.matchTime),
     scoreTarget: pick('scoreTarget', DEFAULT_RULES.scoreTarget),
   };
@@ -335,7 +357,11 @@ function checkEvent(ev) {
   if (!isObj(ev) || !EVENT_TYPES.includes(ev.type) || !isInt(ev.tick, 0, 2 ** 40)) return null;
   const c = { type: ev.type, tick: ev.tick };
   for (const k of ['seat', 'by', 'owner']) if (ev[k] !== undefined) { if (!isInt(ev[k], -1, C.MAX_SEATS - 1)) return null; c[k] = ev[k]; }
-  for (const k of ['rock', 'seq', 'round', 'place', 'lives']) if (ev[k] !== undefined) { if (!isInt(ev[k], 0, MAX_SEQ)) return null; c[k] = ev[k]; }
+  for (const k of ['rock', 'seq', 'round', 'place', 'lives', 'from']) if (ev[k] !== undefined) { if (!isInt(ev[k], 0, MAX_SEQ)) return null; c[k] = ev[k]; }
+  if (ev.kind !== undefined) { if (!isInt(ev.kind, 0, KIND_MAX)) return null; c.kind = ev.kind; }
+  if (ev.cause !== undefined) { if (!HIT_CAUSES.includes(ev.cause)) return null; c.cause = ev.cause; }
+  if (ev.charge !== undefined) { if (!isNum(ev.charge, 0, 1)) return null; c.charge = ev.charge; }
+  for (const k of ['drop', 'frag']) if (ev[k] !== undefined) c[k] = ev[k] === true;
   if (ev.score !== undefined) { if (!isInt(ev.score, -1e6, 1e6)) return null; c.score = ev.score; }
   for (const k of ['speed', 'delay', 'back']) if (ev[k] !== undefined) { if (!isNum(ev[k], 0, 1e3)) return null; c[k] = ev[k]; }
   if (ev.at !== undefined) { c.at = vec3(ev.at, -1e3, 1e3); if (!c.at) return null; }
@@ -365,18 +391,20 @@ function checkSnapshot(s) {
   if (!isInt(s[4], 0, 1e6) || !isInt(s[5], 0, 2 ** 40) || !isInt(s[6], 0, SEAT_MASK_MAX) || !isInt(s[7], 0, REASON_CODES.length - 1) || !isInt(s[8], 0, SEAT_MASK_MAX)) return null;
   if (!isInt(s[S_FIELDS.FLAGS], 0, 1)) return null;
   const ps = s[S_FIELDS.PLAYERS], rs = s[S_FIELDS.ROCKS];
-  if (!Array.isArray(ps) || ps.length > C.MAX_SEATS || !Array.isArray(rs) || rs.length > MAX_ROCKS) return null;
+  const fs = s[S_FIELDS.FRAGS];
+  if (!Array.isArray(ps) || ps.length > C.MAX_SEATS || !Array.isArray(rs) || rs.length > MAX_ROCKS || !Array.isArray(fs) || fs.length > MAX_FRAGS) return null;
   for (const e of ps) if (!checkPlayerEntry(e)) return null;
   for (const e of rs) if (!checkRockEntry(e, ps.length)) return null;
+  for (const e of fs) if (!checkFragEntry(e)) return null;
   return s;
 }
 
 /** One player entry of a snapshot. */
 function checkPlayerEntry(e) {
-  if (!Array.isArray(e) || !isInt(e[0], 0, 255)) return false;
+  if (!Array.isArray(e) || !isInt(e[0], 0, PF_MAX)) return false;
   const f = e[0];
   if ((f & PF.TEAM_B) && !(f & PF.TEAM)) return false;
-  const n = 15 + (f & PF.TARGET ? 3 : 0) + (f & PF.POWER ? 1 : 0);
+  const n = 15 + (f & PF.TARGET ? 3 : 0) + (f & PF.POWER ? 1 : 0) + (f & PF.AIR ? 4 : 0) + (f & PF.ROOT ? 1 : 0) + (f & PF.STUN ? 1 : 0) + (f & PF.JWAIT ? 1 : 0);
   if (e.length !== n) return false;
   if (!isInt(e[1], 0, 9) || !isInt(e[2], 0, C.MAX_CARRY) || !isInt(e[3], 0, 1e4) || !isInt(e[4], 0, 1e6) || !isInt(e[5], 0, C.MAX_SEATS)) return false;
   if (!isNum(e[6], 0, 10)) return false;
@@ -384,21 +412,42 @@ function checkPlayerEntry(e) {
   if (!isInt(e[13], -1e6, 1e6) || !isNum(e[14], 0, 60)) return false;
   let i = 15;
   if (f & PF.TARGET) { if (!unit3(e.slice(i, i + 3), 0.01)) return false; i += 3; }
-  if (f & PF.POWER && !isNum(e[i], 0, C.MAX_THROW_SPEED)) return false;
+  if (f & PF.POWER) { if (!isNum(e[i], 0, C.MAX_THROW_SPEED)) return false; i++; }
+  if (f & PF.AIR) {
+    if (!isNum(e[i], 0, 100)) return false;
+    for (let k = 1; k <= 3; k++) if (!isNum(e[i + k], -100, 100)) return false;
+    i += 4;
+  }
+  for (const flag of [PF.ROOT, PF.STUN, PF.JWAIT]) if (f & flag) { if (!isNum(e[i], 0, 10)) return false; i++; }
   return true;
 }
 
 /** One rock entry of a snapshot. */
 function checkRockEntry(e, seats) {
-  if (!Array.isArray(e)) return false;
+  if (!Array.isArray(e) || !isInt(e[0], 0, RK_LEN.length - 1)) return false;
   const all = (from, to, lo, hi) => { for (let i = from; i < to; i++) if (!isNum(e[i], lo, hi)) return false; return true; };
   const P = C.ESCAPE_R + 20, V = 100;
+  // An entry may carry one more number: its rock's kind, when not plain (never for a mine or a split).
+  const base = RK_LEN[e[0]];
+  const kinded = e[0] !== RK.MINE && e[0] !== RK.SPLIT && e.length === base + 1;
+  if (e.length !== base && !kinded) return false;
+  if (kinded && !isInt(e[base], 1, KIND_MAX)) return false;
   switch (e[0]) {
-    case RK.GROUND: return e.length === 4 && all(1, 4, -P, P);
-    case RK.HELD: return e.length === 2 && isInt(e[1], 0, seats - 1);
-    case RK.FLYING: return e.length === 9 && all(1, 4, -P, P) && all(4, 7, -V, V) && isInt(e[7], -1, C.MAX_SEATS - 1) && isInt(e[8], 0, SEQ_MOD - 1);
-    case RK.INCOMING: return e.length === 5 && !!unit3(e.slice(1, 4), 0.01) && isNum(e[4], -1, C.METEOR_DELAY + 1);
-    case RK.METEOR: return e.length === 7 && all(1, 4, -P, P) && all(4, 7, -V, V);
+    case RK.GROUND: return all(1, 4, -P, P);
+    case RK.HELD: return isInt(e[1], 0, seats - 1) && isInt(e[2], 0, C.MAX_CARRY - 1);
+    case RK.FLYING: return all(1, 4, -P, P) && all(4, 7, -V, V) && isInt(e[7], -1, C.MAX_SEATS - 1) && isInt(e[8], 0, SEQ_MOD - 1);
+    case RK.INCOMING: return !!unit3(e.slice(1, 4), 0.01) && isNum(e[4], -1, C.METEOR_DELAY + 1);
+    case RK.METEOR: return all(1, 4, -P, P) && all(4, 7, -V, V);
+    case RK.MINE: return all(1, 4, -P, P) && isNum(e[4], 0, 1000) && isInt(e[5], -1, C.MAX_SEATS - 1);
+    case RK.SPLIT: return isInt(e[1], -1, C.MAX_SEATS - 1) && isInt(e[2], 0, SEQ_MOD - 1);
     default: return false;
   }
+}
+
+/** One splitter part of a snapshot: [slot, x, y, z, vx, vy, vz]. */
+function checkFragEntry(e) {
+  if (!Array.isArray(e) || e.length !== 7 || !isInt(e[0], 0, MAX_FRAGS - 1)) return false;
+  for (let i = 1; i < 4; i++) if (!isNum(e[i], -(C.ESCAPE_R + 20), C.ESCAPE_R + 20)) return false;
+  for (let i = 4; i < 7; i++) if (!isNum(e[i], -100, 100)) return false;
+  return true;
 }

@@ -62,7 +62,10 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   cinder in two teams between two pages and checks they agree (world, mode, teams, scores, the final
   table). `node tools/uicheck.mjs --out=<folder>` takes screenshots of the lobby, the solo panel and a
   match at desktop and phone sizes, checks nothing sticks out sideways at narrow widths, and presses
-  every control with trusted input (`--only=lobby,solo,controls,match`). Both start their own server
+  every control with trusted input (`--only=lobby,solo,controls,match,restart,moves`: `restart` checks that a restart or a
+  new room never leaves the player moving faster than walking; `moves` checks both control schemes and both stick sides with
+  trusted multi-touch, and the Jump and Catch buttons). `tools/match.mjs` also plays a short match in which the guest jumps,
+  catches the host's throw and steps on a mine, and both pages must agree. Both start their own server
   unless given `--base=<url>`. `tools/net-check.html` shows which STUN and relay servers answer from
   a device.
 - Page options: `?join=CODE` (menu with the code filled in), `?online=host|join&code=ABCDE`,
@@ -70,7 +73,8 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   readies, a host starts when allowed), `?relay=only`; solo at once (skipping the solo panel) with
   `?solo=1`, `?demo=1` (computer players on every seat), `?players=2` to `8`, `?lag=<ms>` (a
   simulated slow link); with them `?world=<id>|random` (`&wseed=N`), `?mode=lms|respawn`,
-  `?level=easy|normal|hard`, `?teams=1`; `?seed=N`; `?sound=0` (start muted, this page only). The
+  `?level=easy|normal|hard`, `?teams=1`, `?rocks=plain` (no special rocks); `?seed=N`; `?sound=0` (start muted,
+  this page only); `?controls=stick|tap` (this page's control scheme, not saved). The
   page exposes `window.__moonshot` for checks (`.audio`: the sound's state and per-effect counters
   against their rate caps; `.prof`: frame costs in ms, `own` being the game's code without the
   drawing; `.render.measure(view, seat)`: where a player and the horizon are on screen).

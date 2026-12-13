@@ -9,6 +9,8 @@
 //   hooks.frame(view, ctx)          once per drawn frame: countdown and round-end sounds, the aim
 //                                   ticks, rocks passing close, the meteor warning
 //   hooks.ownThrow(speed)           you let go of a throw (heard at once, not when the host says so)
+//   hooks.ownMove(name, charge)     you jumped ('jump') or opened a catch window ('catchOpen'): heard at
+//                                   once; the host's event for it is not heard again (0.0.07)
 //   hooks.noRock()                  a drag with nothing to throw
 //   hooks.ui(name)                  an interface sound: click, toggle, ready, chat, error, roomStart
 //   hooks.lobby(lobby, you, quiet)  a lobby update: guests joining, leaving, readying (quiet: only
@@ -51,6 +53,8 @@ export const HOOKS = Object.freeze({
   METEOR_CUE: 0.6,          // the faint cue for a meteor landing far away (the cue itself is quiet)
   OWN_PAIR_MS: 2000,        // your throw is heard on release; the host's event for it this soon after is not heard again
   OWN_KEEP: 8,              // throws remembered for that
+  MINE_NEAR: 5,             // an armed mine this close ticks (0.0.07)...
+  MINE_TICK: 0.9,           // ...this often (s), faster as you come closer
 });
 
 /** The most plays a second a sound can get through its gap (for checks). */
@@ -163,13 +167,64 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
     return fire('throw', 1, 0, 0, sh.pitch, sh.len);
   }
 
+  // Your own jump and catch press, heard at once (ms): the host's events for them are skipped.
+  let ownJumpT = -1e12, ownCatchT = -1e12;
+  function ownMove(name, charge = 0) {
+    if (name === 'jump') { ownJumpT = now(); return fire('jump', 1, 0, 0, 0.9 + 0.35 * Math.max(0, Math.min(1, charge))); }
+    if (name === 'catchOpen') { ownCatchT = now(); return fire('catchOpen'); }
+    return false;
+  }
+  /** A move of someone else's (or yours the host reports late), placed where he is. */
+  function placed(name, view, seat, gain = HOOKS.OTHERS) {
+    const pl = view.players[seat];
+    if (!pl) return;
+    place(pl.u[0], pl.u[1], pl.u[2]);
+    fire(name, gain * SP.gain, SP.pan, SP.muffle);
+  }
+
   function events(list, view, ctx) {
     if (!list || !list.length || !view) return;
     setListener(view, ctx);
     const me = ctx.mySeat;
     for (let i = 0; i < list.length; i++) {
       const e = list[i];
+      const mine = e.seat === me && me >= 0;
       switch (e.type) {
+        case 'jump':
+          if (mine) { if (now() - ownJumpT > HOOKS.OWN_PAIR_MS) fire('jump'); break; }
+          placed('jump', view, e.seat);
+          break;
+        case 'jumpLand':
+          if (mine) fire('jumpLand', 0.8); else placed('jumpLand', view, e.seat);
+          break;
+        case 'catchOpen':
+          if (mine) { if (now() - ownCatchT > HOOKS.OWN_PAIR_MS) fire('catchOpen'); break; }
+          placed('catchOpen', view, e.seat, HOOKS.OTHERS * 0.6);
+          break;
+        case 'caught':
+          if (mine) fire('caught'); else placed('caught', view, e.seat);
+          break;
+        case 'catchMiss':
+          if (mine) fire('catchMiss');
+          break;
+        case 'knock':
+          if (mine) fire('knock'); else placed('knock', view, e.seat);
+          break;
+        case 'split':
+          if (!e.at) break;
+          place(e.at[0], e.at[1], e.at[2]);
+          fire('split', 0.7 * SP.gain / (1 + (SP.dist / HOOKS.IMPACT_NEAR) ** 2) + 0.05, SP.pan, SP.muffle);
+          break;
+        case 'mineArm':
+          if (!e.at) break;
+          place(e.at[0], e.at[1], e.at[2]);
+          fire('mineArm', (e.by === me ? 0.8 : 0.5) / (1 + (SP.dist / HOOKS.LAND_NEAR) ** 2), SP.pan, SP.muffle);
+          break;
+        case 'blast':
+          if (!e.at) break;
+          place(e.at[0], e.at[1], e.at[2]);
+          fire('mineBlast', 1 / (1 + (SP.dist / HOOKS.IMPACT_NEAR) ** 2), SP.pan, SP.muffle);
+          break;
         case 'thrown': {
           if (e.seat === me && me >= 0) {
             if (consumeOwn()) break;
@@ -192,6 +247,8 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
           if (e.seat === me && me >= 0) fire('pickup');
           break;
         case 'hit': {
+          // A heavy rock's hit has a deep thump under it.
+          if (e.kind === 1) { if (e.at) place(e.at[0], e.at[1], e.at[2]); fire('heavyHit', mine || e.by === me ? 1 : HOOKS.OTHERS * SP.gain, mine ? 0 : SP.pan, mine ? 0 : SP.muffle); }
           if (e.seat === me && me >= 0) { fire('hurt'); break; }
           if (e.by === me && me >= 0) { fire('hitOther', 0.8); break; } // yours struck someone
           const at = e.at || (view.players[e.seat] && view.players[e.seat].u);
@@ -325,6 +382,27 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
     }
   }
 
+  /** Armed mines near the listener tick slowly, faster the closer he is. */
+  let mineNext = 0;
+  function mineTicks(view) {
+    if (!hasL) return;
+    let best = Infinity, bx = 0, by = 0, bz = 0;
+    for (const rk of view.rocks) {
+      if (rk.mode !== 'mine' || !rk.armed) continue;
+      const l = Math.hypot(rk.p[0], rk.p[1], rk.p[2]) || 1;
+      // (Along the ground at the mine's own radius: the world's size, not the standard one's.)
+      const d = l * Math.hypot(rk.p[0] / l - Lx, rk.p[1] / l - Ly, rk.p[2] / l - Lz);
+      if (d < best) { best = d; bx = rk.p[0]; by = rk.p[1]; bz = rk.p[2]; }
+    }
+    if (!(best < HOOKS.MINE_NEAR)) return;
+    const t = now();
+    if (t < mineNext) return;
+    const k = best / HOOKS.MINE_NEAR;
+    mineNext = t + 1000 * HOOKS.MINE_TICK * (0.4 + 0.6 * k);
+    place(bx, by, bz);
+    fire('mineTick', 0.35 + 0.65 * (1 - k), SP.pan, 0);
+  }
+
   /** The meteor warning voice: the nearest meteor to come, loud if it will land near the listener. */
   function meteorVoice(view, ctx) {
     let level = 0, pitch = meteorPitch;
@@ -356,7 +434,7 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
     setListener(view, ctx);
     phases(view, ctx);
     aimTicks(ctx);
-    if (!ctx.paused) passBys(view, ctx);
+    if (!ctx.paused) { passBys(view, ctx); mineTicks(view); }
     meteorVoice(view, ctx);
   }
 
@@ -400,6 +478,7 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
     events,
     frame,
     ownThrow,
+    ownMove,
     noRock: () => fire('noRock'),
     ui,
     lobby,

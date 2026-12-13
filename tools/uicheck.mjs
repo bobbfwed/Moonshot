@@ -5,7 +5,18 @@
 // settings), then plays: taps to walk and drags to throw. Prints PASS or FAIL per check and the
 // counts, and exits non-zero on a failure.
 //
-// Usage: node tools/uicheck.mjs --out=<folder for pictures> [--base=http://localhost:5173/] [--only=lobby,solo,controls,match]
+// Usage: node tools/uicheck.mjs --out=<folder for pictures> [--base=http://localhost:5173/] [--only=lobby,solo,controls,match,restart]
+//   moves (0.0.07): both control schemes (joystick, tap to walk) and both joystick sides at phone
+//   sizes with trusted multi-touch, and with a mouse at desktop size: the stick held in 8
+//   directions walks the way the camera shows (standard and giant); letting go stops within 0.5 s;
+//   the stick held while a second finger drags and throws; a tap on the planet walks only with tap
+//   to walk; Jump held while another finger throws; Catch pressed opens a window. Screenshots of
+//   each layout.
+//   restart: the owner's report of 0.0.06 ("after dying, restart, and you move extremely fast"): restart
+//   from the top bar in solo play after being knocked out, while paused, twice in a row, in the
+//   countdown, in the round-end pause and after the match; a rematch after going back to the lobby;
+//   joining a second room after leaving the first. Each time the player walks and his speed as
+//   drawn and on the host must be walking speed.
 //   Without --base it starts tools/serve.mjs on a spare port bound to this computer and stops it.
 // Built on the helpers of tools/pair.mjs (no packages).
 import { mkdirSync } from 'node:fs';
@@ -16,7 +27,7 @@ import { startServer, launchBrowser, randomCode, sleep } from './pair.mjs';
 const args = process.argv.slice(2);
 const arg = (k) => { const a = args.find((x) => x.startsWith(`--${k}=`)); return a ? a.slice(k.length + 3) : null; };
 const OUT = arg('out');
-const ONLY = (arg('only') || 'lobby,solo,controls,match').split(',');
+const ONLY = (arg('only') || 'lobby,solo,controls,match,restart,moves').split(',');
 const results = [];
 const counts = {};
 const check = (name, ok, detail = '') => {
@@ -107,7 +118,7 @@ async function main() {
         const ov = await host.eval(OVERFLOW), ovg = await guest.eval(OVERFLOW);
         check(`host's lobby at ${size[0]}x${size[1]}: nothing sticks out sideways`, ov.length === 0, ov.join('; '));
         check(`guest's lobby at ${size[0]}x${size[1]}: nothing sticks out sideways`, ovg.length === 0, ovg.join('; '));
-        for (const sel of ['.lobby-head .btn.leave', '.swatch', '.seat .btn.sm', '.wcard', '.seg-btn', '#seats-up', '#lobby-action']) {
+        for (const sel of ['.lobby-head .btn.leave', '.swatch', '.seat .btn.sm', '.wcard', '.seg-btn', '#set-rocks .seg-btn', '#seats-up', '#lobby-action']) {
           const r = await host.eval(reachable(sel));
           check(`host's lobby at ${size[0]}x${size[1]}: ${sel} reachable, 44 px`, r.startsWith('ok'), r);
         }
@@ -141,7 +152,7 @@ async function main() {
         await sleep(1500);
         const ov = await p.eval(OVERFLOW);
         check(`solo panel at ${size[0]}x${size[1]}: nothing sticks out sideways`, ov.length === 0, ov.join('; '));
-        for (const sel of ['.wcard', '#solo-bots-up', '#solo-level .seg-btn', '#solo-mode .seg-btn', '#solo-start', '#solo-back']) {
+        for (const sel of ['.wcard', '#solo-bots-up', '#solo-level .seg-btn', '#solo-mode .seg-btn', '#solo-rocks .seg-btn', '#solo-start', '#solo-back']) {
           const r = await p.eval(reachable(sel));
           check(`solo panel at ${size[0]}x${size[1]}: ${sel} reachable, 44 px`, r.startsWith('ok'), r);
         }
@@ -152,6 +163,8 @@ async function main() {
       await p.close();
     }
 
+    if (ONLY.includes('restart')) await restartCheck(browser, base);
+    if (ONLY.includes('moves')) await movesCheck(browser, base, shot);
     if (ONLY.includes('controls')) await controls(browser, base, shot);
     if (ONLY.includes('match')) await match(browser, base, shot);
   } catch (e) {
@@ -201,6 +214,11 @@ async function controls(browser, base, shot) {
     await press(host, '#set-round .seg-btn[data-v="120"]', 'mode setting');
     c = await cfg(host);
     check(`${tag}: Last One Standing, 5 rounds, 2:00`, c.mode === 'lms' && c.roundWins === 5 && c.roundTime === 120);
+    // Special rocks off and on again (0.0.07).
+    await press(host, '#set-rocks .seg-btn[data-v="false"]', 'special rocks');
+    check(`${tag}: special rocks off`, (await cfg(host)).specialRocks === false);
+    await press(host, '#set-rocks .seg-btn[data-v="true"]', 'special rocks');
+    check(`${tag}: special rocks on`, (await cfg(host)).specialRocks === true);
     // Seats up to 8, and back.
     for (let i = 0; i < 6; i++) await press(host, '#seats-up', 'seat count');
     check(`${tag}: seats to 8`, (await cfg(host)).seats === 8);
@@ -264,6 +282,15 @@ async function controls(browser, base, shot) {
     await press(host, '.lobby-gear', 'settings');
     const setOpen = await host.eval('__moonshot.settings.isOpen');
     check(`${tag}: the settings panel opens`, setOpen === true);
+    // The controls (0.0.07): the scheme and the stick's side, saved at once.
+    await press(host, '#set-controls .seg-btn:nth-child(2)', 'controls setting');
+    await press(host, '#set-controls .set-line:nth-child(3) .seg-btn:nth-child(1)', 'stick side setting');
+    const pr = JSON.parse(await host.eval('localStorage.getItem("moonshot.prefs")') || '{}');
+    check(`${tag}: the controls settings are saved (tap to walk, stick on the left)`, pr.controls === 'tap' && pr.stickSide === 'left', JSON.stringify(pr));
+    await press(host, '#set-controls .seg-btn:nth-child(1)', 'controls setting');
+    await press(host, '#set-controls .set-line:nth-child(3) .seg-btn:nth-child(2)', 'stick side setting');
+    // Back to the defaults (the other checks' pages share this browser's storage).
+    await host.eval('localStorage.removeItem("moonshot.prefs"); true');
     await host.key('Escape', 'Escape');
     await sleep(200);
     // Start (the guest is ready): both go to the match.
@@ -306,10 +333,12 @@ async function controls(browser, base, shot) {
     await press(p, '#solo-bots-up', 'solo players');
     await press(p, '#solo-level .seg-btn[data-v="hard"]', 'solo strength');
     await press(p, '#solo-mode .seg-btn[data-v="respawn"]', 'solo mode');
+    await press(p, '#solo-rocks .seg-btn[data-v="false"]', 'solo special rocks');
     await press(p, '#solo-start', 'solo start');
     await p.waitFor('__moonshot.screen === "game" && __moonshot.host && __moonshot.host.state', 8000);
-    const st = JSON.parse(await p.eval('JSON.stringify({ world: __moonshot.host.state.rules.world, mode: __moonshot.host.state.rules.mode, n: __moonshot.host.state.players.length, lv: __moonshot.host.state.players.filter((q) => q.bot).map((q) => q.bot.level) })'));
-    check(`${tag}: the solo match is what the panel said`, st.world === 'frost' && st.mode === 'respawn' && st.n === 6 && st.lv.every((l) => l === 'hard'), JSON.stringify(st));
+    const st = JSON.parse(await p.eval('JSON.stringify({ world: __moonshot.host.state.rules.world, mode: __moonshot.host.state.rules.mode, n: __moonshot.host.state.players.length, lv: __moonshot.host.state.players.filter((q) => q.bot).map((q) => q.bot.level), plain: __moonshot.host.state.rocks.every((r) => r.kind === 0) })'));
+    check(`${tag}: the solo match is what the panel said`, st.world === 'frost' && st.mode === 'respawn' && st.n === 6 && st.lv.every((l) => l === 'hard') && st.plain, JSON.stringify(st));
+    await p.eval('localStorage.setItem("moonshot.solo", JSON.stringify({ ...JSON.parse(localStorage.getItem("moonshot.solo")), specialRocks: true })); true');
     await p.eval('__moonshot.leave()');
     await p.waitFor('__moonshot.screen === "menu"', 5000);
     await press(p, '#btn-solo', 'solo panel');
@@ -355,7 +384,7 @@ async function match(browser, base, shot) {
   for (const key of ['desk', 'land', 'tall']) {
     const size = SIZES[key];
     if (key === 'tall') { await p.setSize(740, 360, { touch: true }); } else await p.setSize(size[0], size[1], { touch: size[2] });
-    await p.goto(`${base}?solo=1&players=2&seed=3&world=standard&level=easy`);
+    await p.goto(`${base}?solo=1&players=2&seed=3&world=standard&level=easy&controls=tap`);
     await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.phase === "play"', 15000);
     await sleep(500);
     const W = await p.eval('innerWidth'), H = await p.eval('innerHeight');
@@ -393,6 +422,274 @@ async function match(browser, base, shot) {
     check(`play at ${W}x${H}: drags with a rock in hand throw (${threw} of ${tries})`, threw === tries && tries >= 10);
     const errs = await p.eval('__moonshot.errors');
     check(`play at ${W}x${H}: no page errors`, errs.length === 0, errs.slice(0, 2).join(' | '));
+  }
+  await p.close();
+}
+
+/** In a page: walks to the far side and records the player's feet (as drawn, and on the host if this page hosts) for `ms`. */
+const WALK_AND_RECORD = (ms) => `(() => { const c = __moonshot.client, u = c.view.players[c.seat].u; c.walk([-u[0] + 0.2, -u[1] + 0.3, -u[2]]);
+  window.__m = []; const t0 = performance.now();
+  const tick = () => { const s = c.seat; const h = __moonshot.host; window.__m.push([performance.now() - t0, h && h.state ? h.state.players[s].u.slice() : null, c.view.players[s].u.slice(), __moonshot.render.world ? __moonshot.render.world.radius : 10]);
+    if (performance.now() - t0 < ${ms}) setTimeout(tick, 50); };
+  tick(); return true; })()`;
+/** The fastest speed (u/s over 0.25 s) in the record, as drawn (k = 2) or on the host (k = 1). */
+const topSpeed = (m, k) => { let mx = 0; for (let i = 5; i < m.length; i++) { const a = m[i - 5], b = m[i]; if (!a[k] || !b[k]) continue;
+  const d = b[3] * Math.acos(Math.min(1, a[k][0] * b[k][0] + a[k][1] * b[k][1] + a[k][2] * b[k][2])); mx = Math.max(mx, d / ((b[0] - a[0]) / 1000)); } return mx; };
+/** One life left and a rock put on the body of seat `who` (the client's seat if -1). */
+const KNOCK = (who) => `(() => { const st = __moonshot.host.state, s = ${who} >= 0 ? ${who} : __moonshot.client.seat, pl = st.players[s]; pl.lives = 1; pl.invuln = 0;
+  const rk = st.rocks.find((r) => r.mode === 'ground'); const c = __moonshot.render.world.radius + pl.gh + 0.7; rk.mode = 'flying'; rk.p = pl.u.map((x) => x * c); rk.v = [0, 0, 0];
+  rk.owner = s === __moonshot.client.seat ? 1 - s : __moonshot.client.seat; rk.releaseT = -10; return true; })()`;
+
+/** Restart and room changes never leave the player moving faster than walking (see the top of this file). */
+async function restartCheck(browser, base) {
+  const p = await browser.newPage();
+  await p.setSize(1280, 720);
+  // The client's match count before a restart: the measurement waits for a new match.
+  const mark = (page) => page.eval('(() => { window.__ep = __moonshot.client ? __moonshot.client._epoch : -1; return true; })()');
+  const measure = async (page, label) => {
+    await page.waitFor('__moonshot.client._epoch !== window.__ep && __moonshot.view && __moonshot.view.ready && __moonshot.view.phase === "play" && __moonshot.view.time > 3.1 && __moonshot.view.time < 4.6 && __moonshot.view.players[__moonshot.client.seat] && __moonshot.view.players[__moonshot.client.seat].alive', 20000);
+    await sleep(300);
+    await page.eval(WALK_AND_RECORD(4000));
+    await sleep(4300);
+    const m = JSON.parse(await page.eval('JSON.stringify(window.__m)'));
+    const drawn = topSpeed(m, 2), hosted = topSpeed(m, 1);
+    check(`restart: ${label}: walking speed as drawn ${drawn.toFixed(2)} u/s${m[0][1] ? `, on the host ${hosted.toFixed(2)}` : ''}`, drawn > 2.5 && drawn < 3.6 && hosted < 3.6);
+    count('restart scenarios');
+  };
+  for (const sc of ['knocked out', 'paused', 'twice', 'countdown', 'round end', 'match end']) {
+    await p.goto(`${base}?solo=1&players=2&seed=3&world=standard&level=easy`);
+    await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.phase === "play"', 15000);
+    await sleep(1200);
+    if (sc === 'knocked out') { await p.eval(KNOCK(-1)); await p.waitFor('!__moonshot.view.players[__moonshot.client.seat].alive', 5000); await sleep(1200); }
+    if (sc === 'paused') { await p.key('p', 'KeyP'); await sleep(600); }
+    if (sc === 'countdown') { await p.press('#btn-restart'); await sleep(500); }
+    if (sc === 'round end') { await p.eval(KNOCK('1 - __moonshot.client.seat')); await p.waitFor('__moonshot.view.phase === "roundEnd"', 5000); await sleep(600); }
+    if (sc === 'match end') { await p.eval('__moonshot.host.state.rules.roundWins = 1'); await p.eval(KNOCK('1 - __moonshot.client.seat')); await p.waitFor('__moonshot.view.phase === "matchEnd"', 5000); await sleep(1200); }
+    await mark(p);
+    await p.press('#btn-restart');
+    if (sc === 'twice') { await sleep(150); await p.press('#btn-restart'); }
+    await measure(p, `solo, ${sc}`);
+  }
+  // Rooms: a rematch after going back to the lobby; a second room after leaving the first.
+  const code = randomCode();
+  const host = await hostRoom(browser, base, code, SIZES.desk);
+  const guest = await browser.newPage();
+  await guest.setSize(1280, 720);
+  await guest.goto(`${base}?local=join&code=${code}&name=Guest&auto=1`);
+  await guest.waitFor('__moonshot.screen === "lobby"', 15000);
+  await guest.waitFor('__moonshot.client.lobby.seats[__moonshot.client.seat].ready === true', 8000);
+  await host.eval('__moonshot.client.start()');
+  await guest.waitFor('__moonshot.screen === "game"', 10000);
+  await sleep(4000);
+  await host.eval('__moonshot.client.toLobby()');
+  await guest.waitFor('__moonshot.screen === "lobby"', 8000);
+  await guest.waitFor('__moonshot.client.lobby.seats[__moonshot.client.seat].ready === true', 8000);
+  await mark(host); await mark(guest);
+  await host.eval('__moonshot.client.start()');
+  await guest.waitFor('__moonshot.screen === "game"', 10000);
+  await Promise.all([measure(guest, 'a rematch after the lobby (guest)'), measure(host, 'a rematch after the lobby (host)')]);
+  await guest.eval('__moonshot.leave()');
+  await guest.waitFor('__moonshot.screen === "menu"', 5000);
+  await host.close();
+  const code2 = randomCode();
+  const host2 = await hostRoom(browser, base, code2, SIZES.desk);
+  await guest.goto(`${base}?local=join&code=${code2}&name=Guest&auto=1`);
+  await guest.waitFor('__moonshot.screen === "lobby"', 15000);
+  await guest.waitFor('__moonshot.client.lobby.seats[__moonshot.client.seat].ready === true', 8000);
+  await mark(guest);
+  await host2.eval('__moonshot.client.start()');
+  await guest.waitFor('__moonshot.screen === "game"', 10000);
+  await measure(guest, 'a second room after leaving the first');
+  const errs = [...(await p.eval('__moonshot.errors')), ...(await guest.eval('__moonshot.errors')), ...(await host2.eval('__moonshot.errors'))];
+  check('restart: no page errors', errs.length === 0, errs.slice(0, 2).join(' | '));
+  await guest.close(); await host2.close(); await p.close();
+}
+
+/** The middle of an element on the page, or null. */
+const centreOf = (page, sel) => page.eval(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e || e.offsetParent === null) return null; const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }; })()`);
+
+/** Angle (degrees) between where the player walked on the host and where the stick, read through the camera, pointed. */
+const HEADING = (ang) => `(() => {
+  const s = __moonshot.client.seat, u = __moonshot.host.state.players[s].u, u0 = window.__u0;
+  let mx = u[0] - u0[0], my = u[1] - u0[1], mz = u[2] - u0[2];
+  const d = mx * u[0] + my * u[1] + mz * u[2]; mx -= u[0] * d; my -= u[1] * d; mz -= u[2] * d;
+  const ml = Math.hypot(mx, my, mz); if (ml < 1e-4) return 999;
+  const fw = __moonshot.render.cam.fwd, up = __moonshot.render.cam.up;
+  const rx = fw.y * up.z - fw.z * up.y, ry = fw.z * up.x - fw.x * up.z, rz = fw.x * up.y - fw.y * up.x;
+  const f = -Math.sin(${ang}), r = Math.cos(${ang});
+  let ex = fw.x * f + rx * r, ey = fw.y * f + ry * r, ez = fw.z * f + rz * r;
+  const e2 = ex * u[0] + ey * u[1] + ez * u[2]; ex -= u[0] * e2; ey -= u[1] * e2; ez -= u[2] * e2;
+  const el = Math.hypot(ex, ey, ez);
+  return Math.acos(Math.max(-1, Math.min(1, (mx * ex + my * ey + mz * ez) / (ml * el)))) * 180 / Math.PI;
+})()`;
+
+/** Both control schemes and sides: walking by the stick, throwing with a second finger, jump and catch (see the top of this file). */
+async function movesCheck(browser, base, shot) {
+  const p = await browser.newPage();
+  // Kept alive through the checks (invulnerability stays within what a snapshot may carry: 0-10 s), and
+  // the computer player too: a stray throw that knocked him out would end the round, and nobody acts then.
+  const keepAlive = '(() => { const s = __moonshot.client.seat; clearInterval(window.__keep); window.__keep = setInterval(() => { const q = __moonshot.host.state.players[s]; q.invuln = 9; for (const o of __moonshot.host.state.players) o.lives = 9; }, 400); return true; })()';
+  const arm = '(() => { const st = __moonshot.host.state, s = __moonshot.client.seat, pl = st.players[s]; for (const r of st.rocks) { if (pl.carried >= 2) break; if (r.mode === "ground") { r.mode = "held"; r.holder = s; pl.carried++; pl.hand.push(r.id); } } return pl.carried; })()';
+  const listenEvents = '(() => { window.__ev = { thrown: 0, jump: 0, catchOpen: 0 }; __moonshot.host.on("events", (evs) => { for (const e of evs) if (e.seat === __moonshot.client.seat && window.__ev[e.type] !== undefined) window.__ev[e.type]++; }); return true; })()';
+  const ev = async (k) => (await p.eval(`window.__ev.${k}`));
+  const setup = async (size, scheme, side, world, touch) => {
+    await p.setSize(size[0], size[1], { touch });
+    await p.goto(`${base}?name=Moves`);
+    await p.waitFor('window.__moonshot && __moonshot.screen === "menu"', 10000);
+    await p.eval(`localStorage.setItem('moonshot.prefs', JSON.stringify({ controls: '${scheme}', stickSide: '${side}' })); true`);
+    await p.goto(`${base}?solo=1&players=2&seed=3&world=${world}&level=easy`);
+    await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.phase === "play"', 15000);
+    await p.eval(keepAlive);
+    await p.eval(listenEvents);
+    await sleep(400);
+  };
+  for (const [scheme, side] of [['stick', 'right'], ['stick', 'left'], ['tap', 'right'], ['tap', 'left']]) {
+    for (const key of ['land', 'land3', 'land2']) {
+      const size = key === 'land3' ? [740, 360, true] : SIZES[key];
+      const tag = `${scheme}/${side} ${size[0]}x${size[1]}`;
+      await setup(size, scheme, side, 'standard', true);
+      const c = JSON.parse(await p.eval('JSON.stringify(__moonshot.controls())'));
+      check(`moves ${tag}: the scheme and side are applied`, c.scheme === scheme && c.side === side, JSON.stringify(c));
+      // Nothing overlaps: the moves' buttons, the stick, the gauge, the radar, the chips.
+      const ov = await p.eval(`(() => {
+        const box = (s) => { const e = document.querySelector(s); if (!e || e.offsetParent === null || getComputedStyle(e).display === 'none') return null; const r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+        const hit = (a, b) => a && b && a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        const o = { pad: box('#pad'), stick: box('#stick'), gauge: box('#gauge'), radar: box('#radar-wrap'), turn: box('#turn'), top: box('#topbar'), board: box('#board') };
+        const bad = [], keys = Object.keys(o);
+        for (let i = 0; i < keys.length; i++) for (let j = i + 1; j < keys.length; j++) if (hit(o[keys[i]], o[keys[j]])) bad.push(keys[i] + '/' + keys[j]);
+        const W = innerWidth, H = innerHeight;
+        for (const k of keys) if (o[k] && (o[k][0] < -1 || o[k][2] > W + 1 || o[k][3] > H + 1)) bad.push(k + ' off screen');
+        const jb = box('#btn-jump'), cb = box('#btn-catch');
+        if (!jb || jb[2] - jb[0] < 56 || !cb || cb[2] - cb[0] < 56) bad.push('buttons under 56 px');
+        return bad;
+      })()`);
+      check(`moves ${tag}: buttons at least 56 px; pad, stick, gauge, radar, turn buttons and top bar do not overlap`, ov.length === 0, ov.join(', '));
+      if (key === 'land') await shot(p, `layout-${scheme}-${side}-${size[0]}x${size[1]}`);
+      const W = await p.eval('innerWidth'), H = await p.eval('innerHeight');
+      const st = await centreOf(p, '#stick');
+      const jb = await centreOf(p, '#btn-jump'), cb = await centreOf(p, '#btn-catch');
+      // A spot of open view to aim from, away from the stick and the buttons.
+      const ax = side === 'left' ? W * 0.42 : W * 0.58, ay = H * 0.42;
+      if (scheme === 'stick') {
+        // 8 directions: the player walks the way the stick points, through the camera.
+        let good = 0, worst = 0;
+        for (let i = 0; i < 8; i++) {
+          const ang = i * Math.PI / 4;
+          await p.touches('touchStart', [{ id: 1, x: st.x, y: st.y }]);
+          await p.touches('touchMove', [{ id: 1, x: st.x + Math.cos(ang) * st.w * 0.4, y: st.y + Math.sin(ang) * st.w * 0.4 }]);
+          await sleep(350);
+          await p.eval('(() => { window.__u0 = __moonshot.host.state.players[__moonshot.client.seat].u.slice(); return true; })()');
+          await sleep(450);
+          const err = await p.eval(HEADING(ang));
+          worst = Math.max(worst, err);
+          if (err <= 20) good++;
+          await p.touches('touchEnd', []);
+          count(`stick directions`);
+          // Letting go stops the player within half a second.
+          await sleep(500);
+          const a = await p.eval('JSON.stringify(__moonshot.host.state.players[__moonshot.client.seat].u)');
+          await sleep(150);
+          const b = await p.eval('JSON.stringify(__moonshot.host.state.players[__moonshot.client.seat].u)');
+          const A = JSON.parse(a), B = JSON.parse(b);
+          if (i === 0) check(`moves ${tag}: letting go of the stick stops the player within 0.5 s`, Math.hypot(A[0] - B[0], A[1] - B[1], A[2] - B[2]) * 10 < 0.05);
+        }
+        check(`moves ${tag}: 8 stick directions walk the way the camera shows (${good} of 8 within 20 degrees, worst ${worst.toFixed(0)})`, good === 8);
+        // The stick held while a second finger drags and throws.
+        let thrown = 0;
+        const t0 = await ev('thrown');
+        for (let i = 0; i < 20; i++) {
+          await p.eval(arm);
+          await p.touches('touchStart', [{ id: 1, x: st.x, y: st.y }]);
+          await p.touches('touchMove', [{ id: 1, x: st.x, y: st.y - st.w * 0.4 }]);
+          await sleep(120);
+          const ang = i * 0.9, len = 70 + (i * 11) % 60;
+          await p.touches('touchStart', [{ id: 1, x: st.x, y: st.y - st.w * 0.4 }, { id: 2, x: ax, y: ay }]);
+          for (let k = 1; k <= 6; k++) { await sleep(16); await p.touches('touchMove', [{ id: 1, x: st.x, y: st.y - st.w * 0.4 }, { id: 2, x: ax + Math.cos(ang) * len * k / 6, y: ay + Math.sin(ang) * len * k / 6 }]); }
+          await p.touches('touchEnd', [{ id: 1, x: st.x, y: st.y - st.w * 0.4 }]);
+          await sleep(300);
+          await p.touches('touchEnd', []);
+          await sleep(320);
+          count('stick + throw');
+        }
+        thrown = (await ev('thrown')) - t0;
+        check(`moves ${tag}: stick held while a second finger throws (${thrown} of 20 thrown)`, thrown >= 19);
+      }
+      // A tap on the planet walks only with tap to walk.
+      await sleep(300);
+      const m = JSON.parse(await p.eval('JSON.stringify(__moonshot.render.measure(__moonshot.view, __moonshot.client.seat))'));
+      const seq0 = await p.eval('__moonshot.client._seq');
+      await p.tap(m.width / 2 + m.size * 1.6, Math.min(m.height - 10, m.feet + m.size * 0.5));
+      await sleep(250);
+      const walked = await p.eval(`__moonshot.client._pending.some((c) => c.type === 'walk') || !!__moonshot.host.state.players[__moonshot.client.seat].target`);
+      count('planet taps');
+      check(`moves ${tag}: a tap on the planet ${scheme === 'stick' ? 'does not walk' : 'walks'}`, scheme === 'stick' ? !walked : walked, `seq ${seq0}`);
+      // Jump held while another finger drags and throws (10 times).
+      let jumps = 0, throws = 0;
+      const j0 = await ev('jump'), th0 = await ev('thrown');
+      for (let i = 0; i < 10; i++) {
+        await p.eval(arm);
+        await p.eval('(() => { const pl = __moonshot.host.state.players[__moonshot.client.seat]; return !pl.air; })()');
+        await p.waitFor('!__moonshot.host.state.players[__moonshot.client.seat].air && __moonshot.client.canJump()', 4000).catch(() => {});
+        await p.touches('touchStart', [{ id: 3, x: jb.x, y: jb.y }]);
+        await sleep(80);
+        const ang = 0.4 + i * 0.7;
+        await p.touches('touchStart', [{ id: 3, x: jb.x, y: jb.y }, { id: 4, x: ax, y: ay }]);
+        for (let k = 1; k <= 6; k++) { await sleep(16); await p.touches('touchMove', [{ id: 3, x: jb.x, y: jb.y }, { id: 4, x: ax + Math.cos(ang) * 90 * k / 6, y: ay + Math.sin(ang) * 90 * k / 6 }]); }
+        await p.touches('touchEnd', [{ id: 3, x: jb.x, y: jb.y }]);
+        await sleep(150);
+        await p.touches('touchEnd', []);
+        // (A standing hop flies 1.7 s and lands 0.35 s before the next: room for a loaded machine.)
+        await sleep(2300);
+        count('jump + throw');
+      }
+      jumps = (await ev('jump')) - j0; throws = (await ev('thrown')) - th0;
+      check(`moves ${tag}: Jump held while another finger throws: ${jumps} jumps, ${throws} throws of 10`, jumps >= 10 && throws >= 10);
+      // Catch: each press opens a window (after the lockout).
+      const c0 = await ev('catchOpen');
+      for (let i = 0; i < 10; i++) { await p.tap(cb.x, cb.y); count('catch presses'); await sleep(1600); }
+      const opened = (await ev('catchOpen')) - c0;
+      check(`moves ${tag}: Catch pressed opens a window (${opened} of 10)`, opened >= 10);
+      const errs = await p.eval('__moonshot.errors');
+      check(`moves ${tag}: no page errors`, errs.length === 0, errs.slice(0, 2).join(' | '));
+    }
+  }
+  // The stick on giant: the heading still matches.
+  await setup(SIZES.land, 'stick', 'right', 'giant', true);
+  const st = await centreOf(p, '#stick');
+  let good = 0;
+  for (let i = 0; i < 8; i++) {
+    const ang = i * Math.PI / 4;
+    await p.touches('touchStart', [{ id: 1, x: st.x, y: st.y }]);
+    await p.touches('touchMove', [{ id: 1, x: st.x + Math.cos(ang) * st.w * 0.4, y: st.y + Math.sin(ang) * st.w * 0.4 }]);
+    await sleep(350);
+    await p.eval('(() => { window.__u0 = __moonshot.host.state.players[__moonshot.client.seat].u.slice(); return true; })()');
+    await sleep(450);
+    if ((await p.eval(HEADING(ang))) <= 20) good++;
+    await p.touches('touchEnd', []);
+    await sleep(400);
+    count('stick directions');
+  }
+  check(`moves giant: 8 stick directions walk the way the camera shows (${good} of 8)`, good === 8);
+  // A mouse at desktop size can use the stick, Jump and Catch, in both schemes.
+  for (const scheme of ['stick', 'tap']) {
+    await setup(SIZES.desk, scheme, 'right', 'standard', false);
+    await shot(p, `layout-${scheme}-right-1280x720`);
+    if (scheme === 'stick') {
+      const s2 = await centreOf(p, '#stick');
+      await p.eval('(() => { window.__u0 = __moonshot.host.state.players[__moonshot.client.seat].u.slice(); return true; })()');
+      await p.mouse('mouseMoved', s2.x, s2.y, 0); await p.mouse('mousePressed', s2.x, s2.y);
+      await p.mouse('mouseMoved', s2.x, s2.y - s2.w * 0.4); await sleep(800);
+      const err = await p.eval(HEADING(-Math.PI / 2));
+      await p.mouse('mouseReleased', s2.x, s2.y - s2.w * 0.4);
+      check(`moves mouse 1280x720: the stick walks with a mouse (heading off by ${err.toFixed(0)} degrees)`, err <= 20);
+    }
+    const jb = await centreOf(p, '#btn-jump'), cb = await centreOf(p, '#btn-catch');
+    const j0 = await ev('jump'), c0 = await ev('catchOpen');
+    await p.mouse('mouseMoved', jb.x, jb.y, 0); await p.mouse('mousePressed', jb.x, jb.y); await sleep(400); await p.mouse('mouseReleased', jb.x, jb.y);
+    await sleep(1500);
+    await p.click(cb.x, cb.y);
+    await sleep(300);
+    check(`moves mouse 1280x720 ${scheme}: Jump and Catch work with a mouse`, (await ev('jump')) > j0 && (await ev('catchOpen')) > c0);
   }
   await p.close();
 }

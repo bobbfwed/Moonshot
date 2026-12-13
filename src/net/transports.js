@@ -181,6 +181,8 @@ function makeConn(sendFn, closeFn, max = MAX_MESSAGE, fastFn = null) {
     },
     /** Called by the transport when a message (or part of one) arrives. */
     _receive(raw) {
+      // A connection closed at this end hears nothing more (its session has been replaced).
+      if (!conn.open) return;
       const obj = joiner.take(raw);
       if (obj === undefined) return;
       if (handler) handler(obj); else pending.push(obj);

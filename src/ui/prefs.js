@@ -1,6 +1,7 @@
 // The player's own choices about the screen: the render scale (phones differ: some draw a sharp
-// picture slowly, others need fewer pixels to keep 60 frames a second) and whether the screen is
-// kept awake during a match. Kept in the player's browser (localStorage, key `moonshot.prefs`,
+// picture slowly, others need fewer pixels to keep 60 frames a second), whether the screen is
+// kept awake during a match, and the controls (0.0.07): a joystick on the screen or a tap on the
+// planet to walk, and which side the joystick is on. Kept in the player's browser (localStorage, key `moonshot.prefs`,
 // quietly forgotten where storage is blocked), never in the game state: each player chooses for
 // himself. Pure apart from the storage it is handed, so the tests run it in Node with a stand-in.
 // Ported from "No Receipt No Mercy" src/ui/prefs.js (readPrefs, createPrefs, the shared prefs()).
@@ -10,10 +11,17 @@ export const PREFS_KEY = 'moonshot.prefs';
 /** The render scales: let the game decide from the frame rate, always the sharpest, always the fewest pixels. */
 export const RENDER_SCALES = ['auto', 'full', 'half'];
 
+/** The control schemes: 'auto' picks the joystick on a touch screen and tap to walk otherwise. */
+export const CONTROL_SCHEMES = ['auto', 'stick', 'tap'];
+/** The joystick's side (the jump and catch buttons go on the other). */
+export const STICK_SIDES = ['right', 'left'];
+
 /** How the game comes. */
 export const PREF_DEFAULTS = Object.freeze({
   renderScale: 'auto',
   wakeLock: true, // keep the screen awake during a match
+  controls: 'auto',
+  stickSide: 'right',
 });
 
 /** Reads the saved choices, falling back to the defaults for anything missing or odd. */
@@ -24,6 +32,8 @@ export function readPrefs(store) {
   return {
     renderScale: RENDER_SCALES.includes(o.renderScale) ? o.renderScale : PREF_DEFAULTS.renderScale,
     wakeLock: typeof o.wakeLock === 'boolean' ? o.wakeLock : PREF_DEFAULTS.wakeLock,
+    controls: CONTROL_SCHEMES.includes(o.controls) ? o.controls : PREF_DEFAULTS.controls,
+    stickSide: STICK_SIDES.includes(o.stickSide) ? o.stickSide : PREF_DEFAULTS.stickSide,
   };
 }
 
@@ -31,6 +41,8 @@ export function readPrefs(store) {
 function allowed(key, v) {
   if (key === 'renderScale') return RENDER_SCALES.includes(v);
   if (key === 'wakeLock') return typeof v === 'boolean';
+  if (key === 'controls') return CONTROL_SCHEMES.includes(v);
+  if (key === 'stickSide') return STICK_SIDES.includes(v);
   return false;
 }
 
@@ -59,6 +71,20 @@ export function createPrefs(store = defaultStore()) {
     on(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     all: () => p,
   };
+}
+
+/**
+ * The control scheme in use: the player's choice, or for 'auto' the joystick when the screen's
+ * main input is touch (a coarse pointer that cannot hover), tap to walk otherwise.
+ */
+export function controlScheme(choice, touchFirst) {
+  if (choice === 'stick' || choice === 'tap') return choice;
+  return touchFirst ? 'stick' : 'tap';
+}
+
+/** True when the page's main input is a finger (a coarse pointer with no hover). */
+export function touchFirst() {
+  try { return matchMedia('(pointer: coarse) and (hover: none)').matches; } catch { return false; }
 }
 
 function defaultStore() {

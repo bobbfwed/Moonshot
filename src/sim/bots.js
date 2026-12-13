@@ -10,12 +10,19 @@
 // over its opponents, prefers whoever hit it last, never aims at a team-mate and drops a throw
 // whose path passes close to one. Nothing in the choice of target looks at whether a seat is a
 // person or a computer player: no level gangs up on people.
+// Moves and rock kinds (0.0.07), per level as data: hopping over a ring shot it cannot walk clear
+// of, jumping out of low ground when chased, jumping now and then to cross ground (never into lava
+// or toward a threat); catching a share of the rocks it cannot dodge, with a timing error; choosing
+// a heavy rock for a close target and a splitter for a middle one, laying mines where others must
+// walk (hard, never beside a team-mate), and keeping away from armed mines.
 import { C } from './constants.js';
 import { rand, randGauss, randUnit, norm, len, scale, add, cross, dot, tangentOf, tangentToward,
   slide, anyPerp, surfaceDist } from './vec.js';
-import { rockStep, rockContact, findThreats, CONTACT } from './physics.js';
+import { rockStep, rockContact, findThreats, predictPath, CONTACT } from './physics.js';
 import { height, blockedAt, nearestNode } from './terrain.js';
 import { modeOf } from './modes.js';
+import { KIND, kindOf } from './rocks.js';
+import { predictJump, makeWalker, AIR, hopApexTime } from './walk.js';
 
 /**
  * The levels. Times in seconds; distances in world units.
@@ -37,22 +44,32 @@ import { modeOf } from './modes.js';
  *              nobody is piled on, people or computer players alike
  *   passive    penalty (units) for a target that has thrown nothing for PASSIVE_TIME: it deals first
  *              with whoever is in the fight (by what a player does, never by who he is)
+ *   hop        share of noticed ring-height rocks it cannot walk clear of that it hops over
+ *   escape     share of dodges from low ground (a crater, a trench) made as a charged jump out
+ *   roam       chance at each decision to walk on in a jump when its way is long
+ *   catchShare share of the rocks it cannot dodge that it tries to catch...
+ *   catchErr   ...pressing with this timing error (sd, s): sometimes the window misses
+ *   kinds      picks its rock for the distance: heavy close, splitter at middle range
+ *   mines      lays mines where others must walk (beside rocks on the ground near them)
  */
 export const LEVELS = Object.freeze({
   easy: Object.freeze({
     reaction: [0.5, 0.8], dodge: 0.6, think: [0.65, 0.95], rest: [1.3, 2.1], aim: [0.85, 1.2],
     angleNoise: 0.085, speedNoise: 0.036, acceptMiss: 1.05, lead: 0.6, rings: false, shelter: 0,
     revenge: 8, spread: 5, leader: 0, gang: 8, passive: 10,
+    hop: 0, escape: 0, roam: 0.08, catchShare: 0, catchErr: 0.1, kinds: false, mines: false,
   }),
   normal: Object.freeze({
     reaction: [0.42, 0.7], dodge: 0.67, think: [0.55, 0.85], rest: [1.1, 1.8], aim: [0.75, 1.05],
     angleNoise: 0.075, speedNoise: 0.032, acceptMiss: 1.15, lead: 0.8, rings: true, shelter: 0.3,
     revenge: 8, spread: 5, leader: 1, gang: 8, passive: 6,
+    hop: 0.35, escape: 0.25, roam: 0.03, catchShare: 0.33, catchErr: 0.06, kinds: true, mines: false,
   }),
   hard: Object.freeze({
     reaction: [0.38, 0.6], dodge: 0.74, think: [0.45, 0.7], rest: [0.9, 1.5], aim: [0.65, 0.95],
     angleNoise: 0.066, speedNoise: 0.028, acceptMiss: 1.25, lead: 1, rings: true, shelter: 0.5,
     revenge: 6, spread: 3, leader: 3, gang: 4, passive: 0,
+    hop: 0.85, escape: 0.6, roam: 0.02, catchShare: 0.67, catchErr: 0.05, kinds: true, mines: true,
   }),
 });
 /** Level ids, weakest first. */
@@ -91,6 +108,20 @@ export const BOT = Object.freeze({
   IDLE_TIME: 3,               // nothing to do for this long: wander a little
   SHELTER_DEPTH: -1.3,        // ground this low hides from ring shots...
   SHELTER_RANGE: 4.5,         // ...and is worth running to if this close (units)
+  DODGE_NEED: 0.55,           // s a sidestep needs to clear a rock: less warning than this and it cannot
+  CATCH_LEAD: 0.12,           // a catch is pressed this long before the rock arrives (mid-window)
+  RING_LOW: 0.5,              // a rock passing this high above the ground...
+  RING_HIGH: 2.0,             // ...up to this high can be hopped over
+  LOW_GROUND: -0.9,           // ground this low is a crater or trench to jump out of
+  ROAM_FAR: 7,                // a walk this long may be jumped (units)
+  ROAM_CHARGE: 0.6,
+  LAND_CLEAR: 2,              // a jump never lands this close to where a threat will pass
+  HEAVY_NEAR: 6,              // a heavy rock for a target nearer than this...
+  SPLIT_FAR: 14,              // ...a splitter for one nearer than this (and beyond HEAVY_NEAR)
+  MINE_SHARE: 0.5,            // chance at a decision that a hard one holding a mine lays it
+  MINE_NEAR_TARGET: 8,        // ...beside a ground rock this near its target...
+  MINE_MATE_CLEAR: 3,         // ...never this near a team-mate
+  MINE_KEEP: 2.4,             // it walks away from an armed mine this close
 });
 
 /** A random number in [range[0], range[1]) from the bot's own generator. */
@@ -121,6 +152,8 @@ export function createBot(seat, seed, t0 = 0, opts = {}) {
     lastU: null,            // where it was when it last checked for being stuck, and when
     lastUT: t0,
     busyT: t0,              // the last time it had something to do
+    catchAt: -1,            // when it will press catch (for a rock it cannot dodge), or -1
+    hopAt: -1,              // when it will hop (over a ring shot), or -1
   };
   bot.nextThink = t0 + BOT.FIRST_THINK_MIN + rand(bot) * (BOT.FIRST_THINK_MAX - BOT.FIRST_THINK_MIN);
   return bot;
@@ -135,6 +168,8 @@ export function botWasHit(bot, by, t) {
 /** The bot's player is back in play after a respawn: it forgets what it was doing, not who hit it. */
 export function botRespawned(bot, t) {
   bot.plan = null;
+  bot.catchAt = -1;
+  bot.hopAt = -1;
   bot.dodgeAt = -1;
   bot.dodgeUntil = 0;
   bot.shelter = null;
@@ -210,7 +245,8 @@ function evalThrow(W, me, tg, dir, speed, t0, lead) {
  * Searches throw powers along the direct line (and, for a level that tries them, ring shots the
  * long way); returns the best plan. Team-mates' bodies are kept clear of (evalThrow).
  */
-function planThrow(W, state, me, tg, t0, L) {
+function planThrow(W, state, me, tg, t0, L, kind = KIND.PLAIN) {
+  const kd = kindOf(kind);
   mateN = 0;
   if (me.team >= 0) {
     for (const o of state.players) {
@@ -221,7 +257,8 @@ function planThrow(W, state, me, tg, t0, L) {
     }
   }
   let dir = tangentToward(me.u, tg.u);
-  const lo = W.minThrow, top = W.ring * (L.rings ? BOT.SEARCH_TOP : BOT.NO_RING_TOP);
+  // Launch speeds a throw of this kind can have (a heavy rock: slower, and never past its cap).
+  const lo = W.minThrow * kd.speed, top = Math.min(W.ring * (L.rings ? BOT.SEARCH_TOP : BOT.NO_RING_TOP), kd.ringCap * W.ring);
   let bestS = lo, bestD = Infinity, bestDir = dir;
   const n = BOT.SEARCH_SPEEDS;
   for (let k = 0; k < n; k++) {
@@ -241,14 +278,86 @@ function planThrow(W, state, me, tg, t0, L) {
   // Local refinement around the best coarse value.
   let step = 0.035 * W.ring;
   for (let it = 0; it < BOT.REFINE_ITERS && bestD < Infinity; it++) {
-    const a = Math.max(W.minThrow, bestS - step), b = Math.min(L.rings ? W.maxThrow : top, bestS + step);
+    const a = Math.max(lo, bestS - step), b = Math.min(L.rings ? Math.min(W.maxThrow * kd.speed, kd.ringCap * W.ring) : top, bestS + step);
     const da = evalThrow(W, me, tg, dir, a, t0, L.lead), db = evalThrow(W, me, tg, dir, b, t0, L.lead);
     if (da < bestD) { bestD = da; bestS = a; }
     if (db < bestD) { bestD = db; bestS = b; }
     step *= 0.5;
   }
   mateN = 0;
-  return { dir, speed: bestS, miss: bestD, target: tg.seat };
+  // speed: the launch speed; power: the drag power that gives it (src/sim/rocks.js throwSpeed).
+  return { dir, speed: bestS, power: bestS / kd.speed, miss: bestD, target: tg.seat };
+}
+
+const mp0 = [0, 0, 0], mv0 = [0, 0, 0];
+/**
+ * A throw from `me` that lands at unit point `goal` (a mine laid where others will walk): the
+ * direct line, the power searched for the nearest landing. Returns a plan, or null if none lands
+ * within 1.2 units.
+ */
+function planToPoint(W, me, goal, t0) {
+  const dir = tangentToward(me.u, goal);
+  const hr = W.radius + me.gh + C.HAND_HEIGHT;
+  let best = null, bestD = 1.2;
+  for (let k = 0; k < 14; k++) {
+    const sp = W.minThrow + (W.landLimit * 0.98 - W.minThrow) * k / 13;
+    mp0[0] = me.u[0] * hr; mp0[1] = me.u[1] * hr; mp0[2] = me.u[2] * hr;
+    mv0[0] = dir[0] * sp; mv0[1] = dir[1] * sp; mv0[2] = dir[2] * sp;
+    const res = predictPath(W, mp0, mv0, { duration: 4, sampleEvery: 1000, t0 });
+    if (res.outcome !== 'land' || !res.landPoint || res.lost) continue;
+    const d = surfaceDist(norm(res.landPoint), goal, W.radius);
+    if (d < bestD) { bestD = d; best = sp; }
+  }
+  return best === null ? null : { dir, speed: best, power: best, miss: 0, target: -1, point: true };
+}
+
+/** A unit point on the ground beside a rock lying near opponent `tg` (where he will walk to pick it up), clear of team-mates and of `me`; or null. */
+function minePoint(W, state, me, tg) {
+  let best = null, bd = BOT.MINE_NEAR_TARGET;
+  for (const r of state.rocks) {
+    if (r.mode !== 'ground') continue;
+    const u = norm(r.p);
+    const d = surfaceDist(u, tg.u, W.radius);
+    if (d >= bd || surfaceDist(u, me.u, W.radius) < 4) continue;
+    let clear = true;
+    for (const o of state.players) {
+      if (o === me || !o.alive || !(me.team >= 0 && o.team === me.team)) continue;
+      if (surfaceDist(u, o.u, W.radius) < BOT.MINE_MATE_CLEAR) clear = false;
+    }
+    if (clear) { bd = d; best = u; }
+  }
+  return best;
+}
+
+const jw = makeWalker(), jland = [0, 0, 0], jres = { count: 0, code: 0, time: 0 };
+/**
+ * True if a jump of `charge` (facing `face` when standing) lands safely: not in lava, not on
+ * cover, not within LAND_CLEAR of where a threat will pass.
+ */
+function jumpSafe(W, me, charge, face, threats) {
+  const fx = me.facing[0], fy = me.facing[1], fz = me.facing[2];
+  if (face) { me.facing[0] = face[0]; me.facing[1] = face[1]; me.facing[2] = face[2]; }
+  predictJump(W, me, charge, jw, null, jland, jres);
+  me.facing[0] = fx; me.facing[1] = fy; me.facing[2] = fz;
+  if (jres.code === AIR.LAVA || jres.code === AIR.COVER) return false;
+  if (threats) for (const th of threats) {
+    const l = Math.hypot(th.at[0], th.at[1], th.at[2]) || 1;
+    const d = W.radius * Math.hypot(th.at[0] / l - jland[0], th.at[1] / l - jland[1], th.at[2] / l - jland[2]);
+    if (d < BOT.LAND_CLEAR) return false;
+  }
+  return true;
+}
+
+/** The nearest armed mine within `dist` of unit u: { u (unit), d } or null. */
+function nearMine(W, state, u, dist) {
+  let best = null, bd = dist;
+  for (const r of state.rocks) {
+    if (r.mode !== 'mine' || !r.armed) continue;
+    const l = Math.hypot(r.p[0], r.p[1], r.p[2]) || 1;
+    const d = W.radius * Math.acos(Math.max(-1, Math.min(1, (r.p[0] * u[0] + r.p[1] * u[1] + r.p[2] * u[2]) / l)));
+    if (d < bd) { bd = d; best = { p: r.p, d }; }
+  }
+  return best;
 }
 
 /** The nearest rock on the ground, skipping any `avoid` rejects. */
@@ -257,7 +366,9 @@ function nearestPickup(W, state, me, avoid) {
   for (const r of state.rocks) {
     if (r.mode !== 'ground') continue;
     if (avoid && avoid(r)) continue;
-    const d = surfaceDist(me.u, norm(r.p), W.radius);
+    const ru = norm(r.p);
+    if (nearMine(W, state, ru, BOT.MINE_KEEP)) continue;
+    const d = surfaceDist(me.u, ru, W.radius);
     if (d < bestD) { bestD = d; best = r; }
   }
   return best ? { rock: best, d: bestD } : null;
@@ -358,10 +469,14 @@ export function botInput(bot, state, out = {}, W) {
   const input = out;
   input.target = undefined; input.aiming = false;
   input.face = undefined; input.throwDir = undefined; input.throwSpeed = undefined;
+  input.jump = undefined; input.catchNow = false; input.swap = false;
   if (!me || !me.alive || state.phase !== 'play') return input;
   const t = state.t;
   const L = levelOf(bot);
   if (!bot.lastU) { bot.lastU = me.u.slice(); bot.lastUT = t; }
+  // In the air, rooted or knocked back, walks are not taken (and a landing ends any): the goal is
+  // forgotten, so the walk is given again once it can be.
+  if (me.air || me.knocked || t < me.rootUntil || t < me.stunUntil) bot.goal = null;
 
   // 1. Watch for incoming rocks; react (to the share of them the level notices) after a
   //    human-like delay.
@@ -378,6 +493,8 @@ export function botInput(bot, state, out = {}, W) {
         if (bot.ignored !== th.rock && rand(bot) >= L.dodge) {
           // Not noticed: this rock is not looked at again (a fresh chance comes with the next one).
           bot.ignored = th.rock;
+        } else if (bot.ignored !== th.rock && bot.catchAt < 0 && bot.hopAt < 0 && reactOther(W, state, bot, me, L, th, threats, t)) {
+          bot.ignored = th.rock;
         } else if (bot.ignored !== th.rock) {
           // Sidestep perpendicular to the rock's ground track, away from it.
           const vt = tangentOf(me.u, th.vel);
@@ -392,6 +509,18 @@ export function botInput(bot, state, out = {}, W) {
         }
       } else bot.ignored = -1;
     }
+    // An armed mine close by: walk away from it (no reaction time: it can be seen lying there).
+    if (bot.dodgeAt < 0 && t >= bot.dodgeUntil) {
+      const m = nearMine(W, state, me.u, BOT.MINE_KEEP);
+      if (m) { bot.dodgeDir = scale(tangentOf(me.u, m.p), -1); bot.dodgeAt = t; bot.shelter = null; }
+    }
+  }
+  // A catch or a hop planned for a rock it cannot walk clear of.
+  if (bot.catchAt >= 0 && t >= bot.catchAt) { bot.catchAt = -1; input.catchNow = true; }
+  if (bot.hopAt >= 0 && t >= bot.hopAt) {
+    bot.hopAt = -1;
+    input.target = null; bot.goal = null;
+    if (jumpSafe(W, me, 0, null, null)) input.jump = 0;
   }
   if (bot.dodgeAt >= 0 && t >= bot.dodgeAt) {
     bot.dodgeAt = -1;
@@ -402,7 +531,10 @@ export function botInput(bot, state, out = {}, W) {
     } else {
       bot.dodgeUntil = t + BOT.DODGE_TIME;
       const dir = tangentOf(me.u, bot.dodgeDir);
-      goTo(bot, input, slide(me.u, len(dir) > 0.5 ? dir : anyPerp(me.u), C.WALK_SPEED * BOT.DODGE_TIME / W.radius)[0]);
+      // In a crater or trench: sometimes a charged jump out, the way it dodges (if it lands safely).
+      if (L.escape > 0 && !me.air && height(W, me.u) <= BOT.LOW_GROUND && len(dir) > 0.5 && rand(bot) < L.escape && jumpSafe(W, me, 1, dir, null)) {
+        input.face = dir; input.jump = 1; input.target = null; bot.goal = null;
+      } else goTo(bot, input, slide(me.u, len(dir) > 0.5 ? dir : anyPerp(me.u), C.WALK_SPEED * BOT.DODGE_TIME / W.radius)[0]);
     }
     bot.busyT = t;
     input.aiming = false;
@@ -418,7 +550,7 @@ export function botInput(bot, state, out = {}, W) {
     input.face = bot.plan.dir;
     if (t >= bot.aimUntil) {
       input.throwDir = bot.plan.dir;
-      input.throwSpeed = bot.plan.speed;
+      input.throwSpeed = bot.plan.power;
       input.aiming = false;
       bot.plan = null;
       bot.goal = null;
@@ -449,7 +581,7 @@ export function botInput(bot, state, out = {}, W) {
   const avoid = (r) => nearMeteor(W, state, r.p);
   if (me.carried === 0) {
     const pk = nearestPickup(W, state, me, avoid);
-    if (pk) { goTo(bot, input, norm(pk.rock.p)); bot.busyT = t; }
+    if (pk) { goTo(bot, input, norm(pk.rock.p)); bot.busyT = t; roam(W, bot, me, L, pk.d, input); }
     return input;
   }
   if (me.carried < C.MAX_CARRY) {
@@ -462,7 +594,22 @@ export function botInput(bot, state, out = {}, W) {
   if (bot.mayPlan === false) { bot.nextThink = t; return input; }
   const tg = chooseTarget(W, bot, state, me);
   if (!tg) return input;
-  const plan = planThrow(W, state, me, tg, t, L);
+  // Which rock: the level may swap so the one it wants is thrown first (heavy close, splitter at
+  // middle range); a hard one holding a mine sometimes lays it beside a rock near its target.
+  const hand = me.hand || [];
+  const dist = surfaceDist(me.u, tg.u, W.radius);
+  let kind = hand.length ? (state.rocks[hand[0]] ? state.rocks[hand[0]].kind : KIND.PLAIN) : KIND.PLAIN;
+  const other = hand.length > 1 && state.rocks[hand[1]] ? state.rocks[hand[1]].kind : -1;
+  let mineGoal = null;
+  if (L.mines && (kind === KIND.MINE || other === KIND.MINE) && rand(bot) < BOT.MINE_SHARE) mineGoal = minePoint(W, state, me, tg);
+  if (mineGoal) { if (kind !== KIND.MINE) { input.swap = true; kind = KIND.MINE; } }
+  else if (L.kinds && other >= 0) {
+    const want = dist < BOT.HEAVY_NEAR ? KIND.HEAVY : dist < BOT.SPLIT_FAR ? KIND.SPLITTER : KIND.PLAIN;
+    const avoidKind = L.mines ? -1 : KIND.MINE;
+    if ((other === want && kind !== want) || (kind === avoidKind && other !== avoidKind) || (kind === KIND.HEAVY && dist >= BOT.HEAVY_NEAR && other !== KIND.HEAVY)) { input.swap = true; kind = other; }
+  }
+  const plan = mineGoal ? planToPoint(W, me, mineGoal, t) || planThrow(W, state, me, tg, t, L, kind) : planThrow(W, state, me, tg, t, L, kind);
+  if (plan.point) plan.target = tg.seat;
   bot.plannedAt = t;
   bot.busyT = t;
   if (plan.miss <= L.acceptMiss) {
@@ -470,7 +617,9 @@ export function botInput(bot, state, out = {}, W) {
     const ang = randGauss(bot) * L.angleNoise * bot.skill;
     const side = norm(cross(me.u, plan.dir));
     plan.dir = norm(add(scale(plan.dir, Math.cos(ang)), scale(side, Math.sin(ang))));
-    plan.speed = plan.speed * (1 + randGauss(bot) * L.speedNoise * bot.skill);
+    const noise = 1 + randGauss(bot) * L.speedNoise * bot.skill;
+    plan.speed *= noise;
+    plan.power *= noise;
     noteTarget(bot, tg.seat);
     bot.plan = plan;
     bot.aimUntil = t + between(bot, L.aim);
@@ -484,4 +633,38 @@ export function botInput(bot, state, out = {}, W) {
     goTo(bot, input, slide(me.u, w, Math.min(BOT.APPROACH_STEP, surfaceDist(me.u, tg.u, W.radius) * 0.6) / W.radius)[0]);
   }
   return input;
+}
+
+/**
+ * Something other than a sidestep for a rock that will hit: a catch (when there is too little
+ * warning to walk clear, for the level's share of such rocks) or a hop over a ring-height rock.
+ * Returns true if it planned one.
+ */
+function reactOther(W, state, bot, me, L, th, threats, t) {
+  const react = between(bot, L.reaction);
+  const noDodge = th.time - react < BOT.DODGE_NEED;
+  // Only for a rock that will truly hit (the threat radius is wider than a hit).
+  if (noDodge && th.dist < C.HIT_RADIUS * 0.9 && L.catchShare > 0 && t >= me.catchReady && rand(bot) < L.catchShare) {
+    // The rock hits when it comes within HIT_RADIUS, a moment before its closest pass (th.time).
+    const hitT = th.time - C.HIT_RADIUS / Math.max(1, len(th.vel));
+    bot.catchAt = t + Math.max(react * 0.5, hitT - BOT.CATCH_LEAD + randGauss(bot) * L.catchErr);
+    return true;
+  }
+  if (th.meteor || L.hop <= 0 || me.air) return false;
+  // How high the rock will pass over the ground there.
+  const l = Math.hypot(th.at[0], th.at[1], th.at[2]) || 1;
+  const above = l - W.radius - height(W, [th.at[0] / l, th.at[1] / l, th.at[2] / l]);
+  if (above < BOT.RING_LOW || above > BOT.RING_HIGH) return false;
+  // A standing hop's feet are highest this long after the start: the rock should pass then.
+  const apexT = hopApexTime(W);
+  if (th.time < apexT + react * 0.5 || !(noDodge || th.time < 1.2)) return false;
+  if (rand(bot) >= L.hop || !jumpSafe(W, me, 0, null, threats)) return false;
+  bot.hopAt = t + th.time - apexT;
+  return true;
+}
+
+/** Walking far to a rock: now and then the walk goes on in a jump (one that lands safely). */
+function roam(W, bot, me, L, d, input) {
+  if (L.roam <= 0 || me.air || d < BOT.ROAM_FAR || !me.moveDir || rand(bot) >= L.roam) return;
+  if (jumpSafe(W, me, BOT.ROAM_CHARGE, null, null)) input.jump = BOT.ROAM_CHARGE;
 }

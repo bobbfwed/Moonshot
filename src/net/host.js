@@ -188,7 +188,7 @@ export class HostSession extends Emitter {
       cfg: {
         seats: this.seatCount, roundWins: this.rules.roundWins, roundTime: this.rules.roundTime, botsFill: this.botsFill,
         world: this.worldChoice, worldSeed: this.rules.worldSeed, mode: this.rules.mode, teams: this.rules.teams,
-        matchTime: this.rules.matchTime, scoreTarget: this.rules.scoreTarget,
+        matchTime: this.rules.matchTime, scoreTarget: this.rules.scoreTarget, specialRocks: this.rules.specialRocks,
       },
       botsFill: this.botsFill,
       started: this.started,
@@ -316,7 +316,7 @@ export class HostSession extends Emitter {
     peer.helloed = true;
     peer.conn.send(welcome({ you: peer.seat, lobby: this.lobby(), rules: this.rules, started: this.started, chat: this.chat, away: this.away, owner: peer.owner }));
     this._lobbyChanged();
-    if (this.started) peer.conn.sendFast(snapMsg(this.state.tick, 0, -1, this.dropped, snapshot(this.state)));
+    if (this.started) peer.conn.sendFast(snapMsg(this.state.tick, 0, -1, this.dropped, snapshot(this.state), this.matchNo));
     if (!peer.owner || back) this._system(back ? `${this._nameOf(peer)} is back` : peer.seat < 0 ? `${this._nameOf(peer)} joined · watching` : `${this._nameOf(peer)} joined`);
   }
 
@@ -356,6 +356,8 @@ export class HostSession extends Emitter {
     if (m.target) cmd.target = m.target;
     if (m.dir) cmd.dir = m.dir;
     if (m.power !== undefined) cmd.power = m.power;
+    if (m.charge !== undefined) cmd.charge = m.charge;
+    if (m.at !== undefined) cmd.at = m.at;
     this._queue.push(cmd);
     this._owners.push(peer);
   }
@@ -432,7 +434,7 @@ export class HostSession extends Emitter {
     if (m.world !== undefined && m.world !== RANDOM_WORLD && !isWorldId(m.world)) return false;
     if (m.seats !== undefined && !this._resize(Math.max(C.MIN_SEATS, Math.min(C.MAX_SEATS, m.seats)))) return false;
     const over = {};
-    for (const k of ['roundWins', 'roundTime', 'matchTime', 'scoreTarget', 'mode', 'teams', 'worldSeed']) if (m[k] !== undefined) over[k] = m[k];
+    for (const k of ['roundWins', 'roundTime', 'matchTime', 'scoreTarget', 'mode', 'teams', 'worldSeed', 'specialRocks']) if (m[k] !== undefined) over[k] = m[k];
     if (m.world !== undefined) {
       this.worldChoice = m.world;
       if (m.world !== RANDOM_WORLD) over.world = m.world;
@@ -660,6 +662,8 @@ export class HostSession extends Emitter {
   /** Creates the match, resets the clock to its tick 0 and tells everyone. */
   _newMatch(seed) {
     this.state = createMatch({ seed, seats: this.seats.map((s) => ({ kind: s.kind === 'human' ? 'human' : 'bot', team: s.team, level: s.level })), rules: this.rules });
+    // Each match has its number: a snapshot of the one before that arrives late is told apart.
+    this.matchNo = (this.matchNo || 0) + 1;
     this._zero = this.clock();
     this.dropped = 0;
     this._matchEndAt = -1;
@@ -669,7 +673,7 @@ export class HostSession extends Emitter {
       if (!p.helloed) continue;
       p.ack = p.lastSeq;
       p.ackTick = -1;
-      p.conn.send(startMsg({ you: p.seat, rules: this.rules, seats: this.seats.length }));
+      p.conn.send(startMsg({ you: p.seat, rules: this.rules, seats: this.seats.length, n: this.matchNo }));
     }
     this._lobbyChanged();
     this._sendSnaps();
@@ -741,7 +745,7 @@ export class HostSession extends Emitter {
     const s = snapshot(this.state);
     this.stats.snaps++;
     for (const p of this.peers.values()) {
-      if (p.helloed) p.conn.sendFast(snapMsg(this.state.tick, p.ack, p.ackTick, this.dropped, s));
+      if (p.helloed) p.conn.sendFast(snapMsg(this.state.tick, p.ack, p.ackTick, this.dropped, s, this.matchNo));
     }
   }
 

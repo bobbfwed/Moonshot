@@ -99,6 +99,59 @@ export const SOUNDS = {
     hiss(300, 80, 0.8, 0.16, { filter: 'lowpass' }),
   ] },
 
+  // ---- moves and rock kinds (0.0.07) ----------------------------------------------------------
+  // A jump: a short push of air and a low lift (pitch follows the charge); its landing: a soft thud.
+  jump: { group: 'game', gap: 150, layers: [
+    hiss(300, 900, 0.16, 0.22, { at: 0.02, q: 1.1 }),
+    tone('sine', 140, 230, 0.12, 0.2),
+  ] },
+  jumpLand: { group: 'game', gap: 120, layers: [
+    hiss(380, 110, 0.14, 0.3, { filter: 'lowpass', q: 0.7 }),
+    tone('sine', 95, 50, 0.13, 0.26),
+  ] },
+  // A catch window opening: a quick bright rise; a catch: a firm clap with a clean high note; a
+  // window that caught nothing: a dull falling note (the root).
+  catchOpen: { group: 'game', gap: 150, layers: [
+    tone('sine', 900, 1500, 0.07, 0.11),
+    hiss(5000, 6000, 0.05, 0.06, { filter: 'highpass' }),
+  ] },
+  caught: { group: 'game', gap: 120, layers: [
+    hiss(1600, 700, 0.06, 0.34, { q: 1.2 }),
+    tone('triangle', 520, 520, 0.06, 0.16),
+    tone('sine', 1560, 1560, 0.16, 0.08, { delay: 0.03 }),
+  ] },
+  catchMiss: { group: 'game', gap: 300, layers: [
+    tone('triangle', 330, 220, 0.24, 0.12, { filter: 'lowpass', q: 0.8 }),
+    hiss(400, 200, 0.2, 0.08, { filter: 'lowpass' }),
+  ] },
+  // A heavy rock's hit (under the usual one) and the knock-back: a deep thump, then air.
+  heavyHit: { group: 'game', gap: 150, layers: [
+    tone('sine', 70, 34, 0.42, 0.42),
+    hiss(260, 80, 0.3, 0.3, { filter: 'lowpass', q: 0.7 }),
+  ] },
+  knock: { group: 'game', gap: 200, layers: [
+    hiss(500, 1400, 0.3, 0.24, { at: 0.03, q: 1 }),
+  ] },
+  // A splitter breaking in three: a crisp crack with a short teal chime.
+  split: { group: 'game', gap: 100, layers: [
+    hiss(3200, 1400, 0.07, 0.26, { q: 1.4 }),
+    tone('triangle', 1175, 1100, 0.12, 0.08),
+    tone('triangle', 1480, 1400, 0.12, 0.06, { delay: 0.03 }),
+  ] },
+  // A mine arming: two short rising blips; its slow tick while armed and near; its blast.
+  mineArm: { group: 'game', gap: 200, layers: [
+    tone('square', 600, 600, 0.04, 0.05, { filter: 'lowpass', q: 0.7 }),
+    tone('square', 900, 900, 0.05, 0.05, { filter: 'lowpass', q: 0.7, delay: 0.09 }),
+  ] },
+  mineTick: { group: 'game', gap: 250, layers: [
+    tone('sine', 1250, 1200, 0.03, 0.09),
+  ] },
+  mineBlast: { group: 'game', gap: 150, layers: [
+    hiss(1200, 70, 0.8, 0.5, { filter: 'lowpass', q: 0.7 }),
+    tone('sine', 85, 30, 0.7, 0.45),
+    hiss(4000, 900, 0.18, 0.2, { q: 0.9 }),
+  ] },
+
   // ---- the match -----------------------------------------------------------------------------
   countBeep: { group: 'game', gap: 300, layers: [tone('sine', 880, 880, 0.12, 0.17)] },
   go: { group: 'game', gap: 300, layers: [

@@ -23,6 +23,8 @@
 //   ?mode=lms|respawn     the mode of a solo match (default Last One Standing)
 //   ?level=easy|normal|hard   the computer players' strength in a solo match (default normal)
 //   ?teams=1              a solo match in two teams
+//   ?rocks=plain          a solo match with every rock plain (no heavy rocks, splitters or mines)
+//   ?controls=stick|tap   this page's control scheme (not saved): the joystick, or tap to walk
 // In solo play the game clock stops while paused, and everything (host, link, client) reads it,
 // so a pause freezes the whole pretend network too. A room's clock never stops: it is everyone's.
 // Sound: src/audio/sound.js plays, src/audio/hooks.js decides what (from the client's events and
@@ -31,7 +33,7 @@
 // whether the screen is kept awake during a match (src/ui/wakelock.js).
 // window.__moonshot exposes the sessions for checks (and .audio: the sound's state and counters).
 import './ui/errors.js';
-import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, isModeId, isLevel, isWorldId } from './sim/index.js';
+import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, isModeId, isLevel, isWorldId, predictJump, makeWalker, kindOf } from './sim/index.js';
 import { HostSession } from './net/host.js';
 import { ClientSession } from './net/client.js';
 import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport } from './net/transports.js';
@@ -53,7 +55,7 @@ import { h } from './ui/dom.js';
 import { createSound } from './audio/sound.js';
 import { createHooks, capPerSecond } from './audio/hooks.js';
 import { createSettings } from './ui/settings.js';
-import { prefs as sharedPrefs } from './ui/prefs.js';
+import { prefs as sharedPrefs, controlScheme, touchFirst } from './ui/prefs.js';
 import { createScreenKeeper, browserWakeRequest } from './ui/wakelock.js';
 import { watchInstall, registerServiceWorker } from './ui/install.js';
 
@@ -106,12 +108,14 @@ const WORLD_PARAM = worldParam === 'random' || isWorldId(worldParam) ? worldPara
 const MODE_PARAM = isModeId(params.get('mode')) ? params.get('mode') : 'lms';
 const LEVEL_PARAM = isLevel(params.get('level')) ? params.get('level') : 'normal';
 const TEAMS_PARAM = params.get('teams') === '1';
+const PLAIN_PARAM = params.get('rocks') === 'plain';
+const CONTROLS_PARAM = ['stick', 'tap'].includes(params.get('controls')) ? params.get('controls') : null;
 const lagParam = parseFloat(params.get('lag'));
 const LAG = Number.isFinite(lagParam) && lagParam > 0 ? Math.min(2000, lagParam) : 0;
 const wseedParam = parseInt(params.get('wseed'), 10);
 /** The solo match to play: from the page options (a check), or the solo panel's choice. */
-let soloSetup = { world: WORLD_PARAM, worldSeed: Number.isFinite(wseedParam) ? wseedParam >>> 0 : null, seats: SEATS, level: LEVEL_PARAM, mode: MODE_PARAM, teams: TEAMS_PARAM };
-const soloRules = () => ({ world: soloSetup.world, worldSeed: soloSetup.worldSeed != null ? soloSetup.worldSeed : seed, mode: soloSetup.mode, teams: soloSetup.teams });
+let soloSetup = { world: WORLD_PARAM, worldSeed: Number.isFinite(wseedParam) ? wseedParam >>> 0 : null, seats: SEATS, level: LEVEL_PARAM, mode: MODE_PARAM, teams: TEAMS_PARAM, specialRocks: !PLAIN_PARAM };
+const soloRules = () => ({ world: soloSetup.world, worldSeed: soloSetup.worldSeed != null ? soloSetup.worldSeed : seed, mode: soloSetup.mode, teams: soloSetup.teams, specialRocks: soloSetup.specialRocks !== false });
 const SOLO_NOW = DEMO || params.get('solo') === '1' || params.has('lag') || params.has('players');
 const AUTO = params.get('auto') === '1';
 const NAME_PARAM = params.get('name');
@@ -174,6 +178,7 @@ const keeper = createScreenKeeper({ request: browserWakeRequest(), visible: () =
 /** The screen is kept on during a match, if the player wants it. */
 const updateWake = () => keeper.setWanted(screen === 'game' && prefs.get('wakeLock') === true);
 prefs.on(updateWake);
+prefs.on(() => applyControls());
 
 /** The mute, from the top bar's button or the M key. */
 function toggleMute() {
@@ -269,6 +274,7 @@ const hud = createHud(app, {
   canLobby: () => !!net && !!client && client.owner && client.status === 'playing',
   mute: toggleMute,
   settings: () => openSettings(),
+  swap: () => { if (client && canAct()) client.swap(); },
 });
 hud.setMuted(sound ? sound.muted : true);
 if (sound) sound.onChange(() => hud.setMuted(sound.muted));
@@ -280,6 +286,16 @@ const input = createInput({
   actions: {
     canAct,
     myU: () => { const pl = client && me(); return pl ? pl.u : null; },
+    worldRadius: () => worldOfRules(client ? client.rules : null).radius,
+    canJump: () => canAct() && client.canJump(),
+    jump: (charge) => { if (!canAct()) return 0; const seq = client.jump(charge); if (seq && hooks.ownMove) hooks.ownMove('jump', charge); return seq; },
+    catchPress: () => {
+      if (!canAct()) return 0;
+      const seq = client.catchPress();
+      if (seq) { hud.flashCatch(); if (hooks.ownMove) hooks.ownMove('catchOpen'); }
+      return seq;
+    },
+    swap: () => (canAct() && client ? client.swap() : 0),
     carried: () => { const pl = me(); return pl ? pl.carried : 0; },
     walk: (t) => client.walk(t),
     stop: () => client && client.stop(),
@@ -308,6 +324,23 @@ const input = createInput({
 });
 input.holdTurn(hud.turnLeft, 1);
 input.holdTurn(hud.turnRight, -1);
+input.attachStick(hud.stick, hud.stickKnob);
+input.attachJump(hud.jumpBtn);
+input.attachCatch(hud.catchBtn);
+
+/**
+ * The control scheme (the settings' choice, or the page option; the default follows the screen) and
+ * the joystick's side: the input and the HUD's layout follow at once.
+ */
+function applyControls() {
+  const scheme = controlScheme(CONTROLS_PARAM || prefs.get('controls'), touchFirst());
+  const side = prefs.get('stickSide');
+  input.setScheme(scheme);
+  hud.setControls(scheme, side);
+  radar.resize();
+  radarTimer = 0;
+}
+debug.controls = () => ({ scheme: input.scheme, side: prefs.get('stickSide') });
 
 // The screens over the view: the menu, the lobby, notices, the connection overlay.
 const menuRoot = h('div', { id: 'menu-root' });
@@ -345,6 +378,7 @@ debug.canInstall = () => !!installFn;
 
 /** Matches everything to the window size. */
 function onResize() {
+  applyControls();
   render.resize();
   radar.resize();
   input.layout(render.width, render.height);
@@ -404,7 +438,7 @@ function showSoloPanel() {
   createSoloPanel(menuRoot, {
     choice: loadSoloChoice(),
     onStart: (c) => {
-      soloSetup = { world: c.world, worldSeed: c.worldSeed, seats: c.bots + 1, level: c.level, mode: c.mode, teams: false };
+      soloSetup = { world: c.world, worldSeed: c.worldSeed, seats: c.bots + 1, level: c.level, mode: c.mode, teams: false, specialRocks: c.specialRocks !== false };
       startSolo();
     },
     onBack: () => showMenu(),
@@ -813,16 +847,40 @@ function advance() {
   }
 }
 
-/** The world's speeds for the gauge, and the drag curve's scale to them (it is laid out for the standard world). */
+/**
+ * The world's speeds for the gauge, and the drag curve's scale to them (it is laid out for the
+ * standard world). The marks are where the drag gives each outcome for the rock you would throw: a
+ * heavy one leaves the hand slower (and never escapes), so its marks sit higher (src/sim/rocks.js).
+ */
 const gaugeSpeeds = { ring: CIRCULAR_SPEED, landLimit: LAND_LIMIT_SPEED, lost: LOST_SPEED, scale: 1, key: '' };
-function worldSpeeds() {
+function worldSpeeds(kind = 0) {
   const W = worldOfRules(client ? client.rules : null);
-  if (gaugeSpeeds.key !== W.key) {
-    Object.assign(gaugeSpeeds, { ring: W.ring, landLimit: W.landLimit, lost: W.lost, scale: W.ring / CIRCULAR_SPEED, key: W.key });
+  const key = `${W.key}/${kind}`;
+  if (gaugeSpeeds.key !== key) {
+    const kd = kindOf(kind);
+    const lost = W.lost <= kd.ringCap * W.ring ? W.lost / kd.speed : 1e9;
+    Object.assign(gaugeSpeeds, { ring: W.ring / kd.speed, landLimit: W.landLimit / kd.speed, lost, scale: W.ring / CIRCULAR_SPEED, key });
     hud.layoutGauge(input.gaugeFrac, gaugeSpeeds);
   }
   return gaugeSpeeds;
 }
+
+/** The jump being charged, as the renderer draws it: its flight (feet positions) and landing point. */
+const jumpPreview = { pts: new Float32Array(3 * 400), count: 0, land: [0, 0, 1], code: 0, hex: 0 };
+const jumpTmp = makeWalker(), jumpRes = { count: 0, code: 0, time: 0 };
+/** The flight a jump of the charge held now would take, from where you are predicted to stand; null when none is held. */
+function currentJump() {
+  const charge = input.jumpCharge();
+  const wk = client && client.jumpWalker();
+  if (charge < 0 || !wk || !canAct() || wk.air) return null;
+  const W = worldOfRules(client.rules);
+  predictJump(W, wk, input.directed() ? charge : 0, jumpTmp, jumpPreview.pts, jumpPreview.land, jumpRes, 3);
+  jumpPreview.count = jumpRes.count; jumpPreview.code = jumpRes.code;
+  return jumpPreview;
+}
+/** The moves' state for the HUD's buttons (filled each frame). */
+const movesUi = { canJump: false, charge: -1, lockLeft: 0, lockTotal: 1, catchOpen: false, rooted: false, result: '', canAct: false };
+const catchTmp = {};
 
 const shownAim = { u: null, dir: null, speed: 0 };
 /** The aim to draw: yours while you drag, or a watched computer player's while it aims. */
@@ -831,11 +889,16 @@ function currentAim(seat) {
   const mine = me();
   if (input.aim.active && input.aim.valid && mine) {
     shownAim.u = mine.u; shownAim.dir = input.aim.dir; shownAim.speed = input.aim.speed * gaugeSpeeds.scale;
+    // The rock to be thrown decides the speed (src/sim/rocks.js) and what the preview shows.
+    shownAim.kind = mine.hand && mine.hand.length ? mine.hand[0] : 0;
+    shownAim.alt = mine.alt || 0;
     return shownAim;
   }
   const pl = v.players[seat];
   if (seat !== mySeat() && pl && pl.alive && pl.aiming && pl.aimPower > 0) {
     shownAim.u = pl.u; shownAim.dir = pl.facing; shownAim.speed = pl.aimPower;
+    shownAim.kind = pl.hand && pl.hand.length ? pl.hand[0] : 0;
+    shownAim.alt = pl.alt || 0;
     return shownAim;
   }
   return null;
@@ -860,7 +923,7 @@ function fillSoundCtx(seat) {
 
 let lastDraw = -1;
 // Options for the renderer and the HUD, filled in each frame (no new objects per frame).
-const drawOpts = { dt: 0, clock: 0, followSeat: 0, turn: 0, aim: null, mySeat: -1, showMarker: false, frozen: false };
+const drawOpts = { dt: 0, clock: 0, followSeat: 0, turn: 0, aim: null, mySeat: -1, showMarker: false, frozen: false, jump: null, catchOpen: false, rooted: false };
 const hudOpts = { mySeat: -1, followSeat: 0, paused: false, helpOpen: false, settingsOpen: false, demo: DEMO, showRtt: LAG > 0, input: null, aim: null, outcome: 'land', hurt: false,
   online: false, owner: false, names: null, namesKey: '', colorsKey: 0, seatFree: false, clock: 0 };
 // Frame costs (ms, smoothed): sim = the sessions (host, client, input); draw = everything drawn;
@@ -897,11 +960,20 @@ function draw(now) {
     threatTimer = LOOP.THREAT_EVERY;
     threats = findThreats(v, seat, LOOP.THREAT_HORIZON, LOOP.THREAT_RADIUS, threats);
   }
-  hudOpts.speeds = worldSpeeds();
+  const mineNow = me();
+  hudOpts.speeds = worldSpeeds(mineNow && mineNow.hand && mineNow.hand.length ? mineNow.hand[0] : 0);
   const aim = currentAim(seat);
   const t0 = performance.now();
   drawOpts.dt = dt; drawOpts.clock = clock; drawOpts.followSeat = seat; drawOpts.turn = input.turn(); drawOpts.aim = aim;
   drawOpts.mySeat = mySeat(); drawOpts.showMarker = input.showMarker; drawOpts.frozen = paused;
+  drawOpts.jump = currentJump();
+  drawOpts.autoTurn = !input.steering();
+  const ci = client.catchInfo(catchTmp);
+  drawOpts.catchOpen = ci.open;
+  drawOpts.rooted = ci.rooted;
+  movesUi.canAct = canAct(); movesUi.canJump = movesUi.canAct && client.canJump(); movesUi.charge = input.jumpCharge();
+  movesUi.lockLeft = ci.lockLeft; movesUi.lockTotal = ci.lockTotal; movesUi.catchOpen = ci.open; movesUi.rooted = ci.rooted; movesUi.result = ci.result;
+  hudOpts.moves = movesUi;
   render.draw(v, drawOpts);
   const tHud = performance.now();
   hudOpts.mySeat = mySeat(); hudOpts.followSeat = seat; hudOpts.paused = paused; hudOpts.helpOpen = helpOpen;

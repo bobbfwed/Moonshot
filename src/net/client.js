@@ -11,6 +11,13 @@
 //   - Your own throw leaves your hand at once as a provisional rock. When the host's rock with the
 //     same command number appears, the provisional one is dropped and the host's rock is drawn
 //     from where the provisional one was, blending onto its true path.
+//   - Jumps (0.0.07): your own is predicted with the host's own code (src/sim/walk.js: the start, the
+//     flight, the landing), like walking; other players in the air are carried on ballistically past
+//     the newest snapshot, as rocks are. A catch window shows at once on your screen; its result
+//     (caught, or a miss that roots you) comes from the host's events, and the root is predicted
+//     from the window's end unless a catch has been reported.
+//   - A splitter's parts are drawn in the view's rocks after the real ones (then the provisional
+//     slots): view.rocks = [rocks..., parts..., provisional...].
 // The host's clock is estimated from ping/pong (the samples with the shortest round trips win).
 // Nothing here touches the page, the clock or timers: time comes from the `clock` passed in.
 //
@@ -18,6 +25,8 @@
 //   client.update()                       call every frame, before drawing client.view
 //   client.walk(target) / client.stop() / client.aim(dir) / client.cancelAim()
 //   client.throwRock(dir, power)          returns the command number, or 0 if it cannot throw
+//   client.jump(charge) / client.catchPress() / client.swap()   the moves (0.0.07); canJump(), catchInfo()
+//   client.jumpWalker()                   your predicted walker (feet, velocity, facing) for the jump preview
 //   client.view                           what to draw (see createView in src/sim/snapshot.js,
 //                                         plus mySeat, time, phaseLeft, roundLeft, rules, ...)
 //   client.seat, client.rtt, client.status ('joining'|'lobby'|'playing'|'refused'|'closed')
@@ -35,8 +44,9 @@
 //     'ended'   the match is over and everyone is back in the lobby
 //     'closed'  {why: 'host' (the room closed) | 'kicked' | 'lost' (the connection dropped)}
 import {
-  C, R0, createView, applySnapshot, advanceRock, advanceRocks, walkToward, tangentInto, P_FIELDS, PF, SEQ_MOD, S_FIELDS,
-  PHASE_CODES, makeRules, worldOfRules, handRadius, makeWalker, walkerFrom, walkBetween, setWalkTarget, stopWalk, modeOf,
+  C, createView, applySnapshot, advanceRock, advanceRocks, walkToward, tangentInto, P_FIELDS, PF, SEQ_MOD, S_FIELDS,
+  PHASE_CODES, makeRules, worldOfRules, handRadius, makeWalker, walkerFrom, walkStep, setWalkTarget, stopWalk, modeOf,
+  startJump, canJumpAt, height, AIR, KIND, throwSpeed as throwSpeedOf,
 } from '../sim/index.js';
 import { checkFromHost, hello, cmdMsg, ping, bye } from './protocol.js';
 import { cleanChatText, CHAT_KEEP } from './chat.js';
@@ -63,9 +73,12 @@ export const NET = Object.freeze({
   PROV_TIMEOUT: 2,        // a provisional rock the host never confirms goes after this long (+ rtt)
   AIM_SEND_MS: 100,       // aim direction updates to the host at most this often
   MAX_PENDING: 64,
+  RESULT_WAIT: 0.6,       // s after a catch window's end that its result may still be on its way
 });
 
-const tmpA = [0, 0, 0], tmpB = [0, 0, 0];
+const tmpB = [0, 0, 0];
+/** A snapshot entry's flight (the feet's height and velocity), for walkerFrom. */
+const airOf = { alt: 0, v: [0, 0, 0] };
 
 /** Copies a 3-vector into another. */
 const copy3 = (dst, src) => { dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; return dst; };
@@ -116,8 +129,20 @@ export class ClientSession extends Emitter {
     conn.send(hello({ name, spectate, token }));
   }
 
-  /** Forgets everything about the current match (a new one is starting). */
+  /**
+   * Forgets everything about the current match (a new one is starting). The host's clock starts
+   * again at 0 with every match, so the estimate of it starts again too: pongs to pings sent before
+   * this moment, and snapshots of another match, are not used, and update() works the time out
+   * afresh once the new match's first snapshot is in (it used to keep the old match's time for that
+   * frame, and the clamp that never lets the time go back then held the view seconds ahead of the
+   * new match: your own player raced to wherever he walked, and rocks were drawn in the future).
+   */
   _resetMatch() {
+    this._epoch = (this._epoch || 0) + 1;
+    this._resetAt = this.clock();
+    this._offSet = false;
+    this._pingN = 0; // ping often again for a while: the new clock is learnt quickly
+    this._matchNo = this._startNo != null ? this._startNo : -1;
     this._snaps = [];          // { tick, t, s } oldest first
     this._base = createView(); // the newest snapshot, as the host said it
     this._model = createView(); // rocks carried forward from it
@@ -131,7 +156,9 @@ export class ClientSession extends Emitter {
     this._prov = [];
     this._rockErr = [];
     this._rockTau = [];
-    this._pErr = [];           // per seat [x, y, z] correction on the unit sphere
+    this._pErr = [];           // per seat [x, y, z, alt] correction: on the unit sphere, and of the height above the ground
+    this._catch = null;        // your last catch press: { at (s), end, accepted, caught, missed }
+    this._kinds = null;
     this._pending.length = 0;
     this._baseAck = 0;
     this.view.ready = false;
@@ -150,6 +177,8 @@ export class ClientSession extends Emitter {
   /** A ping's answer: one clock sample. */
   _pong(m) {
     const now = this.clock();
+    // A ping sent before the match began was answered by the old match's clock.
+    if (this._resetAt != null && m.c < this._resetAt) return;
     const rtt = Math.max(0, now - m.c);
     this.rtt = this.rtt ? this.rtt * 0.8 + rtt * 0.2 : rtt;
     this._z = Math.max(this._z, m.z);
@@ -208,6 +237,7 @@ export class ClientSession extends Emitter {
         this.emit('closed', { why: 'lost' });
         break;
       case 'start':
+        this._startNo = m.n != null ? m.n : -1;
         this._resetMatch();
         this._setSeat(m.you);
         this._setRules(m.rules);
@@ -216,7 +246,7 @@ export class ClientSession extends Emitter {
         break;
       case 'snap': this._snap(m); break;
       case 'ev':
-        for (const e of m.e) this.fx.push(e);
+        for (const e of m.e) { this.fx.push(e); if (e.seat === this.seat && this.seat >= 0) this._ownEvent(e); }
         if (m.e.length) this.emit('fx', m.e);
         break;
       case 'bye':
@@ -355,7 +385,7 @@ export class ClientSession extends Emitter {
    */
   throwRock(dir, power) {
     const me = this.view.players[this.seat];
-    if (!me || !me.alive || me.carried <= 0 || this.view.phase !== 'play') return 0;
+    if (!me || !me.alive || me.carried <= 0 || this.view.phase !== 'play' || me.knocked || me.stunLeft > 0 || this.isRooted()) return 0;
     const p = Math.max(C.MIN_THROW_SPEED, Math.min(C.MAX_THROW_SPEED, power));
     const d = unit(dir);
     this._aimDir = null;
@@ -369,10 +399,97 @@ export class ClientSession extends Emitter {
     let slot = 0;
     while (used.has(slot) && slot < NET.PROV_SLOTS) slot++;
     if (slot >= NET.PROV_SLOTS) { this._prov.shift(); slot = this._prov.length ? this._prov[0].slot : 0; }
-    const hr = handRadius(worldOfRules(this.rules), u);
-    this._prov.push({ seq, slot, mode: 'flying', born: this.view.time, p: [u[0] * hr, u[1] * hr, u[2] * hr], v: [w[0] * p, w[1] * p, w[2] * p], meteor: false });
+    // The rock's kind decides its speed (src/sim/rocks.js): the first in your hand is the one thrown.
+    const W = worldOfRules(this.rules);
+    const kind = me.hand && me.hand.length ? me.hand[0] : KIND.PLAIN;
+    const sp = throwSpeedOf(W, kind, Math.max(W.minThrow, Math.min(W.maxThrow, p)));
+    const hr = handRadius(W, u) + (me.alt || 0);
+    this._prov.push({ seq, slot, kind, mode: 'flying', born: this.view.time, p: [u[0] * hr, u[1] * hr, u[2] * hr], v: [w[0] * sp, w[1] * sp, w[2] * sp], meteor: false });
     return seq;
   }
+
+  /** Your own player in the view (null if none). */
+  _me() { return this.seat >= 0 ? this.view.players[this.seat] || null : null; }
+
+  /**
+   * True if a jump pressed now would start (as far as this client can tell): in play, alive, on the
+   * ground, the landing's pause over, not rooted or knocked back.
+   */
+  canJump() {
+    const me = this._me();
+    if (!me || !me.alive || this.view.phase !== 'play' || me.air || me.knocked || me.stunLeft > 0 || this.isRooted()) return false;
+    const wk = this._walker;
+    return !wk || canJumpAt(wk, Math.round((this.view.time + this.commandDelay()) / C.DT));
+  }
+
+  /** Jumps with `charge` (0..1). Returns the command number, or 0. */
+  jump(charge) {
+    if (!this.canJump()) return 0;
+    this._aimDir = null;
+    return this._command({ type: 'jump', charge: Math.max(0, Math.min(1, Number(charge) || 0)) });
+  }
+
+  /** True while rooted after a catch that caught nothing (the host's word, or predicted). */
+  isRooted() {
+    const me = this._me();
+    if (me && me.rootLeft > 0) return true;
+    const c = this._catch;
+    const t = this.view.time;
+    return !!c && !c.caught && t >= c.end && t < c.end + C.CATCH_ROOT && (c.missed || t < c.end + NET.RESULT_WAIT);
+  }
+
+  /**
+   * Your catch: { open (the window is showing), start (s), lockLeft (s until the next press may go),
+   * lockTotal, result ('caught' | 'miss' | ''), rooted }.
+   */
+  catchInfo(out = {}) {
+    const c = this._catch, t = this.view.time;
+    out.open = !!c && t >= c.at && t < c.end;
+    out.start = c ? c.at : -1;
+    out.result = !c ? '' : c.caught ? 'caught' : c.missed ? 'miss' : '';
+    const ready = !c ? -1e9 : c.caught ? c.at + C.CATCH_AGAIN : c.at + C.CATCH_LOCKOUT;
+    out.lockLeft = Math.max(0, ready - t);
+    out.lockTotal = c && c.caught ? C.CATCH_AGAIN : C.CATCH_LOCKOUT;
+    out.rooted = this.isRooted();
+    return out;
+  }
+
+  /**
+   * Opens a catch window now, as you see the game (the host time your rocks are drawn at). Returns
+   * the command number, or 0 if a catch cannot be tried now.
+   */
+  catchPress() {
+    const me = this._me();
+    if (!me || !me.alive || this.view.phase !== 'play' || me.knocked || me.stunLeft > 0) return 0;
+    const info = this.catchInfo(this._catchTmp || (this._catchTmp = {}));
+    if (info.open || info.lockLeft > 0) return 0;
+    const at = Math.max(0, Math.round(this.view.time / C.DT));
+    const seq = this._command({ type: 'catch', at });
+    if (!seq) return 0;
+    this._catch = { at: at * C.DT, end: at * C.DT + C.CATCH_WINDOW, accepted: false, caught: false, missed: false };
+    return seq;
+  }
+
+  /** Swaps the two rocks in your hand (the other goes first). Returns the command number, or 0. */
+  swap() {
+    const me = this._me();
+    if (!me || !me.alive || me.carried < 2) return 0;
+    return this._command({ type: 'swap' });
+  }
+
+  /** One of the host's events about you: your catch's outcome. */
+  _ownEvent(e) {
+    const c = this._catch;
+    if (!c) return;
+    const t = e.tick * C.DT;
+    // The host's start for the window (it may have moved a late press's start): its lockout counts from there.
+    if (e.type === 'catchOpen' && !c.accepted) { c.accepted = true; c.at = e.from * C.DT; c.end = c.at + C.CATCH_WINDOW; }
+    else if (e.type === 'caught' && t >= c.at - 0.02 && t <= c.end + 0.02) c.caught = true;
+    else if (e.type === 'catchMiss' && t >= c.end - 0.05) c.missed = true;
+  }
+
+  /** Your predicted walker (feet, ground velocity, facing, height), for the jump's aiming arc. */
+  jumpWalker() { return this._walker || null; }
 
   /** Leaves the match. */
   close() {
@@ -397,6 +514,9 @@ export class ClientSession extends Emitter {
 
   /** A snapshot arrives: kept for interpolation; if it is the newest, it becomes the new base. */
   _snap(m) {
+    // A snapshot of the match before (the fast lane may deliver it after the new one's 'start').
+    if (this._matchNo >= 0 && m.n != null && m.n !== this._matchNo) return;
+    if (this._matchNo < 0 && m.n != null) this._matchNo = m.n;
     const t = m.k * C.DT;
     const list = this._snaps;
     let i = list.length;
@@ -424,7 +544,8 @@ export class ClientSession extends Emitter {
     while (this._pending.length && this._pending[0].seq <= m.a) this._pending.shift();
     if (!this._have) {
       // Until a pong arrives, assume the snapshot is fresh.
-      if (this._offEst === null) { this.offset = t * 1000 - this.clock(); this._offSet = false; }
+      // (Half the round trip measured so far, when known: the snapshot took about that long to come.)
+      if (this._offEst === null) { this.offset = t * 1000 + this.rtt / 2 - this.clock(); this._offSet = false; }
       this._have = true;
     }
   }
@@ -452,14 +573,17 @@ export class ClientSession extends Emitter {
     }
     this._trackOffset(dtMs);
     this.view.rtt = this.rtt;
-    const had = this._have;
+    let had = this._have;
     let H = this.hostTime(now);
     if (had) {
       if (H < this._lastH) H = this._lastH;
       this._frame(H, dt, false);
     }
+    const epoch = this._epoch;
     while (this._inbox.length) this._handle(this._inbox.shift());
     if (!this._have) return;
+    // A new match began in these messages: what was worked out above belongs to the old one.
+    if (epoch !== this._epoch) had = false;
     if (!had) H = this.hostTime(now);
     if (H < this._lastH) H = this._lastH;
     this._lastH = H;
@@ -503,45 +627,84 @@ export class ClientSession extends Emitter {
   _updatePlayers(H, dt, rebase) {
     const b = this._base, v = this.view;
     const known = v.players.length;
+    const W = worldOfRules(this.rules);
     while (v.players.length < b.players.length) {
       v.players.push({ seat: v.players.length, kind: 'human', u: [0, 0, 1], facing: [1, 0, 0], target: null, moveDir: null,
         aiming: false, aimPower: 0, lives: 0, carried: 0, wins: 0, hits: 0, place: 0, invuln: 0, alive: true,
-        team: -1, score: 0, respawnT: 0, _target: [0, 0, 1], _moveDir: [1, 0, 0], _raw: [0, 0, 1] });
+        team: -1, score: 0, respawnT: 0, air: false, alt: 0, fv: [0, 0, 0], catching: false, rootLeft: 0, knocked: false,
+        stunLeft: 0, jumpLeft: 0, hand: [], _target: [0, 0, 1], _moveDir: [1, 0, 0], _raw: [0, 0, 1], _rawAlt: 0 });
     }
-    while (this._pErr.length < b.players.length) this._pErr.push([0, 0, 0]);
+    while (this._pErr.length < b.players.length) this._pErr.push([0, 0, 0, 0]);
     v.players.length = b.players.length;
     const k = Math.exp(-dt / NET.PLAYER_BLEND), kLocal = Math.exp(-dt / NET.LOCAL_BLEND);
+    const since = Math.max(0, H - b.t);
     for (let i = 0; i < b.players.length; i++) {
       const src = b.players[i], pl = v.players[i], err = this._pErr[i];
       pl.kind = src.kind; pl.lives = src.lives; pl.carried = src.carried; pl.wins = src.wins; pl.hits = src.hits;
       pl.place = src.place; pl.alive = src.alive; pl.aiming = src.aiming; pl.aimPower = src.aimPower;
-      pl.invuln = Math.max(0, src.invuln - Math.max(0, H - b.t));
+      pl.invuln = Math.max(0, src.invuln - since);
       pl.team = src.team; pl.score = src.score;
-      pl.respawnT = src.respawnT > 0 ? Math.max(0, src.respawnT - Math.max(0, H - b.t)) : 0;
+      pl.respawnT = src.respawnT > 0 ? Math.max(0, src.respawnT - since) : 0;
+      pl.catching = src.catching; pl.knocked = src.knocked;
+      pl.rootLeft = Math.max(0, src.rootLeft - since);
+      pl.stunLeft = Math.max(0, src.stunLeft - since);
+      pl.jumpLeft = Math.max(0, src.jumpLeft - since);
+      this._handOf(i, pl.hand);
       const local = i === this.seat && src.alive;
       if (local) this._predictLocal(pl, src, H);
       else this._interpolate(pl, i, H - NET.INTERP);
       const raw = pl._raw;
       if (rebase && i < known) {
-        // pl.u is where the player is drawn this frame with the old data.
-        err[0] = pl.u[0] - raw[0]; err[1] = pl.u[1] - raw[1]; err[2] = pl.u[2] - raw[2];
-        const off = Math.hypot(err[0], err[1], err[2]) * worldOfRules(this.rules).radius;
-        if (off > (local ? NET.HARD_SNAP : NET.MAX_BLEND)) { err[0] = 0; err[1] = 0; err[2] = 0; }
+        // pl.u (and pl.alt) are where the player is drawn this frame with the old data.
+        err[0] = pl.u[0] - raw[0]; err[1] = pl.u[1] - raw[1]; err[2] = pl.u[2] - raw[2]; err[3] = pl.alt - pl._rawAlt;
+        const off = Math.hypot(err[0] * W.radius, err[1] * W.radius, err[2] * W.radius, err[3]);
+        if (off > (local ? NET.HARD_SNAP : NET.MAX_BLEND)) { err[0] = 0; err[1] = 0; err[2] = 0; err[3] = 0; }
       } else if (rebase) {
-        err[0] = 0; err[1] = 0; err[2] = 0;
+        err[0] = 0; err[1] = 0; err[2] = 0; err[3] = 0;
       } else {
         const f = local ? kLocal : k;
-        err[0] *= f; err[1] *= f; err[2] *= f;
+        err[0] *= f; err[1] *= f; err[2] *= f; err[3] *= f;
       }
       const x = raw[0] + err[0], y = raw[1] + err[1], z = raw[2] + err[2];
       const l = Math.hypot(x, y, z) || 1;
       pl.u[0] = x / l; pl.u[1] = y / l; pl.u[2] = z / l;
+      pl.alt = Math.max(0, pl._rawAlt + err[3]);
       // Keep facing tangent to where the player is drawn.
       const fd = pl.facing[0] * pl.u[0] + pl.facing[1] * pl.u[1] + pl.facing[2] * pl.u[2];
       const fx = pl.facing[0] - pl.u[0] * fd, fy = pl.facing[1] - pl.u[1] * fd, fz = pl.facing[2] - pl.u[2] * fd;
       const fl = Math.hypot(fx, fy, fz);
       if (fl > 1e-6) { pl.facing[0] = fx / fl; pl.facing[1] = fy / fl; pl.facing[2] = fz / fl; }
     }
+  }
+
+  /**
+   * The kinds of the rocks in a seat's hand, in throw order, into `out` (from the newest snapshot;
+   * for your own, less the throws the host has not seen yet and with your swaps applied).
+   */
+  _handOf(seat, out) {
+    out.length = 0;
+    let a = -1, b2 = -1;
+    for (const rk of this._base.rocks) {
+      if (rk.mode !== 'held' || rk.holder !== seat) continue;
+      if (rk.slot === 0 && a < 0) a = rk.kind; else b2 = rk.kind;
+    }
+    if (a >= 0) out.push(a);
+    if (b2 >= 0) out.push(b2);
+    if (seat !== this.seat) return out;
+    let swaps = 0, throws = this._base.players[seat] && this._base.players[seat].queued ? 1 : 0;
+    for (const c of this._pending) { if (c.type === 'swap') swaps++; else if (c.type === 'throw') throws++; }
+    if (swaps % 2 === 1 && out.length === 2) { const t = out[0]; out[0] = out[1]; out[1] = t; }
+    while (throws-- > 0 && out.length) out.shift();
+    return out;
+  }
+
+  /** A snapshot entry's height above the ground, and (into airOf.v) velocity, when it is in the air; else -1. */
+  static _entryAir(e) {
+    const f = e[0];
+    if (!(f & PF.AIR)) return -1;
+    const i = P_FIELDS.T + (f & PF.TARGET ? 3 : 0) + (f & PF.POWER ? 1 : 0);
+    airOf.alt = e[i]; airOf.v[0] = e[i + 1]; airOf.v[1] = e[i + 2]; airOf.v[2] = e[i + 3];
+    return e[i];
   }
 
   /** Another player (or you, while out): between the two snapshots around time `t`. */
@@ -552,7 +715,7 @@ export class ClientSession extends Emitter {
     const s0 = list[j], s1 = list[j + 1];
     const e0 = s0.s[S_FIELDS.PLAYERS][seat];
     const raw = pl._raw;
-    if (!e0) { copy3(raw, pl.u); return; }
+    if (!e0) { copy3(raw, pl.u); pl._rawAlt = 0; return; }
     const U = P_FIELDS.U, F = P_FIELDS.F;
     pl._extrap = !(s1 && s1.s[S_FIELDS.PLAYERS][seat] && t >= s0.t);
     if (!pl._extrap) {
@@ -564,18 +727,33 @@ export class ClientSession extends Emitter {
       }
       const l = Math.hypot(raw[0], raw[1], raw[2]) || 1;
       raw[0] /= l; raw[1] /= l; raw[2] /= l;
+      const a0 = Math.max(0, ClientSession._entryAir(e0)), a1 = Math.max(0, ClientSession._entryAir(e1));
+      pl._rawAlt = a0 + (a1 - a0) * a;
+      pl.air = pl._rawAlt > 0.001;
       this._setTarget(pl, e1);
     } else {
       raw[0] = e0[U]; raw[1] = e0[U + 1]; raw[2] = e0[U + 2];
       pl.facing[0] = e0[F]; pl.facing[1] = e0[F + 1]; pl.facing[2] = e0[F + 2];
       this._setTarget(pl, e0);
-      // Past the newest snapshot: keep walking toward the target, as the host will.
       const ahead = Math.min(NET.EXTRAP_MAX, t - s0.t);
-      if (ahead > 0 && pl.target && PHASE_CODES[s0.s[2]] === 'play' && (e0[0] & PF.ALIVE) && !(e0[0] & PF.AIMING)) {
+      pl._rawAlt = 0; pl.air = false;
+      if (ClientSession._entryAir(e0) >= 0) {
+        // In the air past the newest snapshot: flown on with the host's own code, as rocks are.
+        const W = worldOfRules(this.rules);
+        const fw = this._flyer || (this._flyer = makeWalker());
+        walkerFrom(W, fw, raw, null, false, null, 0, airOf);
+        const n = Math.max(0, Math.round(ahead / C.DT));
+        for (let i = 0; i < n && fw.air; i++) walkStep(W, fw, C.DT, 0);
+        copy3(raw, fw.u);
+        pl._rawAlt = fw.air ? Math.max(0, fw.gh - height(W, fw.u)) : 0;
+        pl.air = fw.air;
+        pl.target = null;
+      } else if (ahead > 0 && pl.target && PHASE_CODES[s0.s[2]] === 'play' && (e0[0] & PF.ALIVE) && !(e0[0] & PF.AIMING)) {
+        // Past the newest snapshot: keep walking toward the target, as the host will.
         if (walkToward(raw, pl.target, C.WALK_SPEED * ahead / worldOfRules(this.rules).radius)) pl.target = null;
       }
     }
-    pl.moveDir = pl.target && !pl.aiming && pl.alive && this._base.phase === 'play' && tangentInto(raw, pl.target, pl._moveDir) ? pl._moveDir : null;
+    pl.moveDir = pl.target && !pl.aiming && pl.alive && !pl.air && this._base.phase === 'play' && tangentInto(raw, pl.target, pl._moveDir) ? pl._moveDir : null;
     if (pl.moveDir) copy3(pl.facing, pl.moveDir);
   }
 
@@ -596,7 +774,8 @@ export class ClientSession extends Emitter {
   /**
    * Your own player: the host's latest position, with every command it has not applied yet
    * replayed at the time it will apply it, carried forward to the moment a command sent now
-   * would take effect.
+   * would take effect. Jumps, landings, a root after a missed catch and a knock-back's pause are
+   * replayed with the host's own rules: a command the host would ignore is ignored here too.
    */
   _predictLocal(pl, src, H) {
     const b = this._base;
@@ -609,25 +788,44 @@ export class ClientSession extends Emitter {
     const prev = this._snaps.length > 1 ? this._snaps[this._snaps.length - 2] : null;
     const pe = prev && prev.s[S_FIELDS.PLAYERS][this.seat];
     if (pe) { tmpB[0] = pe[P_FIELDS.U]; tmpB[1] = pe[P_FIELDS.U + 1]; tmpB[2] = pe[P_FIELDS.U + 2]; }
-    walkerFrom(W, wk, src.u, src.target, src.aiming, pe ? tmpB : null, pe ? b.t - prev.t : 0);
+    let air = null;
+    if (src.air) { airOf.alt = src.alt; airOf.v[0] = src.fv[0]; airOf.v[1] = src.fv[1]; airOf.v[2] = src.fv[2]; air = airOf; }
+    walkerFrom(W, wk, src.u, src.target, src.aiming, pe ? tmpB : null, pe ? b.t - prev.t : 0, air);
     copy3(wk.facing, src.facing);
+    if (src.jumpLeft > 0) wk.jumpTick = b.tick + Math.round(src.jumpLeft / C.DT);
+    // Rooted: by the host's word, or from the end of a catch window the host has not closed yet and
+    // for which no catch has been reported (most windows catch nothing).
+    let rootFrom = Infinity, rootTo = -Infinity;
+    if (src.rootLeft > 0) { rootFrom = -Infinity; rootTo = b.t + src.rootLeft; }
+    const c = this._catch;
+    if (c && !c.caught && b.t < c.end - 1e-6) { rootFrom = Math.min(rootFrom, c.end); rootTo = Math.max(rootTo, c.end + C.CATCH_ROOT); }
+    // What may stop the player by command, as the replay goes (kept on the session: nothing made per frame).
+    const ps = this._ps || (this._ps = { knocked: false, stunTo: 0, rootFrom: 0, rootTo: 0, rootDone: false });
+    ps.knocked = src.knocked; ps.stunTo = src.stunLeft > 0 ? b.t + src.stunLeft : -Infinity;
+    ps.rootFrom = rootFrom; ps.rootTo = rootTo; ps.rootDone = rootFrom === -Infinity;
     // When may the player move? In play until the time limit, or after the countdown.
     const from = b.phase === 'play' ? -Infinity : b.phase === 'countdown' ? b.phaseEndTick * C.DT : Infinity;
     const until = b.phase === 'play' ? b.phaseEndTick * C.DT : b.phase === 'countdown' ? Infinity : -Infinity;
     let t = b.t;
     for (let i = 0; i <= this._pending.length; i++) {
-      const c = this._pending[i];
-      const t1 = c ? Math.max(c.hSend + delta, b.t) : H + delta;
+      const cmd = this._pending[i];
+      const t1 = cmd ? Math.max(cmd.hSend + delta, b.t) : H + delta;
       // Walk from t to t1, inside the time the player may move.
       const a = Math.max(t, from), z = Math.min(t1, until);
-      if (z > a) walkBetween(W, wk, a, z);
+      if (z > a) this._walkTo(W, wk, a, z, ps);
       t = Math.max(t, t1);
-      if (!c || t1 < from || t1 > until) continue; // the host will ignore a command out of play
-      if (c.type === 'walk') setWalkTarget(W, wk, c.target);
-      else if (c.type === 'stop' || c.type === 'throw') { stopWalk(wk); wk.aiming = false; }
-      else if (c.type === 'aim') { stopWalk(wk); wk.aiming = true; }
+      if (!cmd || t1 < from || t1 > until) continue; // the host will ignore a command out of play
+      const no = ps.knocked || t1 < ps.stunTo - 1e-9 || (t1 >= ps.rootFrom - 1e-9 && t1 < ps.rootTo - 1e-9);
+      if (cmd.type === 'walk') { if (!wk.air && !no) setWalkTarget(W, wk, cmd.target); }
+      else if (cmd.type === 'stop') { if (!wk.air) stopWalk(wk); wk.aiming = false; }
+      else if (cmd.type === 'throw') { if (!no) { if (!wk.air) stopWalk(wk); wk.aiming = false; } }
+      else if (cmd.type === 'aim') { if (!ps.knocked && t1 >= ps.stunTo) { if (!wk.air) stopWalk(wk); wk.aiming = true; } }
+      else if (cmd.type === 'jump') { if (!no && canJumpAt(wk, Math.round(t1 / C.DT))) startJump(W, wk, cmd.charge); }
     }
     copy3(raw, wk.u);
+    pl._rawAlt = wk.air ? Math.max(0, wk.gh - height(W, wk.u)) : 0;
+    pl.air = wk.air;
+    if (wk.air) copy3(pl.fv, wk.fv);
     if (wk.target) { copy3(pl._target, wk.target); pl.target = pl._target; } else pl.target = null;
     pl.aiming = wk.aiming || this._aimDir !== null;
     pl.moveDir = wk.moveDir && !pl.aiming ? copy3(pl._moveDir, wk.moveDir) : null;
@@ -637,38 +835,51 @@ export class ClientSession extends Emitter {
     // Rocks you have thrown that the host has not seen yet are not in your hand any more, and
     // neither is one it has seen but holds back for the throw cooldown (the snapshot says so).
     let throwing = src.queued ? 1 : 0;
-    for (const c of this._pending) if (c.type === 'throw') throwing++;
+    for (const q of this._pending) if (q.type === 'throw') throwing++;
     pl.carried = Math.max(0, src.carried - throwing);
   }
 
-  /** Rocks: the model plus fading corrections, then your provisional rocks in the spare slots. */
+  /** The replay's steps from time a to z (whole steps), watching for a root's start and a knock-back's landing (ps). */
+  _walkTo(W, wk, a, z, ps) {
+    const k0 = Math.round(a / C.DT), n = Math.round(z / C.DT) - k0;
+    for (let i = 0; i < n; i++) {
+      const tk = k0 + i, t = tk * C.DT;
+      if (!ps.rootDone && t >= ps.rootFrom - 1e-9) { ps.rootDone = true; if (!wk.air) stopWalk(wk); wk.aiming = false; }
+      const code = walkStep(W, wk, C.DT, tk);
+      if (code >= AIR.LANDED && ps.knocked) { ps.knocked = false; ps.stunTo = t + C.DT + C.KNOCK_STUN; }
+    }
+  }
+
+  /** Rocks: the model plus fading corrections, a splitter's parts, then your provisional rocks in the spare slots. */
   _updateRocks(H, dt, rebase) {
     const model = this._model, v = this.view;
-    const n = model.rocks.length, total = n + NET.PROV_SLOTS;
+    const W = worldOfRules(this.rules);
+    const n = model.rocks.length, F = model.frags ? model.frags.length : 0, P0 = n + F, total = P0 + NET.PROV_SLOTS;
     const known = v.rocks.length === total;
     while (v.rocks.length < total) {
       v.rocks.push({ id: v.rocks.length, mode: 'none', p: [0, 0, 0], v: [0, 0, 0], owner: -1, holder: -1, seq: 0, meteor: false,
-        mp: null, timer: 0, releaseT: -99, prov: false, _mp: [0, 0, 1] });
+        mp: null, timer: 0, releaseT: -99, prov: false, kind: 0, slot: 0, armed: false, frag: false, parent: -1, _mp: [0, 0, 1] });
     }
     v.rocks.length = total;
-    while (this._rockErr.length < n) { this._rockErr.push([0, 0, 0]); this._rockTau.push(NET.ROCK_BLEND); }
+    while (this._rockErr.length < P0) { this._rockErr.push([0, 0, 0]); this._rockTau.push(NET.ROCK_BLEND); }
     // Provisional rocks fly on (before a rebase, so a hand-over starts from where one is drawn).
-    if (!rebase) for (const q of this._prov) advanceRock(q, dt, worldOfRules(this.rules), H - dt);
-    for (let k = 0; k < n; k++) {
-      const src = model.rocks[k], rk = v.rocks[k], err = this._rockErr[k];
+    if (!rebase) for (const q of this._prov) advanceRock(q, dt, W, H - dt);
+    for (let k = 0; k < P0; k++) {
+      const isFrag = k >= n;
+      const src = isFrag ? model.frags[k - n] : model.rocks[k], rk = v.rocks[k], err = this._rockErr[k];
       if (src.mode === 'flying') {
         if (rebase) {
           // Same flight as drawn a moment ago: keep drawing it there and fade the difference.
           let set = known && rk.mode === 'flying' && !rk.prov && rk.owner === src.owner && rk.seq === src.seq && rk.meteor === src.meteor;
           if (set) { err[0] = rk.p[0] - src.p[0]; err[1] = rk.p[1] - src.p[1]; err[2] = rk.p[2] - src.p[2]; this._rockTau[k] = Math.max(this._rockTau[k], NET.ROCK_BLEND); }
           // Your provisional rock has become this one: start it from where the provisional is.
-          if (!set && !src.meteor && this.seat >= 0 && src.owner === this.seat) {
+          if (!set && !isFrag && !src.meteor && this.seat >= 0 && src.owner === this.seat) {
             const qi = this._prov.findIndex((q) => q.seq % SEQ_MOD === src.seq);
             if (qi >= 0) {
               const q = this._prov[qi];
               err[0] = q.p[0] - src.p[0]; err[1] = q.p[1] - src.p[1]; err[2] = q.p[2] - src.p[2];
               this._rockTau[k] = NET.HANDOFF_BLEND;
-              v.handoffs.push(n + q.slot, k);
+              v.handoffs.push(P0 + q.slot, k);
               this._prov.splice(qi, 1);
               set = true;
             }
@@ -684,11 +895,13 @@ export class ClientSession extends Emitter {
         err[0] = 0; err[1] = 0; err[2] = 0;
         if (src.mode === 'held') {
           const h = v.players[src.holder];
-          if (h) { rk.p[0] = h.u[0] * R0; rk.p[1] = h.u[1] * R0; rk.p[2] = h.u[2] * R0; }
+          if (h) { const hr = handRadius(W, h.u) + (h.alt || 0); rk.p[0] = h.u[0] * hr; rk.p[1] = h.u[1] * hr; rk.p[2] = h.u[2] * hr; }
         } else copy3(rk.p, src.p);
       }
-      rk.mode = src.mode; rk.owner = src.owner; rk.holder = src.holder; rk.seq = src.seq; rk.meteor = src.meteor;
+      rk.mode = src.mode === 'gone' && isFrag ? 'none' : src.mode;
+      rk.owner = src.owner; rk.holder = src.holder; rk.seq = src.seq; rk.meteor = src.meteor;
       rk.timer = src.timer; rk.releaseT = src.releaseT; rk.prov = false;
+      rk.kind = src.kind; rk.slot = src.slot || 0; rk.armed = !!src.armed; rk.frag = isFrag; rk.parent = isFrag ? src.parent : -1;
       if (src.mp) { copy3(rk._mp, src.mp); rk.mp = rk._mp; } else rk.mp = null;
       copy3(rk.v, src.v);
     }
@@ -702,12 +915,13 @@ export class ClientSession extends Emitter {
       const q = this._prov[i];
       if ((q.seq <= this._baseAck && q.seq !== held) || H - q.born > NET.PROV_TIMEOUT + this.rtt / 1000) this._prov.splice(i, 1);
     }
-    for (let s = 0; s < NET.PROV_SLOTS; s++) v.rocks[n + s].mode = 'none';
+    for (let s = 0; s < NET.PROV_SLOTS; s++) v.rocks[P0 + s].mode = 'none';
     for (const q of this._prov) {
-      const rk = v.rocks[n + q.slot];
+      const rk = v.rocks[P0 + q.slot];
       rk.mode = q.mode === 'gone' ? 'none' : q.mode;
       copy3(rk.p, q.p); copy3(rk.v, q.v);
       rk.owner = this.seat; rk.seq = q.seq; rk.meteor = false; rk.prov = true; rk.releaseT = q.born; rk.mp = null; rk.holder = -1;
+      rk.kind = q.kind || 0; rk.frag = false; rk.parent = -1; rk.armed = false;
     }
   }
 }

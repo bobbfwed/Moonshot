@@ -6,15 +6,19 @@ A multiplayer physics game for 2 to 8 players, online by room code: walk on a ti
 
 ## Status
 
-0.0.06: online play with friends by room code (up to 8 players, people or computer players), with a lobby, chat, and players who drop out getting their seat back when they return. The host chooses the world (seven, or random), the mode (Last One Standing or Respawn), free-for-all or two teams, the number of seats, and how strong each computer player is. Solo play against up to seven computer players, with the same choices in a small panel before the match. Sound effects made in code, a settings panel, and installing as an app on a phone.
+0.0.07: moves and rocks. Jump (hold to charge, see where you will land), catch (a quarter-second window that turns a hit into a rock in your hand), and three special rocks on the ground: heavy, splitter and mine; computer players use all of them. Two control schemes, a joystick on the screen or tap to walk, with Jump and Catch buttons. Fixed: a restart after being knocked out no longer gives a match in which you move extremely fast.
+
+Before that, 0.0.06: online play with friends by room code (up to 8 players, people or computer players), with a lobby, chat, and players who drop out getting their seat back when they return. The host chooses the world (seven, or random), the mode (Last One Standing or Respawn), free-for-all or two teams, the number of seats, and how strong each computer player is. Solo play against up to seven computer players, with the same choices in a small panel before the match. Sound effects made in code, a settings panel, and installing as an app on a phone.
 
 Release history: [CHANGELOG.md](CHANGELOG.md).
 
 ## How it plays
 
-- Tap the planet to walk there.
-- Drag back and release to throw a rock. The longer the drag, the faster the throw; a dotted line shows where the rock will go.
-- Rocks are limited. Walk over one to pick it up; you can carry two.
+- Walk with the joystick on the screen (the default on a phone), or tap the planet to walk there (the default with a mouse); the settings switch between the two and put the joystick on either side. Keys: WASD or the arrows.
+- Drag back and release to throw a rock (anywhere off the joystick and the buttons). The longer the drag, the faster the throw; a dotted line shows where the rock will go.
+- **Jump**: hold the Jump button (or Space) to charge and let go to leap; a dotted arc shows where you will land. A hop timed well lets a ring shot pass under your feet; a charged jump crosses ground fast and gets you out of craters and over walls, but anyone can see where you will come down. You can throw from the top of a jump. Landing in lava costs a life.
+- **Catch**: press Catch (or E) just as a rock reaches you: it goes into your hand instead of hitting you. Press too early or too late and you stand rooted for a moment.
+- Rocks are limited. Walk over one to pick it up; you can carry two, and the one picked up first is thrown first (tap your rock marks, or Q, to swap them). About one in four is special: a **heavy** rock (dark, amber band) flies slower and knocks whoever it hits back; a **splitter** (three lobes, teal) breaks into three after 1.2 s of flight; a **mine** (a flat disc) arms where it lands and goes off when anyone comes near, its thrower included. The host can turn special rocks off.
 - Two modes, the host's choice:
   - **Last One Standing**: three hits and you are out until the next round. The last one standing wins the round; the first to win the chosen number of rounds wins the match.
   - **Respawn**: nobody is out. A hit player vanishes and comes back 3 seconds later somewhere safe, unhittable for 2 seconds; his rocks drop where he was hit. A hit on someone else scores 1, a hit on yourself costs 1 (meteors score nothing). The match lasts 3, 5 or 8 minutes, or until someone reaches 10, 15 or 20; a tie when the clock runs out is decided by the next point.
@@ -37,6 +41,8 @@ Each world's layout varies with its seed; the host can roll a new one. `docs/WOR
 ## On a phone or tablet
 
 The game works by touch. A match needs the phone held sideways (the menu and the lobby work either way); a tablet is the most comfortable.
+
+- **Controls**: on a phone the joystick is the default. Your right thumb walks with the stick in the bottom-right corner; your left thumb presses Jump and Catch in the bottom-left corner and drags anywhere on the view to throw (both thumbs work at once). The settings (**Controls**) switch to **Tap to walk** (tap the planet to walk there; Jump and Catch move to the bottom right) and (**Stick side**) put the joystick on the left for left-handed play.
 
 - Sound starts after your first tap: phones do not allow a page to play sound before that. If the phone's silent switch is on, or the browser blocks sound, the game simply plays silently.
 - During a match the screen is kept on, so it does not dim between throws (the settings can turn this off; some browsers do not allow it).
@@ -79,7 +85,7 @@ Static files only: no build step and no game server.
 - `src/audio/`: sound effects made in code (`synth.js`), the master chain (`mix.js`), the volume settings (`groups.js`), the player (`sound.js`) and what is heard when (`hooks.js`)
 - `src/ui/`: menu, lobby, chat, HUD, radar, input, notices, overlays, the settings panel, screen preferences, keeping the screen on, installing; `src/main.js` wires it all together; `src/style.css`; `src/version.js`
 - `manifest.webmanifest`, `sw.js` (a service worker that does nothing, so browsers offer to install), `icons/`
-- `test/`: tests; `tools/`: local server (`serve.mjs`), screenshot script (`realshot.mjs`), two-browser checks (`pair.mjs`, and `match.mjs`: a whole Respawn team match between two pages), the interface check (`uicheck.mjs`: screenshots and every control pressed at desktop and phone sizes), network check page (`net-check.html`)
+- `test/`: tests; `tools/`: local server (`serve.mjs`), screenshot script (`realshot.mjs`), two-browser checks (`pair.mjs`, and `match.mjs`: a whole Respawn team match between two pages, then a jump, a catch and a mine between them), the interface check (`uicheck.mjs`: screenshots and every control pressed at desktop and phone sizes, both control schemes with several fingers at once, and restarts), network check page (`net-check.html`)
 - `vendor/`: third-party libraries, unmodified
 - `docs/DESIGN.md`: rules, architecture and network design
 
@@ -90,8 +96,9 @@ Page options:
 - `?online=host&code=ABCDE`, `?online=join&code=ABCDE`: host or join over the internet at once
 - `?local=host&code=ABCDE`, `?local=join&code=ABCDE`: the same between tabs of one browser, no internet
 - `?name=Ann`: the name to use; `?auto=1`: for automated checks, a guest readies at once and a host starts as soon as another person is in and everyone is ready; `?relay=only`: online connections only through a relay
-- Solo play at once (without the solo panel): `?solo=1`, `?demo=1` (computer players on every seat; you watch), `?players=2` to `8` (seats; default 4), `?lag=<ms>` (pretend slow link: one-way delay with 20% jitter and 3% of snapshots lost; shows the round trip); `?seed=N` sets the match's random seed; with them `?world=<id>` (`standard`, `pebble`, `giant`, `rift`, `cinder`, `frost`, `twin` or `random`; `&wseed=N` its layout), `?mode=lms` or `respawn`, `?level=easy`, `normal` or `hard`, `?teams=1` (two teams)
+- Solo play at once (without the solo panel): `?solo=1`, `?demo=1` (computer players on every seat; you watch), `?players=2` to `8` (seats; default 4), `?lag=<ms>` (pretend slow link: one-way delay with 20% jitter and 3% of snapshots lost; shows the round trip); `?seed=N` sets the match's random seed; with them `?world=<id>` (`standard`, `pebble`, `giant`, `rift`, `cinder`, `frost`, `twin` or `random`; `&wseed=N` its layout), `?mode=lms` or `respawn`, `?level=easy`, `normal` or `hard`, `?teams=1` (two teams), `?rocks=plain` (no special rocks)
 - `?sound=0`: start muted (this page only; the saved setting is not changed)
+- `?controls=stick` or `tap`: this page's control scheme (the saved setting is not changed)
 
 The page exposes `window.__moonshot` for automated checks.
 

@@ -40,6 +40,18 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
   under the numbers 0.1.00, 0.1.01 and 0.1.02 before the owner corrected this; they are now
   0.0.03, 0.0.04 and 0.0.05. The commit messages of that time still carry the old numbers, since
   history is never rewritten; CHANGELOG.md has the table.)
+- (owner, after playing on his phone) Controls on a phone: a joystick circle on the right of the
+  screen to walk, and drag-to-shoot anywhere else on the screen, in place of tapping the planet
+  to walk; or let the player choose between the two schemes. Built as a setting: Joystick (the
+  default on touch devices) or Tap to walk (the default with a mouse), with the joystick's side
+  switchable for left-handed players.
+- (owner, bug found while playing) After being knocked out, pressing the restart button made the
+  player move extremely fast in the new match. Fixed in 0.0.07. The cause: when a new match's
+  start message and its first snapshot arrived in the same frame (always so in solo play), the
+  client kept the old match's clock, and its rule that the clock never runs backwards held the
+  view seconds ahead of the new match, so the player's predicted position raced ahead (27 units
+  a second drawn against 3 on the host). Now the clock is worked out afresh when a match
+  begins, every match has a number, and anything left over from the match before is ignored.
 - (owner) While the owner is away: build his list first, then add what play-testing shows makes
   the game more fun; write every such decision here with its reason so it can be undone.
 - (owner) Worlds a host can choose: a set of sizes and gravities (a small fast moon, the standard
@@ -126,6 +138,29 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
   defaults to easy.
 - With more than 4 players the chips in the top bar turn compact; names are in the scoreboard.
 
+### Moves and rocks (0.0.07), decided while building it
+- Controls: Joystick is the default on a touch screen, Tap to walk with a mouse; the side
+  setting mirrors both layouts for left-handed players. The joystick gives a direction only
+  (no slow walk), and the camera stops turning by itself while you steer. Turning the view
+  moved from Q/E to Z/X on a keyboard.
+- Jump: the upward speed is worked out exactly for inverse-square gravity, so the top of a full
+  jump is 1.75 above the ground on every world. A jump can never exceed 85% of the speed a
+  ring shot needs, so on the small world it carries little forward. Jump with the joystick
+  centred is a hop on the spot.
+- Catch: it never undoes a hit that landed before the press reached the host; a press up to
+  50 ms early counts as now. Computer players try it 0.9 to 1.4 times a minute and succeed 71%
+  to 84% of the time.
+- Rock kinds: each rock's kind is fixed for the match from the world's seed, and no special
+  rock lies within 5 units of a starting place. A heavy rock cannot be thrown faster than
+  1.03 times ring speed (it cannot escape). A splitter's parts hit within 0.65 (a whole rock:
+  0.75). Only a thrown mine arms; it goes off by distance to the feet, so a jump clears it.
+  Over 20 matches per world no kind made more than 20% of the hits, so nothing was retuned.
+- Computer players after the change: hard beats normal 70.5%, normal beats easy 79.0% (at the
+  top of the 65-80% aimed for; to watch). A player standing still lasts about 124 seconds
+  against three easy ones and 61 against normal.
+- Known rough edge, to try on a real phone: holding Jump while a second finger throws lost 1
+  to 3 throws in 10 in a long scripted check, and none when run alone.
+
 ## 3. Design of what is still to be built
 
 These are the maintainer's working designs for the owner's choices. Numbers are starting points
@@ -194,7 +229,7 @@ One release per push. Every commit message ends with the release it belongs to.
 | 2 | Online play: connections, relay, room codes, menu, lobby, chat, lost-connection handling | 0.0.03 | done, pushed |
 | 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon; the host choosing a world in the lobby | 0.0.05, 0.0.06 | done, pushed |
 | 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | 0.0.06 | done, pushed |
-| 5 | Moves and rocks: jump, catch, the special rock kinds | 0.0.07 | in progress |
+| 5 | Moves and rocks: jump, catch, the special rock kinds; joystick controls | 0.0.07 | done, pushed |
 | 6 | Sound effects, settings, install as an app (done, 0.0.04); a pass on real phones (open) | 0.0.04 | mostly done |
 | 7 | Rejoining, the host handing over when he leaves, tuning by many matches | | planned |
 

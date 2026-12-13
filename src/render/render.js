@@ -1,9 +1,11 @@
 // The three.js scene: the world (terrain, cover, moon; see worldmesh.js), players, rocks with
 // trails, meteor warnings, the dotted aiming path, hit and landing rings, the dig-out ring, and the
-// camera, which follows the player over the terrain without sinking into it. It draws the client's view of the game (see
+// camera (0.0.07: players in the air, the catch ring, a rooted player dimmed, the jump's dotted arc,
+// each rock kind's look, a splitter's parts, armed mines with their reach, an aim preview that knows
+// the kind: a heavy rock's shorter reach, a splitter's fan, where a mine would arm), which follows the player over the terrain without sinking into it. It draws the client's view of the game (see
 // src/net/client.js) and never changes it. three.js is loaded as a classic script (global THREE).
 // The frame loop creates no objects: every vector, matrix and colour it needs is made once here.
-import { C, predictPath, launchState, worldOf, heightXYZ, zoneXYZ, ZONE, moonAt } from '../sim/index.js';
+import { C, predictPath, launchState, worldOf, heightXYZ, zoneXYZ, ZONE, moonAt, KIND, kindOf, throwSpeed } from '../sim/index.js';
 import { buildWorldScene, disposeWorldScene } from './worldmesh.js';
 
 const THREE = globalThis.THREE;
@@ -38,7 +40,9 @@ export const VIEW = Object.freeze({
   QUALITY_CHECK_EVERY: 2,   // s between render-scale adjustments
   SLOW_FRAME_MS: 26,        // average frame time above which render scale drops
   FAST_FRAME_MS: 15,        // ...and below which it may rise again
-  MAX_ROCKS: 64,
+  MAX_ROCKS: 100,           // rock slots drawn: the rocks, a splitter's parts, provisional throws
+  CATCH_RING: 0.95,         // the catch window's ring round a pawn (radius, units)
+  JUMP_DOT_EVERY: 4,        // the jump's arc: a dot every this many stored points
 });
 
 /** The player colours to choose from in the lobby (the first four are the solo seats' colours). */
@@ -209,6 +213,12 @@ export function createRenderer(canvas) {
     ring.scale.setScalar(0.78);
     ring.position.y = 0.05;
     g.add(ring);
+    // The catch window: a bright ring round the body for its quarter second.
+    const catchRing = new THREE.Mesh(flatRingGeo, new THREE.MeshBasicMaterial({ color: 0xF4F1EA, transparent: true, opacity: 0.9, depthWrite: false, side: THREE.DoubleSide }));
+    catchRing.scale.setScalar(VIEW.CATCH_RING);
+    catchRing.position.y = C.BODY_CENTRE_HEIGHT;
+    catchRing.visible = false;
+    g.add(catchRing);
     // Knocked-out marker: a flat grey X.
     const xMat = new THREE.MeshBasicMaterial({ color: 0x6B7590 });
     const xg = new THREE.Group();
@@ -221,7 +231,7 @@ export function createRenderer(canvas) {
     g.add(xg);
     g.visible = false;
     scene.add(g);
-    return { group: g, base, body, band, markA, markB, ammo, ammoOn: -1, ammoLit: light, ammoOff, marker, ring, out: xg, mat, baseMat, hex: color };
+    return { group: g, base, body, band, markA, markB, ammo, ammoOn: -1, ammoLit: light, ammoOff, marker, ring, catchRing, out: xg, mat, baseMat, hex: color, dim: false };
   }
   const playerViews = SEAT_HEX.map((_, i) => makePlayerView(i));
 
@@ -231,7 +241,7 @@ export function createRenderer(canvas) {
       const v = playerViews[i], hex = SEAT_HEX[i];
       if (v.hex === hex) continue;
       v.hex = hex;
-      v.mat.color.setHex(hex); v.mat.emissive.setHex(hex);
+      v.mat.color.setHex(hex).multiplyScalar(v.dim ? 0.4 : 1); v.mat.emissive.setHex(hex);
       v.baseMat.color.setHex(hex).multiplyScalar(0.55);
       v.ammoOff.color.setHex(hex).multiplyScalar(0.35);
       v.ring.material.color.setHex(hex);
@@ -256,6 +266,54 @@ export function createRenderer(canvas) {
   rockShadowInst.frustumCulled = false;
   rockInst.setColorAt(0, new THREE.Color(0xffffff));   // creates the instanceColor buffer
   scene.add(rockInst, rockShadowInst);
+  // The special kinds (src/sim/rocks.js) each have their own instanced body and a mark, told apart by
+  // shape: heavy is larger and dark with an amber band; a splitter is three lobes with teal seams; a
+  // mine is a flat disc with a small light (it blinks once armed); a splitter's part is a small teal-
+  // edged lobe. Each slot is drawn in its kind's meshes and hidden in the others.
+  const instOf = (geo, mat, colored) => {
+    const m = new THREE.InstancedMesh(geo, mat, VIEW.MAX_ROCKS);
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    m.frustumCulled = false;
+    if (colored) m.setColorAt(0, new THREE.Color(0xffffff));
+    m.count = 0;
+    scene.add(m);
+    return m;
+  };
+  const lobesGeo = (() => {
+    // Three lobes round a short axis, merged into one geometry (non-indexed, positions and normals).
+    const parts = [0, 1, 2].map((k) => new THREE.IcosahedronGeometry(0.22, 0).toNonIndexed()
+      .translate(0.17 * Math.cos(k * 2.094), 0, 0.17 * Math.sin(k * 2.094)));
+    const n = parts.reduce((a, g) => a + g.attributes.position.count, 0);
+    const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3);
+    let o = 0;
+    for (const g of parts) { pos.set(g.attributes.position.array, o * 3); nor.set(g.attributes.normal.array, o * 3); o += g.attributes.position.count; g.dispose(); }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    return geo;
+  })();
+  const KIND_MESH = {
+    heavy: instOf(new THREE.DodecahedronGeometry(0.45, 0), new THREE.MeshLambertMaterial({ color: 0x34363D, emissive: 0x0d0f14 }), false),
+    heavyBand: instOf(new THREE.TorusGeometry(0.43, 0.065, 4, 18).rotateX(Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xFFBF3C }), false),
+    split: instOf(lobesGeo, new THREE.MeshLambertMaterial({ color: 0xffffff, emissive: 0x161b28 }), true),
+    splitSeam: instOf(new THREE.TorusGeometry(0.3, 0.035, 4, 18).rotateX(Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x2EC4B6 }), false),
+    mine: instOf(new THREE.CylinderGeometry(0.4, 0.4, 0.13, 18), new THREE.MeshLambertMaterial({ color: 0x2A3142, emissive: 0x0b0e16 }), false),
+    mineLight: instOf(new THREE.SphereGeometry(0.075, 8, 6).translate(0, 0.1, 0), new THREE.MeshBasicMaterial({ color: 0xffffff }), true),
+    frag: instOf(new THREE.IcosahedronGeometry(0.25, 0), new THREE.MeshLambertMaterial({ color: 0xffffff, emissive: 0x0f3a36 }), true),
+  };
+  const KIND_MESHES = Object.values(KIND_MESH);
+  /** Which meshes draw a slot of each kind (by kind id; parts have their own). */
+  const MESHES_OF = [[rockInst], [KIND_MESH.heavy, KIND_MESH.heavyBand], [KIND_MESH.split, KIND_MESH.splitSeam], [KIND_MESH.mine, KIND_MESH.mineLight]];
+  const FRAG_MESHES = [KIND_MESH.frag];
+  const ZERO_M = new THREE.Matrix4().makeScale(0, 0, 0);
+  const MINE_OFF = new THREE.Color(0x5A2A2A), MINE_ON = new THREE.Color(0xFF5A5F), MINE_DIM = new THREE.Color(0x7A3434);
+  /** A slot's body: drawn with `list` (the meshes of its kind) at tM, hidden in every other mesh. */
+  function placeSlot(k, list) {
+    if (list !== MESHES_OF[0]) rockInst.setMatrixAt(k, ZERO_M);
+    for (const m of KIND_MESHES) m.setMatrixAt(k, list.includes(m) ? tM : ZERO_M);
+    if (list === MESHES_OF[0]) rockInst.setMatrixAt(k, tM);
+  }
+  const UP_Q = new THREE.Quaternion();
   const GROUND_ROCK = new THREE.Color(0x6C758B);
   const BURIED_ROCK = new THREE.Color(0x8A8270);
   let colorsDirty = true;
@@ -285,7 +343,7 @@ export function createRenderer(canvas) {
     return {
       trail, tp, tc,
       hist: new Float32Array(VIEW.TRAIL_POINTS * 3), head: 0, count: 0, lastSample: -1,
-      warn, wring, wring2, spin: 1.5 + (k % 5) * 0.6,
+      warn, wring, wring2, spin: 1.5 + (k % 5) * 0.6, mineRing: null, mineKey: -9,
       rx: k * 1.7, ry: k * 0.9, rz: k * 2.3,
       sx: 0.85 + 0.3 * ((k * 37) % 10) / 10, sy: 0.8 + 0.3 * ((k * 53) % 10) / 10,
       colorKey: -2,
@@ -321,6 +379,61 @@ export function createRenderer(canvas) {
   const landRing2 = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: OUTCOME_HEX.land, transparent: true, opacity: 0.5, depthWrite: false, side: THREE.DoubleSide }));
   landRing.visible = false; landFill.visible = false; landRing2.visible = false;
   scene.add(pathLine, pathDots, landFill, landRing, landRing2);
+
+  // A splitter's fan in the aim preview: the two side parts' paths after the split (the middle one
+  // follows the main path), and where a mine would arm: its reach round the landing point.
+  const FAN_MAX = PATH_MAX;
+  const fanPos = [new Float32Array(FAN_MAX * 3), new Float32Array(FAN_MAX * 3)];
+  const fanLines = fanPos.map((arr) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+    g.setDrawRange(0, 0);
+    const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: 0x2EC4B6, transparent: true, opacity: 0.85 }));
+    l.frustumCulled = false; l.visible = false;
+    scene.add(l);
+    return l;
+  });
+  const mineReach = new THREE.Mesh(new THREE.RingGeometry(0.95, 1, 64), new THREE.MeshBasicMaterial({ color: 0xFF5A5F, transparent: true, opacity: 0.7, depthWrite: false, side: THREE.DoubleSide }));
+  mineReach.visible = false;
+  scene.add(mineReach);
+  const fanV = [0, 0, 0], fanP = [0, 0, 0];
+  const fanRes = { p: [0, 0, 0], v: [0, 0, 0], at: -1, after: 0 };
+  /** The predictor's step watcher for a splitter (made once): keeps the state at its split. */
+  const fanStep = (pp, t, vv) => {
+    if (fanRes.at < 0 && t >= fanRes.after - 1e-9) { fanRes.at = t; fanRes.p[0] = pp[0]; fanRes.p[1] = pp[1]; fanRes.p[2] = pp[2]; fanRes.v[0] = vv[0]; fanRes.v[1] = vv[1]; fanRes.v[2] = vv[2]; }
+    return false;
+  };
+
+  // The jump being charged: a dotted arc in your colour along the flight, and a mark where it lands.
+  const jumpDotsMax = 140;
+  const jumpDots = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1), new THREE.MeshBasicMaterial({ color: 0xffffff }), jumpDotsMax);
+  jumpDots.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  jumpDots.frustumCulled = false; jumpDots.count = 0; jumpDots.visible = false;
+  const jumpLand = new THREE.Mesh(boldRingGeo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthWrite: false, side: THREE.DoubleSide }));
+  jumpLand.visible = false;
+  scene.add(jumpDots, jumpLand);
+  /** The jump's arc: { pts (feet positions, flat xyz), count, land (unit) } or null; drawn in `hex`. */
+  function updateJump(j, hex, clock) {
+    if (!j || j.count < 2) { jumpDots.visible = false; jumpLand.visible = false; return; }
+    if (jumpDots.material.color.getHex() !== hex) { jumpDots.material.color.setHex(hex); jumpLand.material.color.setHex(hex); }
+    let n = 0;
+    tQ.identity();
+    // Dots along the body's middle, so the arc reads as where he will be.
+    for (let i = VIEW.JUMP_DOT_EVERY; i < j.count && n < jumpDotsMax; i += VIEW.JUMP_DOT_EVERY) {
+      tA.set(j.pts[i * 3], j.pts[i * 3 + 1], j.pts[i * 3 + 2]);
+      const r = tA.length();
+      tA.multiplyScalar((r + C.BODY_CENTRE_HEIGHT) / r);
+      tS.setScalar(0.085);
+      tM.compose(tA, tQ, tS);
+      jumpDots.setMatrixAt(n++, tM);
+    }
+    jumpDots.count = n;
+    jumpDots.instanceMatrix.needsUpdate = true;
+    jumpDots.visible = true;
+    placeOnSurface(jumpLand, j.land[0], j.land[1], j.land[2], 0.09);
+    jumpLand.scale.setScalar(0.45 + 0.05 * Math.sin(clock * 8));
+    jumpLand.visible = true;
+  }
 
   // Walk target marker (your colour).
   const walkMarker = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: SEAT_HEX[0], transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide }));
@@ -371,7 +484,7 @@ export function createRenderer(canvas) {
   let viewW = 1, viewH = 1;
 
   /** Follows a player: smooth up vector, forward kept tangent, auto-turn on tap-walks, manual turn. */
-  function updateCamera(pl, dt, turn) {
+  function updateCamera(pl, dt, turn, autoTurn = true) {
     tA.fromArray(pl.u);
     const gh = heightXYZ(W, tA.x, tA.y, tA.z);
     if (!cam.init) {
@@ -386,8 +499,9 @@ export function createRenderer(canvas) {
     cam.fwd.addScaledVector(cam.up, -cam.fwd.dot(cam.up));
     if (cam.fwd.lengthSq() < 1e-8) cam.fwd.set(1, 0, 0).addScaledVector(cam.up, -cam.up.x);
     cam.fwd.normalize();
-    // Turn smoothly toward the walking direction on tap-walks.
-    if (pl.moveDir && pl.target) {
+    // Turn smoothly toward the walking direction on tap-walks (not while the stick or the keys steer:
+    // their "up" is the camera's forward, and a camera that turned after them would walk you in circles).
+    if (autoTurn && pl.moveDir && pl.target) {
       tB.fromArray(pl.moveDir);
       tC.crossVectors(cam.fwd, tB);
       const ang = Math.atan2(tC.dot(cam.up), cam.fwd.dot(tB));
@@ -418,8 +532,8 @@ export function createRenderer(canvas) {
   }
 
   // ---- Scene update -----------------------------------------------------------------------------
-  /** Pawns from the view's players. */
-  function updatePlayers(view, clock) {
+  /** Pawns from the view's players (in the air: his feet's height above the ground; catching: a ring; rooted or knocked back: dimmed). */
+  function updatePlayers(view, clock, opts) {
     for (let i = 0; i < playerViews.length; i++) {
       const v = playerViews[i];
       const pl = view.players[i];
@@ -428,7 +542,12 @@ export function createRenderer(canvas) {
       v.group.visible = true;
       tA.fromArray(pl.u);
       tB.fromArray(pl.facing);
-      v.group.position.copy(tA).multiplyScalar(W.radius + heightXYZ(W, tA.x, tA.y, tA.z));
+      v.group.position.copy(tA).multiplyScalar(W.radius + heightXYZ(W, tA.x, tA.y, tA.z) + (pl.alt || 0));
+      const own = i === opts.mySeat;
+      v.catchRing.visible = pl.alive && (own ? opts.catchOpen || pl.catching : pl.catching);
+      if (v.catchRing.visible) v.catchRing.scale.setScalar(VIEW.CATCH_RING * (0.92 + 0.08 * Math.sin(clock * 40)));
+      const dim = pl.alive && ((own ? opts.rooted : pl.rootLeft > 0) || pl.knocked || pl.stunLeft > 0);
+      if (dim !== v.dim) { v.dim = dim; v.mat.color.setHex(v.hex).multiplyScalar(dim ? 0.4 : 1); v.mat.emissiveIntensity = dim ? 0.02 : 0.12; }
       orient(v.group, tA, tB);
       const blink = pl.invuln > 0 && Math.floor(clock * 14) % 2 === 0;
       v.body.visible = pl.alive && !blink;
@@ -477,9 +596,15 @@ export function createRenderer(canvas) {
         tA.set(p[0], p[1], p[2]);
         tS.set(rv.sx, rv.sy, 1);
         tM.compose(tA, tQ, tS);
-        rockInst.setMatrixAt(k, tM);
+        const list = rock.frag ? FRAG_MESHES : MESHES_OF[rock.kind] || MESHES_OF[0];
+        placeSlot(k, list);
         const hex = rock.meteor ? METEOR_HEX : (rock.owner >= 0 ? SEAT_HEX[rock.owner] : 0xffffff);
-        if (rv.colorKey !== hex) { rv.colorKey = hex; tColor.setHex(hex); rockInst.setColorAt(k, tColor); colorsDirty = true; }
+        if (rv.colorKey !== hex) {
+          rv.colorKey = hex; tColor.setHex(hex);
+          rockInst.setColorAt(k, tColor); KIND_MESH.split.setColorAt(k, tColor); KIND_MESH.frag.setColorAt(k, tColor); KIND_MESH.mineLight.setColorAt(k, tColor);
+          colorsDirty = true;
+        }
+        if (rv.mineRing) rv.mineRing.visible = false;
         // Ground shadow shrinks away with altitude.
         const r = Math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
         tA.multiplyScalar(1 / r);
@@ -517,19 +642,41 @@ export function createRenderer(canvas) {
       } else {
         if (rv.count) { rv.count = 0; rv.head = 0; rv.trail.geometry.setDrawRange(0, 0); }
         rv.trail.visible = false;
-        if (rock.mode === 'ground') {
-          // On the ground (its point is on the terrain); half sunk in dust.
+        if (rock.mode === 'ground' || rock.mode === 'mine') {
+          // On the ground (its point is on the terrain); half sunk in dust; a mine where it landed.
           const r = Math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) || 1;
           tA.set(p[0] / r, p[1] / r, p[2] / r);
           const buried = zoneXYZ(W, tA.x, tA.y, tA.z) === ZONE.DUST;
-          tB.copy(tA).multiplyScalar(r + (buried ? -0.1 : 0.12));
-          tEuler.set(rv.rx, rv.ry, rv.rz);
-          tQ.setFromEuler(tEuler);
-          tS.set(rv.sx, rv.sy, 1);
+          const mineLaid = rock.mode === 'mine';
+          const flat = rock.kind === KIND.MINE;
+          tB.copy(tA).multiplyScalar(r + (buried ? -0.1 : flat ? 0.07 : 0.12));
+          // A mine lies flat on the ground; other rocks lie as they fell.
+          if (flat) tQ.setFromUnitVectors(Y_AXIS, tA); else { tEuler.set(rv.rx, rv.ry, rv.rz); tQ.setFromEuler(tEuler); }
+          tS.set(flat ? 1 : rv.sx, flat ? 1 : rv.sy, flat ? 1 : 1);
           tM.compose(tB, tQ, tS);
-          rockInst.setMatrixAt(k, tM);
-          const key = buried ? -3 : -1;
-          if (rv.colorKey !== key) { rv.colorKey = key; rockInst.setColorAt(k, buried ? BURIED_ROCK : GROUND_ROCK); colorsDirty = true; }
+          placeSlot(k, MESHES_OF[rock.kind] || MESHES_OF[0]);
+          // A laid mine's light: dull while it arms, blinking once armed.
+          const armedBlink = mineLaid && rock.armed ? (Math.floor(clock * 3) % 2 === 0 ? -5 : -6) : mineLaid ? -7 : -1;
+          const key = buried ? -3 : armedBlink;
+          if (rv.colorKey !== key) {
+            rv.colorKey = key;
+            rockInst.setColorAt(k, buried ? BURIED_ROCK : GROUND_ROCK);
+            KIND_MESH.split.setColorAt(k, buried ? BURIED_ROCK : GROUND_ROCK);
+            KIND_MESH.mineLight.setColorAt(k, key === -5 ? MINE_ON : key === -6 ? MINE_DIM : MINE_OFF);
+            colorsDirty = true;
+          }
+          // An armed mine's reach: a thin ring on the ground.
+          if (mineLaid && rock.armed) {
+            if (!rv.mineRing) {
+              rv.mineRing = new THREE.Mesh(new THREE.RingGeometry(0.965, 1, 64), new THREE.MeshBasicMaterial({ color: 0xFF5A5F, transparent: true, opacity: 0.5, depthWrite: false, side: THREE.DoubleSide }));
+              scene.add(rv.mineRing);
+            }
+            const reach = (kindOf(rock.kind).mine || { reach: 1.6 }).reach;
+            placeOnSurface(rv.mineRing, tA.x, tA.y, tA.z, 0.06);
+            rv.mineRing.scale.setScalar(reach);
+            rv.mineRing.material.opacity = 0.32 + 0.18 * Math.sin(clock * 5);
+            rv.mineRing.visible = true;
+          } else if (rv.mineRing) rv.mineRing.visible = false;
           tB.copy(tA).multiplyScalar(r + 0.04);
           tQ.setFromUnitVectors(Z_AXIS, tA);
           tS.setScalar(buried ? 0.0 : 0.42);
@@ -538,8 +685,9 @@ export function createRenderer(canvas) {
           rv.warn.visible = false;
         } else if (rock.mode === 'incoming' && rock.mp) {
           tM.makeScale(0, 0, 0);
-          rockInst.setMatrixAt(k, tM);
+          placeSlot(k, MESHES_OF[0]);
           rockShadowInst.setMatrixAt(k, tM);
+          if (rv.mineRing) rv.mineRing.visible = false;
           rv.warn.visible = true;
           tA.fromArray(rock.mp);
           rv.warn.position.copy(tA).multiplyScalar(W.radius + heightXYZ(W, tA.x, tA.y, tA.z));
@@ -550,41 +698,85 @@ export function createRenderer(canvas) {
           rv.wring.material.opacity = 0.5 + 0.5 * pulse;
           rv.wring2.scale.setScalar(0.9 + 2.2 * (1 - urgency));
         } else {
-          // Held (shown by the ammo rings), lost, or an unused slot.
+          // Held (shown by the ammo rings), lost, split, or an unused slot.
           tM.makeScale(0, 0, 0);
-          rockInst.setMatrixAt(k, tM);
+          placeSlot(k, MESHES_OF[0]);
           rockShadowInst.setMatrixAt(k, tM);
+          if (rv.mineRing) rv.mineRing.visible = false;
           rv.warn.visible = false;
         }
       }
     }
-    for (let k = count; k < rockViews.length; k++) { rockViews[k].trail.visible = false; rockViews[k].warn.visible = false; }
+    for (let k = count; k < rockViews.length; k++) { rockViews[k].trail.visible = false; rockViews[k].warn.visible = false; if (rockViews[k].mineRing) rockViews[k].mineRing.visible = false; }
     rockInst.count = count;
     rockShadowInst.count = count;
     rockInst.instanceMatrix.needsUpdate = true;
     rockShadowInst.instanceMatrix.needsUpdate = true;
-    if (colorsDirty) { rockInst.instanceColor.needsUpdate = true; colorsDirty = false; }
+    for (const m of KIND_MESHES) { m.count = count; m.instanceMatrix.needsUpdate = true; }
+    if (colorsDirty) {
+      rockInst.instanceColor.needsUpdate = true;
+      for (const m of KIND_MESHES) if (m.instanceColor) m.instanceColor.needsUpdate = true;
+      colorsDirty = false;
+    }
   }
 
   // The aim shown with a dotted path: { u, dir, speed } or null; recomputed only when it changes.
-  const lastAim = { speed: -1, dx: 0, dy: 0, dz: 0, ux: 0, uy: 0, uz: 0, t: 0, outcome: 'land', count: 0 };
+  const lastAim = { speed: -1, dx: 0, dy: 0, dz: 0, ux: 0, uy: 0, uz: 0, t: 0, outcome: 'land', count: 0, kind: 0, alt: 0 };
+  /** The splitter's two side parts after its split (from fanRes), turned by the fan angle about the local up. */
+  function updateFan(sp, time) {
+    for (let j = 0; j < 2; j++) {
+      const line = fanLines[j];
+      if (!sp || fanRes.at < 0) { line.visible = false; continue; }
+      const a = (j === 0 ? -1 : 1) * sp.fan, c = Math.cos(a), sn = Math.sin(a);
+      const P = fanRes.p, V = fanRes.v;
+      const r = Math.hypot(P[0], P[1], P[2]) || 1;
+      const ux = P[0] / r, uy = P[1] / r, uz = P[2] / r;
+      const cx = uy * V[2] - uz * V[1], cy = uz * V[0] - ux * V[2], cz = ux * V[1] - uy * V[0];
+      const dd = ux * V[0] + uy * V[1] + uz * V[2];
+      fanV[0] = V[0] * c + cx * sn + ux * dd * (1 - c);
+      fanV[1] = V[1] * c + cy * sn + uy * dd * (1 - c);
+      fanV[2] = V[2] * c + cz * sn + uz * dd * (1 - c);
+      fanP[0] = P[0]; fanP[1] = P[1]; fanP[2] = P[2];
+      const res = predictPath(W, fanP, fanV, { duration: C.PREDICT_TIME - fanRes.at, sampleEvery: VIEW.PATH_EVERY, out: fanPos[j], t0: time + fanRes.at });
+      line.geometry.setDrawRange(0, res.count);
+      line.geometry.attributes.position.needsUpdate = true;
+      line.visible = true;
+    }
+  }
+
   /** The dotted predicted path and landing marker for an aim (yours, or a watched bot's). */
   function updateAimPath(aim, clock, time) {
     if (!aim) {
       pathLine.visible = false; pathDots.visible = false;
       landRing.visible = false; landRing2.visible = false; landFill.visible = false;
+      fanLines[0].visible = false; fanLines[1].visible = false; mineReach.visible = false;
       lastAim.speed = -1;   // force a fresh prediction next time
       return;
     }
     const d = aim.dir, u = aim.u;
-    const same = Math.abs(aim.speed - lastAim.speed) < 1e-4 && d[0] === lastAim.dx && d[1] === lastAim.dy && d[2] === lastAim.dz &&
+    const kind = aim.kind || 0, alt = aim.alt || 0;
+    const same = kind === lastAim.kind && Math.abs(alt - lastAim.alt) < 1e-3 && Math.abs(aim.speed - lastAim.speed) < 1e-4 && d[0] === lastAim.dx && d[1] === lastAim.dy && d[2] === lastAim.dz &&
       Math.abs(u[0] - lastAim.ux) + Math.abs(u[1] - lastAim.uy) + Math.abs(u[2] - lastAim.uz) < 1e-5 &&
       (!W.moon || Math.abs(time - lastAim.t) < 0.05); // the moon moves: its pull changes the path
     if (!same) {
       lastAim.speed = aim.speed; lastAim.dx = d[0]; lastAim.dy = d[1]; lastAim.dz = d[2];
-      lastAim.ux = u[0]; lastAim.uy = u[1]; lastAim.uz = u[2]; lastAim.t = time;
-      const ls = launchState(W, u, d, aim.speed);
-      const res = predictPath(W, ls.p, ls.v, { duration: C.PREDICT_TIME, sampleEvery: VIEW.PATH_EVERY, out: pathPos, t0: time });
+      lastAim.ux = u[0]; lastAim.uy = u[1]; lastAim.uz = u[2]; lastAim.t = time; lastAim.kind = kind; lastAim.alt = alt;
+      // The rock's kind decides its speed (a heavy one leaves slower); in the air the hand is higher.
+      const kd = kindOf(kind);
+      const ls = launchState(W, u, d, throwSpeed(W, kind, Math.max(W.minThrow, Math.min(W.maxThrow, aim.speed))));
+      if (alt > 0) { const r = Math.hypot(ls.p[0], ls.p[1], ls.p[2]); const k = (r + alt) / r; ls.p[0] *= k; ls.p[1] *= k; ls.p[2] *= k; }
+      // A splitter: the state where it splits, for the fan.
+      fanRes.at = -1;
+      const sp = kd.split;
+      if (sp) fanRes.after = sp.after;
+      const onStep = sp ? fanStep : null;
+      const res = predictPath(W, ls.p, ls.v, { duration: C.PREDICT_TIME, sampleEvery: VIEW.PATH_EVERY, out: pathPos, t0: time, onStep });
+      updateFan(sp, time);
+      if (kd.mine && res.landPoint && res.outcome === 'land' && !res.lost) {
+        placeOnSurface(mineReach, res.landPoint[0], res.landPoint[1], res.landPoint[2], 0.07);
+        mineReach.scale.setScalar(kd.mine.reach);
+        mineReach.visible = true;
+      } else mineReach.visible = false;
       lastAim.outcome = res.outcome;
       lastAim.count = res.count;
       tColor.setHex(OUTCOME_HEX[res.outcome] || 0xffffff);
@@ -828,10 +1020,11 @@ export function createRenderer(canvas) {
       }
       if (ws.mats.lava) ws.mats.lava.color.setScalar(0.88 + 0.12 * Math.sin(opts.clock * 1.7));
       const pl = view.players[opts.followSeat] || view.players[0];
-      if (pl) updateCamera(pl, opts.dt, opts.turn);
-      updatePlayers(view, opts.clock);
+      if (pl) updateCamera(pl, opts.dt, opts.turn, opts.autoTurn !== false);
+      updatePlayers(view, opts.clock, opts);
       updateRocks(view, opts.frozen ? 0 : opts.dt, opts.clock);
       updateAimPath(opts.aim, opts.clock, time);
+      updateJump(opts.jump, opts.mySeat >= 0 ? SEAT_HEX[opts.mySeat] : 0xffffff, opts.clock);
       updateDig(view, view.players[opts.followSeat], opts.frozen ? 0 : opts.dt);
       updateFx(opts.dt, view.players[opts.mySeat], opts.showMarker);
       if (opts.mySeat >= 0 && walkMarker.material.color.getHex() !== SEAT_HEX[opts.mySeat]) walkMarker.material.color.setHex(SEAT_HEX[opts.mySeat]);

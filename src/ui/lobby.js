@@ -95,6 +95,8 @@ export function createLobby(root, { code, on }) {
   ];
   const teamsSeg = seg('teams', [false, true], 'TEAMS', (v) => (v ? '2 TEAMS' : 'FREE-FOR-ALL'), 'set-teams');
   const fillSeg = seg('botsFill', [true, false], 'FILL WITH COMPUTER', (v) => (v ? 'ON' : 'OFF'), 'set-fill');
+  // Special rocks (0.0.07): some rocks heavy, splitters or mines; off, every rock is plain.
+  const rocksSeg = seg('specialRocks', [true, false], 'SPECIAL ROCKS', (v) => (v ? 'ON' : 'OFF'), 'set-rocks');
   // The seat count: a stepper (seven buttons would not fit a phone held upright).
   const seatsN = h('span', { class: 'step-n', id: 'seats-n', 'aria-live': 'polite' }, '4');
   let seatCount = 4;
@@ -102,8 +104,8 @@ export function createLobby(root, { code, on }) {
   const seatsUp = btn('step', 'More seats', ICONS.plus, () => on.cfg({ seats: seatCount + 1 }));
   seatsDown.id = 'seats-down'; seatsUp.id = 'seats-up';
   const seatsRow = h('div', { class: 'set-row', id: 'set-seats' }, h('small', null, 'SEATS'), h('div', { class: 'stepper' }, seatsDown, seatsN, seatsUp));
-  const segs = [modeSeg, ...lmsSegs, ...respawnSegs, teamsSeg, fillSeg];
-  const setBox = h('div', { class: 'settings' }, worldRow, modeSeg.row, lmsSegs.map((s) => s.row), respawnSegs.map((s) => s.row), teamsSeg.row, seatsRow, fillSeg.row);
+  const segs = [modeSeg, ...lmsSegs, ...respawnSegs, teamsSeg, fillSeg, rocksSeg];
+  const setBox = h('div', { class: 'settings' }, worldRow, modeSeg.row, lmsSegs.map((s) => s.row), respawnSegs.map((s) => s.row), teamsSeg.row, rocksSeg.row, seatsRow, fillSeg.row);
 
   // ---- Ready / Start ------------------------------------------------------------------------------
   // (Its sound is the game's: 'ready' when you ready, a toggle when you take it back.)

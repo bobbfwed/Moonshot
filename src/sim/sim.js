@@ -15,12 +15,18 @@
 //                                               a point on cover or lava becomes the nearest free one
 //   { seat, type: 'stop' }                      stop walking and stop aiming (on ice: slide to a stop)
 //   { seat, type: 'aim', dir: [x, y, z] }       stand still and face that way (others see it)
-//   { seat, type: 'throw', dir, power, seq }    throw a held rock; dir is horizontal, power in
-//                                               u/s (clamped to the world's range); seq is copied onto the rock
+//   { seat, type: 'throw', dir, power, seq }    throw the first rock in hand; dir is horizontal, power
+//                                               in u/s (clamped to the world's range, then the rock's
+//                                               kind decides its speed); seq is copied onto the rock
+//   { seat, type: 'jump', charge }              jump (charge 0..1: how long the button was held)
+//   { seat, type: 'catch', at }                 open a catch window that started at step `at` (the
+//                                               sender's estimate of the host's step at the press)
+//   { seat, type: 'swap' }                      swap the two rocks in hand (which goes first)
 // Commands are only obeyed during play, from living people in human seats.
 //
 // Events (plain data, each with `type` and `tick`): thrown, landed, hit, pickup, eliminated,
-// respawn, sudden, meteorWarn, meteorLand, phase (countdown / play / roundEnd / matchEnd).
+// respawn, sudden, meteorWarn, meteorLand, phase (countdown / play / roundEnd / matchEnd); since
+// 0.0.07 also jump, jumpLand, catchOpen, caught, catchMiss, knock, split, mineArm, blast.
 //
 // Last One Standing: a round is a countdown (rules.countdown s), play until one player (or, in
 // team play, one team) is left or rules.roundTime s pass (most lives wins; ties share the round),
@@ -30,18 +36,32 @@
 // C.RESPAWN_DELAY s and comes back far from everyone; hits score (src/sim/modes.js POINTS). The
 // first to rules.scoreTarget (if set), or the leader when the clock runs out, wins; a tie at the
 // clock plays on until someone (or one team) leads alone ("sudden death").
+//
+// Moves and rock kinds (0.0.07):
+//   Jump: a ballistic hop (src/sim/walk.js). In the air a player cannot walk, turn or jump again;
+//   he can throw (from where his hand is) and catch, and be hit. Landing in lava costs a life (in
+//   Respawn: a hit on himself) and puts him on the nearest free ground.
+//   Catch: a window of C.CATCH_WINDOW s. A rock that would hit him in it goes into his hand (or, both
+//   hands full, drops at his feet): no life lost, nobody scores. A window that catches nothing roots
+//   him for C.CATCH_ROOT s. The window may have started up to C.CATCH_PAST s in the host's past (a
+//   slow link's press), never in its future, and never overlaps another.
+//   Rock kinds (src/sim/rocks.js): heavy (slower; a hit or catch knocks back), splitter (three parts
+//   after 1.2 s of flight; the parts live in state.frags and vanish when they land; the splitter
+//   comes back as a meteor 5 s after the last), mine (arms where it lands; goes off near anyone).
+//   What each does is in KIND_RULES below.
 import { C, DEFAULT_RULES, RULE_LIMITS, TEAM_NONE, ticksFor } from './constants.js';
 import { rand, randUnit, norm, len, cross, finite3, anyPerp, tangentOf, tangentToward, slide } from './vec.js';
 import { rockStep, rockContact, CONTACT, handRadius } from './physics.js';
 import { createBot, botInput, botRespawned, botWasHit, isLevel, DEFAULT_LEVEL } from './bots.js';
 import { worldOfRules, isWorldId, ringClear, spherePoints } from './worlds.js';
 import { height, zoneAt, blockedAt, freePoint, onMainRegion, ZONE } from './terrain.js';
-import { walkStep, setWalkTarget, stopWalk } from './walk.js';
+import { walkStep, setWalkTarget, stopWalk, AIR, startJump, launch, canJumpAt } from './walk.js';
 import { isModeId, modeOf, hitPoints } from './modes.js';
+import { KIND, ROCK_KINDS, kindOf, assignKinds, throwSpeed } from './rocks.js';
 
 export const PHASES = Object.freeze(['countdown', 'play', 'roundEnd', 'matchEnd']);
 export const SEAT_KINDS = Object.freeze(['human', 'bot']);
-export const COMMAND_TYPES = Object.freeze(['walk', 'stop', 'aim', 'throw']);
+export const COMMAND_TYPES = Object.freeze(['walk', 'stop', 'aim', 'throw', 'jump', 'catch', 'swap']);
 
 /** Spawn tuning. */
 const SPAWN = Object.freeze({
@@ -51,6 +71,7 @@ const SPAWN = Object.freeze({
   H_MAX: 0.9,
   RING_DIRS: 12,        // ...and has a ring line open in at least one of this many directions
   ROCK_CLEAR: 0.3,      // starting rocks keep this far from cover and lava
+  SPECIAL_TRIES: 16,    // tries to place a special rock away from every spawn
 });
 
 /** The events of the step being run (set by step(), so rules code can add to it). */
@@ -78,6 +99,7 @@ export function makeRules(over) {
     if (isWorldId(over.world)) r.world = over.world;
     if (isModeId(over.mode)) r.mode = over.mode;
     if (typeof over.teams === 'boolean') r.teams = over.teams;
+    if (typeof over.specialRocks === 'boolean') r.specialRocks = over.specialRocks;
   }
   for (const k of ['roundWins', 'lives', 'rocksPerSeat', 'startCarried', 'scoreTarget']) r[k] = Math.round(r[k]);
   r.worldSeed = Math.round(r.worldSeed) >>> 0;
@@ -97,7 +119,7 @@ function newPlayer(seat, kind, team = TEAM_NONE, level = DEFAULT_LEVEL) {
     score: 0,              // Respawn: points, whole match
     respawnT: 0,           // Respawn: s until a hit player comes back (0 while in play)
     u: [0, 0, 1],          // unit vector to the player's feet
-    gh: 0,                 // ground height under the feet
+    gh: 0,                 // height of the feet above the world's radius (the ground's, or in the air higher)
     facing: [1, 0, 0],     // unit tangent (direction marker)
     vel: [0, 0, 0],        // velocity along the ground (units/s)
     mdir: [1, 0, 0],       // storage for moveDir
@@ -107,6 +129,19 @@ function newPlayer(seat, kind, team = TEAM_NONE, level = DEFAULT_LEVEL) {
     moveDir: null,         // tangent of last movement (null if still)
     aiming: false,
     aimPower: 0,           // a bot's planned power while it aims (spectators may draw its path)
+    air: false,            // in the air (a jump or a knock-back): feet at fp, moving at fv
+    fp: [0, 0, 0],
+    fv: [0, 0, 0],
+    jumpTick: -1e9,        // no jump before this step (a landing's pause)
+    hand: [],              // ids of the rocks held, the one to throw first first
+    catchOpen: false,      // a catch window is open...
+    catchFrom: -1,         // ...from this sim time to catchTo (both kept after it closes)
+    catchTo: -1,
+    catchGot: false,       // ...and has caught something
+    catchReady: 0,         // no new window may start before this time
+    rootUntil: 0,          // after a window that caught nothing: no walking, jumping or throwing until then
+    knocked: false,        // knocked back by a heavy rock and still in the air: cannot act
+    stunUntil: 0,          // ...nor until this time after landing
     lives: 0,
     invuln: 0,
     carried: 0,
@@ -127,7 +162,12 @@ function newPlayer(seat, kind, team = TEAM_NONE, level = DEFAULT_LEVEL) {
 /** A rock record. Rocks are never made or destroyed during a match; index = id. */
 function newRock(id) {
   return { id, mode: 'ground', p: [0, 0, 0], v: [0, 0, 0], owner: -1, holder: -1, releaseT: 0,
-    timer: 0, mp: null, meteor: false, seq: 0, buried: false };
+    timer: 0, mp: null, meteor: false, seq: 0, buried: false, kind: KIND.PLAIN, armed: false, frag0: -1 };
+}
+
+/** A splitter's part (a slot of state.frags, belonging to rock `parent`): flying, or 'none'. */
+function newFrag(id, parent) {
+  return { id, parent, mode: 'none', p: [0, 0, 0], v: [0, 0, 0], owner: -1, seq: 0, releaseT: 0, meteor: false, kind: KIND.SPLITTER, frag: true };
 }
 
 /**
@@ -158,8 +198,19 @@ export function createMatch({ seed = 1, seats = [], rules = null } = {}) {
       r.teams ? (s && (s.team === 0 || s.team === 1) ? s.team : i % 2) : TEAM_NONE,
       s && isLevel(s.level) ? s.level : DEFAULT_LEVEL)),
     rocks: [],
+    frags: [],             // the splitters' parts: rock.frag0 is the first slot of each splitter's
   };
   for (let i = 0; i < seats.length * r.rocksPerSeat; i++) state.rocks.push(newRock(i));
+  // Each rock's kind, from the world's seed (src/sim/rocks.js); every splitter gets its part slots.
+  const kinds = assignKinds(r, state.rocks.length);
+  for (const rock of state.rocks) {
+    rock.kind = kinds[rock.id];
+    const sp = kindOf(rock.kind).split;
+    if (sp) {
+      rock.frag0 = state.frags.length;
+      for (let j = 0; j < sp.parts; j++) state.frags.push(newFrag(state.frags.length, rock.id));
+    }
+  }
   startRound(state);
   return state;
 }
@@ -254,6 +305,13 @@ function randomGround(state, W, near = null, minD = 0, maxD = 0) {
   return freePoint(W, p, SPAWN.ROCK_CLEAR);
 }
 
+/** True if unit p is within `d` units (along the ground) of any of the points in `list`. */
+function nearAny(W, p, list, d) {
+  const c = Math.cos(d / W.radius);
+  for (const q of list) if (p[0] * q[0] + p[1] * q[1] + p[2] * q[2] > c) return true;
+  return false;
+}
+
 /** Puts a ground rock at unit u (on the terrain; half buried on dust). */
 function setGroundRock(W, rock, u) {
   const g = W.radius + height(W, u);
@@ -263,6 +321,7 @@ function setGroundRock(W, rock, u) {
   rock.holder = -1;
   rock.meteor = false;
   rock.seq = 0;
+  rock.armed = false;
   rock.buried = zoneAt(W, u) === ZONE.DUST;
 }
 
@@ -273,6 +332,14 @@ function placePlayer(W, pl, u) {
   pl.facing = anyPerp(pl.u);
   pl.vel = [0, 0, 0];
   pl.mdir = [1, 0, 0];
+  pl.air = false;
+  pl.fv[0] = 0; pl.fv[1] = 0; pl.fv[2] = 0;
+}
+
+/** A player's moves are reset (a new round, a respawn): nothing open, nothing waiting. */
+function resetMoves(pl) {
+  pl.air = false; pl.knocked = false; pl.stunUntil = 0; pl.rootUntil = 0; pl.jumpTick = -1e9;
+  pl.catchOpen = false; pl.catchFrom = -1; pl.catchTo = -1; pl.catchGot = false; pl.catchReady = 0;
 }
 
 /** Resets positions, lives and rocks and starts the next round's countdown. */
@@ -285,29 +352,44 @@ function startRound(state) {
   for (const pl of players) {
     placePlayer(W, pl, spawns[pl.seat]);
     stopWalk(pl);
+    resetMoves(pl);
     pl.moveDir = null; pl.aiming = false; pl.aimPower = 0;
-    pl.lives = r.lives; pl.invuln = 0; pl.carried = 0; pl.alive = true; pl.respawnT = 0;
+    pl.lives = r.lives; pl.invuln = 0; pl.carried = 0; pl.hand.length = 0; pl.alive = true; pl.respawnT = 0;
     pl.lastThrowT = -99; pl.pendingThrow = null; pl.outAt = -1; pl.place = 0; pl.digRock = -1; pl.digT = 0;
     pl.bot = pl.kind === 'bot' ? createBot(pl.seat, (state.seed + state.round * 7919) >>> 0, state.t, { level: pl.level }) : null;
   }
-  // Each player starts holding startCarried rocks, with a couple on the ground nearby and the
-  // rest scattered at random, all on free ground.
-  let id = 0;
+  for (const f of state.frags) f.mode = 'none';
+  // Each player starts holding startCarried rocks, with a couple on the ground nearby (plain ones
+  // while there are any), and the rest scattered at random, all on free ground; a special rock is
+  // kept SPECIAL_SPAWN_CLEAR from every spawn, so nobody starts beside one.
+  const plain = [], special = [];
+  for (const rock of state.rocks) {
+    rock.owner = -1; rock.holder = -1; rock.releaseT = 0; rock.timer = 0; rock.mp = null; rock.meteor = false; rock.seq = 0; rock.armed = false;
+    (rock.kind === KIND.PLAIN ? plain : special).push(rock);
+  }
+  let pi = 0, si = 0;
+  const take = () => (pi < plain.length ? plain[pi++] : special[si++]);
+  const own = Math.min(r.rocksPerSeat, r.startCarried + C.START_NEAR_ROCKS);
   for (const pl of players) {
-    for (let k = 0; k < r.rocksPerSeat; k++) {
-      const rock = state.rocks[id++];
-      rock.owner = -1; rock.holder = -1; rock.releaseT = 0; rock.timer = 0; rock.mp = null; rock.meteor = false; rock.seq = 0;
+    for (let k = 0; k < own; k++) {
+      const rock = take();
       if (k < r.startCarried) {
         setGroundRock(W, rock, pl.u);
-        rock.mode = 'held'; rock.holder = pl.seat; rock.buried = false; pl.carried++;
+        rock.mode = 'held'; rock.holder = pl.seat; rock.buried = false; pl.carried++; pl.hand.push(rock.id);
         const hr = handRadius(W, pl.u);
         rock.p[0] = pl.u[0] * hr; rock.p[1] = pl.u[1] * hr; rock.p[2] = pl.u[2] * hr;
-      } else if (k < r.startCarried + C.START_NEAR_ROCKS) {
-        setGroundRock(W, rock, randomGround(state, W, pl.u, 2, 5));
       } else {
-        setGroundRock(W, rock, randomGround(state, W));
+        setGroundRock(W, rock, randomGround(state, W, pl.u, 2, 5));
       }
     }
+  }
+  while (pi < plain.length || si < special.length) {
+    const rock = take();
+    let p = randomGround(state, W);
+    if (rock.kind !== KIND.PLAIN) {
+      for (let t = 0; t < SPAWN.SPECIAL_TRIES && nearAny(W, p, spawns, C.SPECIAL_SPAWN_CLEAR); t++) p = randomGround(state, W);
+    }
+    setGroundRock(W, rock, p);
   }
   state.winners = [];
   state.endReason = '';
@@ -330,11 +412,17 @@ function beginPlay(state) {
 
 /**
  * Test and tooling helper: puts a rock into flight directly. It breaks the rock budget, so use
- * it only in worlds built for tests.
+ * it only in worlds built for tests. `kind` (a KIND id) is plain unless given.
  */
-export function spawnFlyingRock(state, p, v, owner = -1) {
+export function spawnFlyingRock(state, p, v, owner = -1, kind = KIND.PLAIN) {
   const rock = newRock(state.rocks.length);
   rock.mode = 'flying'; rock.p = p.slice(); rock.v = v.slice(); rock.owner = owner; rock.releaseT = state.t;
+  rock.kind = kind;
+  const sp = kindOf(kind).split;
+  if (sp) {
+    rock.frag0 = state.frags.length;
+    for (let j = 0; j < sp.parts; j++) state.frags.push(newFrag(state.frags.length, rock.id));
+  }
   state.rocks.push(rock);
   return rock;
 }
@@ -346,7 +434,7 @@ function dropRockAt(W, rock, p) {
   setGroundRock(W, rock, u);
 }
 
-/** A rock is lost (escaped, into lava, onto the moon): it comes back as a meteor on free ground. */
+/** A rock is lost (escaped, into lava, onto the moon, a mine gone off): it comes back as a meteor on free ground. */
 function loseRock(state, W, rock) {
   rock.mode = 'incoming';
   rock.timer = C.METEOR_DELAY;
@@ -354,7 +442,14 @@ function loseRock(state, W, rock) {
   rock.v[0] = 0; rock.v[1] = 0; rock.v[2] = 0;
   rock.seq = 0;
   rock.buried = false;
+  rock.armed = false;
   emit(state, { type: 'meteorWarn', rock: rock.id, at: rock.mp.slice(), delay: C.METEOR_DELAY });
+}
+
+/** The ids in a player's hand: `id` taken out (if there). */
+function handRemove(pl, id) {
+  const i = pl.hand.indexOf(id);
+  if (i >= 0) pl.hand.splice(i, 1);
 }
 
 /** A player leaves play (out of lives, or gone until he respawns): still, rocks dropped around him. */
@@ -365,6 +460,8 @@ function takeOut(state, W, pl) {
   pl.vel[0] = 0; pl.vel[1] = 0; pl.vel[2] = 0;
   pl.digRock = -1; pl.digT = 0;
   pl.outAt = state.t;
+  if (pl.air) { pl.air = false; pl.gh = height(W, pl.u); }
+  resetMoves(pl);
   // Drop carried rocks around the body so the supply stays conserved.
   for (const rock of state.rocks) {
     if (rock.mode === 'held' && rock.holder === pl.seat) {
@@ -372,6 +469,7 @@ function takeOut(state, W, pl) {
     }
   }
   pl.carried = 0;
+  pl.hand.length = 0;
 }
 
 /** A player loses their last life: out until the next round. */
@@ -408,8 +506,8 @@ function respawnNodes(W) {
 
 /**
  * Where a player comes back: of the good ground (respawnNodes), the point farthest from every
- * other player in play, less a penalty for being under a flying rock or a meteor's target.
- * Deterministic (no random numbers): the same state gives the same point.
+ * other player in play, less a penalty for being under a flying rock, a meteor's target or next
+ * to a mine. Deterministic (no random numbers): the same state gives the same point.
  */
 function respawnPoint(state, W, pl) {
   const nodes = respawnNodes(W);
@@ -427,7 +525,7 @@ function respawnPoint(state, W, pl) {
     let penalty = 0;
     for (const rk of state.rocks) {
       let px, py, pz;
-      if (rk.mode === 'flying') { px = rk.p[0]; py = rk.p[1]; pz = rk.p[2]; } else if (rk.mode === 'incoming' && rk.mp) { px = rk.mp[0]; py = rk.mp[1]; pz = rk.mp[2]; } else continue;
+      if (rk.mode === 'flying' || rk.mode === 'mine') { px = rk.p[0]; py = rk.p[1]; pz = rk.p[2]; } else if (rk.mode === 'incoming' && rk.mp) { px = rk.mp[0]; py = rk.mp[1]; pz = rk.mp[2]; } else continue;
       const l = Math.sqrt(px * px + py * py + pz * pz) || 1;
       const d = R * Math.acos(Math.max(-1, Math.min(1, (x * px + y * py + z * pz) / l)));
       if (d < C.RESPAWN_ROCK_CLEAR) penalty += C.RESPAWN_ROCK_CLEAR - d;
@@ -444,24 +542,35 @@ function respawnPoint(state, W, pl) {
 function respawn(state, W, pl) {
   placePlayer(W, pl, respawnPoint(state, W, pl));
   stopWalk(pl);
+  resetMoves(pl);
   pl.moveDir = null; pl.aiming = false; pl.aimPower = 0; pl.pendingThrow = null;
   pl.alive = true; pl.respawnT = 0; pl.invuln = C.RESPAWN_INVULN; pl.outAt = -1;
   if (pl.bot) botRespawned(pl.bot, state.t);
   emit(state, { type: 'respawn', seat: pl.seat, at: pl.u.slice() });
 }
 
+// ---- What a player may do now ----------------------------------------------------------------------
+
+/** Not knocked back, not getting up from one. */
+const free = (state, pl) => !pl.knocked && state.t >= pl.stunUntil - 1e-9;
+/** Rooted after a catch that caught nothing. */
+const rooted = (state, pl) => state.t < pl.rootUntil - 1e-9;
+
 /**
- * Throws one held rock if the player has one and the cooldown has passed.
+ * Throws the first rock in hand if the player has one, may act, and the cooldown has passed.
  * Returns 'ok', 'wait' (cooldown: try again shortly) or 'no' (cannot throw).
  */
 function tryThrow(state, W, pl, dir, power, seq) {
-  if (pl.carried <= 0) return 'no';
+  if (pl.carried <= 0 || !free(state, pl) || rooted(state, pl)) return 'no';
   if (state.t - pl.lastThrowT < C.THROW_COOLDOWN) return 'wait';
   const w = tangentOf(pl.u, dir);
   if (len(w) <= 0.5) return 'no';
-  const speed = Math.max(W.minThrow, Math.min(W.maxThrow, power));
-  const rock = state.rocks.find((r) => r.mode === 'held' && r.holder === pl.seat);
+  let rock = pl.hand.length ? state.rocks[pl.hand[0]] : null;
+  if (!rock || rock.mode !== 'held' || rock.holder !== pl.seat) rock = state.rocks.find((r) => r.mode === 'held' && r.holder === pl.seat);
   if (!rock) return 'no';
+  handRemove(pl, rock.id);
+  const speed = throwSpeed(W, rock.kind, Math.max(W.minThrow, Math.min(W.maxThrow, power)));
+  // From the hand: HAND_HEIGHT above the feet (in the air too), along the ground at that point.
   const hr = W.radius + pl.gh + C.HAND_HEIGHT;
   rock.mode = 'flying';
   rock.holder = -1;
@@ -471,6 +580,7 @@ function tryThrow(state, W, pl, dir, power, seq) {
   rock.releaseT = state.t;
   rock.meteor = false;
   rock.buried = false;
+  rock.armed = false;
   rock.seq = seq;
   pl.carried--;
   pl.lastThrowT = state.t;
@@ -478,9 +588,56 @@ function tryThrow(state, W, pl, dir, power, seq) {
   pl.facing = w;
   pl.aiming = false;
   pl.aimPower = 0;
-  stopWalk(pl);
+  if (!pl.air) stopWalk(pl);
   emit(state, { type: 'thrown', seat: pl.seat, rock: rock.id, seq, speed });
   return 'ok';
+}
+
+/** A jump with `charge` (0..1) if the player stands and may act. Returns true if he jumped. */
+function tryJump(state, W, pl, charge) {
+  if (!free(state, pl) || rooted(state, pl) || !canJumpAt(pl, state.tick)) return false;
+  startJump(W, pl, charge);
+  emit(state, { type: 'jump', seat: pl.seat, at: pl.u.slice(), charge: Math.round(Math.max(0, Math.min(1, charge)) * 100) / 100 });
+  return true;
+}
+
+/**
+ * Opens a catch window that started at step `at` (the press, by the sender's estimate of the host's
+ * clock): at most C.CATCH_PAST in the past (an older start counts as that), a start up to
+ * C.CATCH_FUTURE ahead counts as now, one further ahead is refused; so is a window that would overlap
+ * the last, or one before the lockout of the last press is over. Returns true if opened.
+ */
+function tryCatch(state, pl, at) {
+  if (!free(state, pl)) return false;
+  const now = state.tick;
+  if (at > now + ticksFor(C.CATCH_FUTURE)) return false;
+  const start = Math.max(Math.min(at, now), now - ticksFor(C.CATCH_PAST));
+  const s = start * C.DT;
+  if (pl.catchOpen || s < pl.catchTo - 1e-9 || s < pl.catchReady - C.DT - 1e-9) return false;
+  pl.catchOpen = true; pl.catchGot = false;
+  pl.catchFrom = s; pl.catchTo = s + C.CATCH_WINDOW;
+  pl.catchReady = s + C.CATCH_LOCKOUT;
+  emit(state, { type: 'catchOpen', seat: pl.seat, from: start });
+  return true;
+}
+
+/** A catch window has closed: nothing caught roots the player (no walking, jumping or throwing). */
+function closeCatch(state, pl) {
+  pl.catchOpen = false;
+  if (pl.catchGot) return;
+  pl.rootUntil = pl.catchTo + C.CATCH_ROOT;
+  if (!pl.air) stopWalk(pl);
+  pl.aiming = false;
+  pl.pendingThrow = null;
+  emit(state, { type: 'catchMiss', seat: pl.seat });
+}
+
+/** Swaps the two rocks in hand (the other goes first). */
+function swapHand(pl) {
+  if (pl.hand.length < 2) return;
+  const a = pl.hand[0];
+  pl.hand[0] = pl.hand[1];
+  pl.hand[1] = a;
 }
 
 /** Applies one person's command (already checked by the protocol; checked again here). */
@@ -490,19 +647,22 @@ function applyCommand(state, W, cmd) {
   if (!pl || pl.kind !== 'human' || !pl.alive) return;
   switch (cmd.type) {
     case 'walk':
-      if (finite3(cmd.target)) {
+      // Not in the air, not knocked back or rooted.
+      if (finite3(cmd.target) && !pl.air && free(state, pl) && !rooted(state, pl)) {
         const tu = norm(cmd.target);
         if (len(tu) > 0.5) setWalkTarget(W, pl, tu);
       }
       break;
     case 'stop':
-      stopWalk(pl); pl.aiming = false;
+      if (!pl.air) stopWalk(pl);
+      pl.aiming = false;
       break;
     case 'aim':
-      if (finite3(cmd.dir)) {
+      if (finite3(cmd.dir) && free(state, pl)) {
         const f = tangentOf(pl.u, cmd.dir);
         if (len(f) > 0.5) pl.facing = f;
-        pl.aiming = true; stopWalk(pl);
+        pl.aiming = true;
+        if (!pl.air) stopWalk(pl);
       }
       break;
     case 'throw':
@@ -514,6 +674,15 @@ function applyCommand(state, W, cmd) {
         }
       }
       break;
+    case 'jump':
+      if (Number.isFinite(cmd.charge)) tryJump(state, W, pl, cmd.charge);
+      break;
+    case 'catch':
+      if (Number.isInteger(cmd.at)) tryCatch(state, pl, cmd.at);
+      break;
+    case 'swap':
+      swapHand(pl);
+      break;
     default:
       break;
   }
@@ -521,51 +690,70 @@ function applyCommand(state, W, cmd) {
 
 /** Applies a bot's input for this step (aiming is held for as long as the bot says so). */
 function applyBotInput(state, W, pl, inp) {
-  if (inp.target === null) stopWalk(pl);
-  else if (finite3(inp.target)) {
-    const tu = norm(inp.target);
-    if (len(tu) > 0.5) setWalkTarget(W, pl, tu);
+  const may = free(state, pl), moves = may && !rooted(state, pl);
+  if (moves && !pl.air) {
+    if (inp.target === null) stopWalk(pl);
+    else if (finite3(inp.target)) {
+      const tu = norm(inp.target);
+      if (len(tu) > 0.5) setWalkTarget(W, pl, tu);
+    }
   }
-  pl.aiming = !!inp.aiming;
-  pl.aimPower = pl.aiming && pl.bot && pl.bot.plan ? pl.bot.plan.speed : 0;
-  if (finite3(inp.face) && len(inp.face) > 1e-6) {
+  pl.aiming = may && !!inp.aiming;
+  pl.aimPower = pl.aiming && pl.bot && pl.bot.plan ? pl.bot.plan.power : 0;
+  if (finite3(inp.face) && len(inp.face) > 1e-6 && may) {
     const f = tangentOf(pl.u, inp.face);
     if (len(f) > 0.5) pl.facing = f;
   }
+  if (inp.swap) swapHand(pl);
+  if (inp.catchNow) tryCatch(state, pl, state.tick);
+  if (Number.isFinite(inp.jump)) tryJump(state, W, pl, inp.jump);
   if (finite3(inp.throwDir) && Number.isFinite(inp.throwSpeed)) tryThrow(state, W, pl, inp.throwDir, inp.throwSpeed, 0);
 }
+
+// ---- Hits ------------------------------------------------------------------------------------------------
 
 /** A seat's team (TEAM_NONE in free-for-all), for hitPoints. */
 const teamOfSeat = (state) => (s) => (state.players[s] ? state.players[s].team : TEAM_NONE);
 
-/** Last One Standing: a life lost, a short invulnerability, the rock dropped; out at no lives. */
-function hitLms(state, W, pl, rock) {
+/**
+ * The 'hit' event for a hit on `pl` from `src` = { owner, meteor, rock (id, or -1), at, cause
+ * ('' a rock, 'lava', 'mine'), kind, frag }.
+ */
+function hitEvent(state, pl, src, more) {
+  const ev = { type: 'hit', seat: pl.seat, by: src.owner, meteor: src.meteor, at: src.at, lives: Math.max(0, pl.lives), ...more };
+  if (src.rock >= 0) ev.rock = src.rock;
+  if (src.cause) ev.cause = src.cause;
+  if (src.kind) ev.kind = src.kind;
+  if (src.frag) ev.frag = true;
+  emit(state, ev);
+}
+
+/** Last One Standing: a life lost, a short invulnerability; out at no lives. */
+function hitLms(state, W, pl, src) {
   pl.lives--;
   pl.invuln = C.INVULN_TIME;
-  const owner = rock.owner;
+  const owner = src.owner;
   if (owner >= 0 && owner !== pl.seat && state.players[owner]) state.players[owner].hits++;
-  emit(state, { type: 'hit', seat: pl.seat, by: owner, rock: rock.id, meteor: rock.meteor, at: rock.p.slice(), lives: Math.max(0, pl.lives) });
-  dropRockAt(W, rock, rock.p);
+  hitEvent(state, pl, src, null);
   if (pl.lives <= 0) { pl.lives = 0; knockOut(state, W, pl); }
 }
 
-/** Respawn: the thrower scores (src/sim/modes.js POINTS), the rock drops, the player vanishes for a moment. */
-function hitRespawn(state, W, pl, rock) {
-  const owner = rock.owner;
+/** Respawn: the thrower scores (src/sim/modes.js POINTS), the player vanishes for a moment. */
+function hitRespawn(state, W, pl, src) {
+  const owner = src.owner;
   const thrower = owner >= 0 ? state.players[owner] : null;
   if (thrower) {
-    thrower.score += hitPoints(owner, pl.seat, rock.meteor, teamOfSeat(state));
+    thrower.score += hitPoints(owner, pl.seat, src.meteor, teamOfSeat(state));
     if (owner !== pl.seat) thrower.hits++;
     state.scoreVer++;
   }
-  emit(state, { type: 'hit', seat: pl.seat, by: owner, rock: rock.id, meteor: rock.meteor, at: rock.p.slice(), lives: pl.lives, score: thrower ? thrower.score : 0 });
-  dropRockAt(W, rock, rock.p);
+  hitEvent(state, pl, src, { score: thrower ? thrower.score : 0 });
   vanish(state, W, pl);
 }
 
 /**
  * What differs between the modes (src/sim/modes.js), one entry per mode id:
- *   hit(state, W, player, rock)   a rock has hit a player in play
+ *   hit(state, W, player, src)    a rock (or a mine, or lava) has hit a player in play
  *   checkEnd(state)               after each step of play: has the round or match ended?
  */
 const MODE_RULES = {
@@ -574,10 +762,196 @@ const MODE_RULES = {
 };
 const modeRules = (state) => MODE_RULES[modeOf(state.rules).id];
 
-/** A rock hits a player: the mode decides what that costs; a computer player remembers who threw it. */
-function hitPlayer(state, W, pl, rock) {
-  if (pl.bot && rock.owner >= 0 && rock.owner !== pl.seat) botWasHit(pl.bot, rock.owner, state.t);
-  modeRules(state).hit(state, W, pl, rock);
+/** A hit: the mode decides what it costs; a computer player remembers who threw it. */
+function hitPlayer(state, W, pl, src) {
+  if (pl.bot && src.owner >= 0 && src.owner !== pl.seat) botWasHit(pl.bot, src.owner, state.t);
+  modeRules(state).hit(state, W, pl, src);
+}
+
+/** A hit's description, made for each hit (they are rare). */
+const hitSrc = (owner, meteor, rock, at, cause = '', kind = 0, frag = false) => ({ owner, meteor, rock, at, cause, kind, frag });
+
+/**
+ * A heavy rock (its velocity vel at the impact) knocks the player back: a short hop along the
+ * rock's way and up, in the air from where he is (added to any speed he already had there); no
+ * acting until he lands plus C.KNOCK_STUN.
+ */
+function knockBack(state, W, pl, vel) {
+  const u = pl.u;
+  const d = vel[0] * u[0] + vel[1] * u[1] + vel[2] * u[2];
+  let fx = vel[0] - u[0] * d, fy = vel[1] - u[1] * d, fz = vel[2] - u[2] * d;
+  let fl = Math.sqrt(fx * fx + fy * fy + fz * fz);
+  if (fl < 1e-6) { fx = -pl.facing[0]; fy = -pl.facing[1]; fz = -pl.facing[2]; fl = 1; }
+  const k = C.KNOCK_FWD / fl;
+  let vx = fx * k + u[0] * C.KNOCK_UP, vy = fy * k + u[1] * C.KNOCK_UP, vz = fz * k + u[2] * C.KNOCK_UP;
+  if (pl.air) { vx += pl.fv[0]; vy += pl.fv[1]; vz += pl.fv[2]; }
+  launch(W, pl, vx, vy, vz);
+  pl.knocked = true;
+  pl.pendingThrow = null;
+  emit(state, { type: 'knock', seat: pl.seat, at: pl.u.slice() });
+}
+
+/**
+ * A flying rock (or a splitter's part) caught by `pl`: into his hand if he holds fewer than
+ * C.MAX_CARRY, else dropped at his feet; a part is simply gone. A heavy rock still knocks him back.
+ */
+function catchRock(state, W, pl, rock, isFrag) {
+  pl.catchGot = true;
+  pl.catchReady = Math.min(pl.catchReady, pl.catchFrom + C.CATCH_AGAIN);
+  const at = rock.p.slice();
+  const vel = rock.v.slice();
+  const owner = rock.owner, meteor = rock.meteor;
+  let drop = false;
+  if (isFrag) fragGone(state, W, rock);
+  else if (pl.carried < C.MAX_CARRY) {
+    rock.mode = 'held'; rock.holder = pl.seat; rock.meteor = false; rock.buried = false; rock.mp = null; rock.armed = false;
+    pl.carried++;
+    pl.hand.push(rock.id);
+  } else {
+    dropRockAt(W, rock, pl.u);
+    drop = true;
+  }
+  const ev = { type: 'caught', seat: pl.seat, rock: isFrag ? rock.parent : rock.id, by: owner, meteor, at };
+  if (drop) ev.drop = true;
+  if (isFrag) ev.frag = true;
+  emit(state, ev);
+  if (!isFrag && kindOf(rock.kind).knock) knockBack(state, W, pl, vel);
+}
+
+/**
+ * A flying rock (or part) at p checked against every player in play: caught by an open catch
+ * window, or a hit (then the rock lies where it hit; a part is gone). Returns true if it met someone.
+ */
+function meetPlayers(state, W, rock, isFrag) {
+  const players = state.players, p = rock.p, R = W.radius;
+  const kd = kindOf(rock.kind);
+  const hr = isFrag && kd.split ? kd.split.hitR : kd.hitR;
+  const hr2 = hr * hr;
+  for (let i = 0; i < players.length; i++) {
+    const pl = players[i];
+    if (!pl.alive) continue;
+    if (rock.owner === i && state.t - rock.releaseT < C.SELF_IMMUNE_TIME) continue;
+    const br = R + pl.gh + C.BODY_CENTRE_HEIGHT;
+    const dx = p[0] - pl.u[0] * br, dy = p[1] - pl.u[1] * br, dz = p[2] - pl.u[2] * br;
+    if (dx * dx + dy * dy + dz * dz >= hr2) continue;
+    if (pl.catchOpen && state.t >= pl.catchFrom - 1e-9) { catchRock(state, W, pl, rock, isFrag); return true; }
+    if (pl.invuln > 0) continue;
+    const vel = kd.knock ? rock.v.slice() : null;
+    hitPlayer(state, W, pl, hitSrc(rock.owner, rock.meteor, isFrag ? rock.parent : rock.id, p.slice(), '', rock.kind, isFrag));
+    if (isFrag) fragGone(state, W, rock);
+    else dropRockAt(W, rock, p);
+    // A heavy rock knocks a player still standing back (in Respawn the hit takes him out anyway).
+    if (vel && pl.alive) knockBack(state, W, pl, vel);
+    return true;
+  }
+  return false;
+}
+
+// ---- What each kind of rock does (src/sim/rocks.js holds the numbers) --------------------------------
+
+/** A splitter in flight long enough: three parts fanning out from where it is; the rock itself waits. */
+function splitRock(state, W, rock, sp) {
+  const p = rock.p, v = rock.v;
+  const r = Math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) || 1;
+  const ux = p[0] / r, uy = p[1] / r, uz = p[2] / r;
+  // Turned about the local up (Rodrigues): the speed is kept.
+  const cx = uy * v[2] - uz * v[1], cy = uz * v[0] - ux * v[2], cz = ux * v[1] - uy * v[0];
+  const d = ux * v[0] + uy * v[1] + uz * v[2];
+  for (let j = 0; j < sp.parts; j++) {
+    const f = state.frags[rock.frag0 + j];
+    if (!f) continue;
+    const a = (j - (sp.parts - 1) / 2) * sp.fan, c = Math.cos(a), s = Math.sin(a);
+    f.mode = 'flying';
+    f.p[0] = p[0]; f.p[1] = p[1]; f.p[2] = p[2];
+    f.v[0] = v[0] * c + cx * s + ux * d * (1 - c);
+    f.v[1] = v[1] * c + cy * s + uy * d * (1 - c);
+    f.v[2] = v[2] * c + cz * s + uz * d * (1 - c);
+    f.owner = rock.owner; f.seq = rock.seq; f.releaseT = rock.releaseT;
+  }
+  rock.mode = 'split';
+  emit(state, { type: 'split', rock: rock.id, at: p.slice() });
+}
+
+/** A splitter's part is gone; when the last of them is, the splitter comes back as a meteor. */
+function fragGone(state, W, f) {
+  f.mode = 'none';
+  const rock = state.rocks[f.parent];
+  if (!rock || rock.mode !== 'split') return;
+  const n = kindOf(rock.kind).split.parts;
+  for (let j = 0; j < n; j++) if (state.frags[rock.frag0 + j].mode !== 'none') return;
+  loseRock(state, W, rock);
+}
+
+/** A mine goes off: everyone within its reach (feet) is hit by its thrower's mine; it comes back as a meteor. */
+function blast(state, W, rock, m) {
+  const at = rock.p.slice();
+  emit(state, { type: 'blast', rock: rock.id, at, by: rock.owner });
+  const R = W.radius, r2 = m.reach * m.reach;
+  for (const pl of state.players) {
+    if (!pl.alive || pl.invuln > 0) continue;
+    const fr = R + pl.gh;
+    const dx = pl.u[0] * fr - at[0], dy = pl.u[1] * fr - at[1], dz = pl.u[2] * fr - at[2];
+    if (dx * dx + dy * dy + dz * dz <= r2) hitPlayer(state, W, pl, hitSrc(rock.owner, false, rock.id, at, 'mine', rock.kind));
+  }
+  loseRock(state, W, rock);
+}
+
+/** A mine on the ground: arms, waits for someone to come near (in play), and is gone after its time. */
+function mineStep(state, W, rock, play) {
+  const m = kindOf(rock.kind).mine;
+  if (!m) { rock.mode = 'ground'; return; }
+  rock.timer += C.DT;
+  if (!rock.armed) {
+    if (rock.timer < m.arm - 1e-9) return;
+    rock.armed = true;
+    emit(state, { type: 'mineArm', rock: rock.id, at: rock.p.slice() });
+  }
+  if (rock.timer >= m.arm + m.life - 1e-9) { loseRock(state, W, rock); return; }
+  if (!play) return;
+  const R = W.radius, r2 = m.reach * m.reach, p = rock.p;
+  for (const pl of state.players) {
+    if (!pl.alive) continue;
+    const fr = R + pl.gh;
+    const dx = pl.u[0] * fr - p[0], dy = pl.u[1] * fr - p[1], dz = pl.u[2] * fr - p[2];
+    if (dx * dx + dy * dy + dz * dz <= r2) { blast(state, W, rock, m); return; }
+  }
+}
+
+/**
+ * What a kind does in flight and on landing, one entry per behaviour (a kind's record in
+ * src/sim/rocks.js says which it has):
+ *   inFlight(state, W, rock, kd)   after each step of flight: true if the rock is no longer flying
+ *   landed(state, W, rock, kd)     it has just come down on the ground (thrown, not a meteor)
+ */
+const KIND_RULES = {
+  split: {
+    inFlight(state, W, rock, kd) {
+      if (rock.meteor || rock.owner < 0 || state.t + C.DT - rock.releaseT < kd.split.after - 1e-9) return false;
+      splitRock(state, W, rock, kd.split);
+      return true;
+    },
+  },
+  mine: {
+    landed(state, W, rock) { rock.mode = 'mine'; rock.timer = 0; rock.armed = false; rock.buried = false; },
+  },
+};
+/** Each kind's behaviours from KIND_RULES, by kind id (built once: the kind records are frozen data). */
+const BEHAVIOURS = ROCK_KINDS.map((kd) => ({
+  inFlight: kd.split ? KIND_RULES.split.inFlight : null,
+  landed: kd.mine ? KIND_RULES.mine.landed : null,
+}));
+const rulesOf = (kd) => BEHAVIOURS[kd.id] || BEHAVIOURS[0];
+
+/** A player's feet have met the ground: the end of a knock-back, and lava's price. */
+function landedPlayer(state, W, pl, code) {
+  if (pl.knocked) { pl.knocked = false; pl.stunUntil = state.t + C.DT + C.KNOCK_STUN; }
+  emit(state, { type: 'jumpLand', seat: pl.seat, at: pl.u.slice() });
+  // Lava: a life (in Respawn a hit on himself), unless he cannot be hurt just now; he already stands
+  // on the nearest free ground (src/sim/walk.js).
+  if (code === AIR.LAVA && pl.invuln <= 0) {
+    const r = W.radius + pl.gh;
+    hitPlayer(state, W, pl, hitSrc(pl.seat, false, -1, [pl.u[0] * r, pl.u[1] * r, pl.u[2] * r], 'lava'));
+  }
 }
 
 /** What step() returns when nothing happened (shared, so a quiet step makes no new list). */
@@ -614,23 +988,43 @@ function stepInner(state, commands) {
       if (pl.bot.plannedAt === state.t) tokens--;
       applyBotInput(state, W, pl, inp);
     }
-    for (let i = 0; i < players.length; i++) {
-      const pl = players[i];
-      if (!pl.alive) {
-        // Respawn: a hit player comes back when his time is up.
-        if (pl.respawnT > 0) {
-          pl.respawnT = Math.max(0, pl.respawnT - dt);
-          if (pl.respawnT <= 1e-9) respawn(state, W, pl);
-        }
-        continue;
+  }
+  // Players move in play; in the pause after a round, one in the air still comes down.
+  for (let i = 0; i < players.length; i++) {
+    const pl = players[i];
+    if (!play && !pl.air) continue;
+    if (!pl.alive) {
+      // Respawn: a hit player comes back when his time is up.
+      if (play && pl.respawnT > 0) {
+        pl.respawnT = Math.max(0, pl.respawnT - dt);
+        if (pl.respawnT <= 1e-9) respawn(state, W, pl);
       }
-      const q = pl.pendingThrow;
-      if (q) {
-        if (state.t > q.until || pl.carried <= 0 || pl.kind !== 'human') pl.pendingThrow = null;
-        else if (tryThrow(state, W, pl, q.dir, q.power, q.seq) !== 'wait') pl.pendingThrow = null;
-      }
-      walkStep(W, pl, dt, state.tick);
-      if (pl.invuln > 0) pl.invuln = Math.max(0, pl.invuln - dt);
+      continue;
+    }
+    if (pl.catchOpen && state.t >= pl.catchTo - 1e-9) closeCatch(state, pl);
+    const q = pl.pendingThrow;
+    if (q) {
+      if (state.t > q.until || pl.carried <= 0 || pl.kind !== 'human') pl.pendingThrow = null;
+      else if (tryThrow(state, W, pl, q.dir, q.power, q.seq) !== 'wait') pl.pendingThrow = null;
+    }
+    const code = walkStep(W, pl, dt, state.tick);
+    if (code >= AIR.LANDED) landedPlayer(state, W, pl, play ? code : AIR.LANDED);
+    if (pl.invuln > 0) pl.invuln = Math.max(0, pl.invuln - dt);
+  }
+
+  // A splitter's parts (before the rocks, so parts made this step first move on the next, as the
+  // aiming preview has them).
+  const frags = state.frags;
+  for (let k = 0; k < frags.length; k++) {
+    const f = frags[k];
+    if (f.mode !== 'flying') continue;
+    rockStep(f.p, f.v, dt, W, state.t);
+    if (!finite3(f.p) || !finite3(f.v)) { fragGone(state, W, f); continue; }
+    if (play && meetPlayers(state, W, f, true)) continue;
+    const c = rockContact(W, f.p, state.t + dt);
+    if (c !== CONTACT.NONE) {
+      if (c === CONTACT.GROUND) emit(state, { type: 'landed', rock: f.parent, at: f.p.slice(), frag: true });
+      fragGone(state, W, f);
     }
   }
 
@@ -642,29 +1036,20 @@ function stepInner(state, commands) {
       const p = rock.p;
       if (!finite3(p) || !finite3(rock.v)) { setGroundRock(W, rock, randomGround(state, W)); continue; }
       // Hits (before landing, so a rock skimming into someone's feet still counts).
-      if (play) {
-        let hit = false;
-        for (let i = 0; i < players.length && !hit; i++) {
-          const pl = players[i];
-          if (!pl.alive || pl.invuln > 0) continue;
-          if (rock.owner === i && state.t - rock.releaseT < C.SELF_IMMUNE_TIME) continue;
-          const br = R + pl.gh + C.BODY_CENTRE_HEIGHT;
-          const dx = p[0] - pl.u[0] * br, dy = p[1] - pl.u[1] * br, dz = p[2] - pl.u[2] * br;
-          if (dx * dx + dy * dy + dz * dz < C.HIT_RADIUS * C.HIT_RADIUS) {
-            hitPlayer(state, W, pl, rock);
-            hit = true;
-          }
-        }
-        if (hit) continue;
-      }
+      if (play && meetPlayers(state, W, rock, false)) continue;
+      const kd = kindOf(rock.kind), kr = rulesOf(kd);
+      if (kr.inFlight && kr.inFlight(state, W, rock, kd)) continue;
       const c = rockContact(W, p, state.t + dt);
       if (c === CONTACT.GROUND) {
-        const meteor = rock.meteor;
+        const meteor = rock.meteor, thrown = !meteor && rock.owner >= 0;
         dropRockAt(W, rock, p);
+        if (thrown && kr.landed) kr.landed(state, W, rock, kd);
         emit(state, { type: meteor ? 'meteorLand' : 'landed', rock: rock.id, at: rock.p.slice() });
       } else if (c !== CONTACT.NONE) {
         loseRock(state, W, rock);
       }
+    } else if (rock.mode === 'mine') {
+      mineStep(state, W, rock, play);
     } else if (rock.mode === 'incoming') {
       rock.timer -= dt;
       if (rock.timer <= 0) {
@@ -687,7 +1072,7 @@ function stepInner(state, commands) {
   }
 
   // Pickups: walk within reach of a rock to take it; a half-buried one (on dust) takes DIG_TIME
-  // of standing in reach.
+  // of standing in reach. (Feet in the air are out of reach; a landed mine is not a rock to take.)
   if (play) {
     const pr2 = C.PICKUP_RADIUS * C.PICKUP_RADIUS;
     for (let i = 0; i < players.length; i++) {
@@ -714,6 +1099,7 @@ function stepInner(state, commands) {
         rock.mp = null;
         rock.buried = false;
         pl.carried++;
+        pl.hand.push(rock.id);
         emit(state, { type: 'pickup', seat: i, rock: rock.id });
       }
       if (!dug) { pl.digRock = -1; pl.digT = 0; }
@@ -739,6 +1125,15 @@ function sidesPresent(state) {
 }
 /** Every seat on any of the given sides. */
 const seatsOfSides = (state, sides) => state.players.filter((p) => sides.includes(sideOf(state, p))).map((p) => p.seat);
+
+/** A round or match is over: nobody walks, aims or waits to throw; catch windows close quietly. */
+function stopEveryone(state) {
+  for (const pl of state.players) {
+    if (!pl.air) stopWalk(pl);
+    pl.moveDir = null; pl.aiming = false; pl.aimPower = 0; pl.pendingThrow = null;
+    pl.catchOpen = false; pl.rootUntil = 0;
+  }
+}
 
 /**
  * Last One Standing: ends the round if one side (a player, or a team) or nobody is left, or time
@@ -786,7 +1181,7 @@ function checkRoundEnd(state) {
   state.winners = winners;
   for (const s of winners) players[s].wins++;
   placePlayers(state);
-  for (const pl of players) { stopWalk(pl); pl.moveDir = null; pl.aiming = false; pl.aimPower = 0; pl.pendingThrow = null; }
+  stopEveryone(state);
   // The match is won by the one side at the top with enough round wins (a team's wins are its
   // members', who all win together). Several tied at the top with enough wins play another round.
   const winsOf = (k) => players.reduce((a, p) => Math.max(a, sideOf(state, p) === k ? p.wins : -1), -1);
@@ -872,7 +1267,7 @@ function checkMatchEndRespawn(state) {
   state.winners = seatsOfSides(state, leaders);
   state.matchWinners = state.winners.slice();
   placeByScore(state);
-  for (const pl of state.players) { stopWalk(pl); pl.moveDir = null; pl.aiming = false; pl.aimPower = 0; pl.pendingThrow = null; }
+  stopEveryone(state);
   state.phase = 'matchEnd';
   state.phaseEndTick = -1;
   emit(state, { type: 'phase', phase: 'matchEnd', round: state.round, winners: state.winners.slice(),
@@ -911,15 +1306,23 @@ export function setSeatKind(state, seat, kind) {
     pl.bot.nextThink = state.t;
   } else {
     pl.bot = null;
-    stopWalk(pl);
+    if (!pl.air) stopWalk(pl);
   }
   return true;
 }
 
-/** Rocks by mode, for tests. */
+/**
+ * Rocks by mode, for tests. A mine lying where it landed counts as on the ground (and in `mine`);
+ * a splitter whose parts are flying counts as flying (and in `split`), so ground + held + flying +
+ * incoming is always the whole supply.
+ */
 export function countRocks(state) {
-  const c = { ground: 0, held: 0, flying: 0, incoming: 0, total: state.rocks.length };
-  for (const r of state.rocks) c[r.mode]++;
+  const c = { ground: 0, held: 0, flying: 0, incoming: 0, mine: 0, split: 0, total: state.rocks.length };
+  for (const r of state.rocks) {
+    c[r.mode]++;
+    if (r.mode === 'mine') c.ground++;
+    else if (r.mode === 'split') c.flying++;
+  }
   return c;
 }
 
@@ -927,8 +1330,10 @@ export function countRocks(state) {
 export function hasNaN(state) {
   for (const pl of state.players) {
     if (!finite3(pl.u) || !finite3(pl.facing) || !Number.isFinite(pl.invuln) || (pl.vel && !finite3(pl.vel)) || !Number.isFinite(pl.gh)) return true;
+    if (pl.air && (!finite3(pl.fp) || !finite3(pl.fv))) return true;
   }
   for (const r of state.rocks) if (!finite3(r.p) || !finite3(r.v)) return true;
+  if (state.frags) for (const f of state.frags) if (f.mode === 'flying' && (!finite3(f.p) || !finite3(f.v))) return true;
   return !Number.isFinite(state.t);
 }
 
@@ -939,4 +1344,3 @@ export function hashState(state) {
   for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
   return h >>> 0;
 }
-

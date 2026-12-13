@@ -2,8 +2,12 @@
 // match on cinder in two teams with two computer players. It checks, from each page's
 // window.__moonshot, that both pages agree on the world (a hash of its heights at 200
 // directions, each page building it from what it was told), the mode, the teams and the scores at
-// three moments, and that the match ends for both with the same table. Prints PASS or FAIL per
-// step and exits non-zero on a failure.
+// three moments, and that the match ends for both with the same table. Then (0.0.07), back in the
+// lobby, a short second match of the two alone with special rocks: the guest jumps, catches a rock
+// the host throws at him (each page scripts its own part from what it sees: the host aims at the
+// guest as drawn on its screen; the guest presses Catch when, on his screen, the rock is about to
+// reach him), and walks onto an armed mine; both pages must report the same jumps, catch and blast.
+// Prints PASS or FAIL per step and exits non-zero on a failure.
 //
 // Usage: node tools/match.mjs [--base=http://localhost:5173/] [--online]
 //   Without --base it starts tools/serve.mjs on a spare port bound to this computer and stops it.
@@ -86,6 +90,7 @@ async function main() {
     step('the match ends for both with the same table', JSON.stringify(th) === JSON.stringify(tg) && th.winners.length > 0, `host ${JSON.stringify(th)}, guest ${JSON.stringify(tg)}`);
     const shown = await guest.eval('!document.querySelector("#match-end").classList.contains("hidden") && document.querySelectorAll("#match-end .sb-row").length');
     step('the guest\'s end panel shows the table', shown >= 4, `${shown} rows`);
+    await moves(host, guest, step);
     const errs = [...host.errors, ...guest.errors, ...(await host.eval('__moonshot.errors')), ...(await guest.eval('__moonshot.errors'))];
     step('no page errors', errs.length === 0, errs.slice(0, 3).join(' | '));
   } catch (e) {
@@ -97,6 +102,73 @@ async function main() {
   const failed = results.filter((ok) => !ok).length;
   console.log(failed ? `${failed} step(s) FAILED` : 'ALL PASSED');
   process.exit(failed ? 1 : 0);
+}
+
+/** In a page: the outcomes of moves its client heard of (the host's events), kept in window.__moves. */
+const RECORD = `(() => { window.__moves = []; __moonshot.client.on('fx', (evs) => { for (const e of evs) if (['jump', 'jumpLand', 'caught', 'catchOpen', 'catchMiss', 'blast'].includes(e.type) || (e.type === 'hit' && e.cause)) window.__moves.push([e.type, e.tick, e.seat === undefined ? -1 : e.seat, e.cause || '']); }); return true; })()`;
+
+/** The guest jumps, catches the host's throw and steps on a mine; both pages agree on what happened. */
+async function moves(host, guest, step) {
+  await host.waitFor('__moonshot.screen === "lobby"', 20000, 300);
+  await guest.waitFor('__moonshot.screen === "lobby"', 20000, 300);
+  await host.eval('__moonshot.client.setCfg({ world: "standard", worldSeed: 5, mode: "lms", teams: false, seats: 2, botsFill: false, specialRocks: true, roundTime: 240 })');
+  await sleep(500);
+  await host.eval('(() => { const h = __moonshot.host; h.rules = { ...h.rules, lives: 9 }; return true; })()');
+  await guest.waitFor('__moonshot.client.lobby.seats[__moonshot.client.seat].ready === true', 8000);
+  await host.eval('__moonshot.client.start()');
+  await guest.waitFor('__moonshot.screen === "game" && __moonshot.view.ready && __moonshot.view.phase === "play"', 15000);
+  await host.waitFor('__moonshot.view.phase === "play"', 5000);
+  await host.eval(RECORD); await guest.eval(RECORD);
+  const G = await guest.eval('__moonshot.client.seat'), H = await host.eval('__moonshot.client.seat');
+  // Set up (on the host, whose game it is): the guest 6 units from the host, still; the host holds a plain rock.
+  await host.eval(`(async () => { const sim = await import('./src/sim/index.js'); const st = __moonshot.host.state, W = sim.getWorld(st.rules.world, st.rules.worldSeed);
+    const h = st.players[${H}], g = st.players[${G}];
+    let u = sim.slide(h.u, sim.anyPerp(h.u), 6 / W.radius)[0]; u = sim.freePoint(W, u, 0.5);
+    g.u = u; g.gh = sim.height(W, u); g.target = null; g.path = null; g.vel = [0, 0, 0];
+    for (const r of st.rocks) if (r.mode === 'held' && r.holder === ${H}) { r.mode = 'ground'; r.holder = -1; }
+    h.carried = 0; h.hand = [];
+    const rk = st.rocks.find((r) => r.mode === 'ground' && r.kind === 0); rk.mode = 'held'; rk.holder = ${H}; h.carried = 1; h.hand = [rk.id];
+    return true; })()`);
+  await sleep(1500);
+  // 1. The guest jumps.
+  await guest.waitFor('__moonshot.client.canJump()', 5000);
+  await guest.eval('__moonshot.client.jump(0)');
+  await sleep(2500);
+  // 2. The host throws at the guest as its screen shows him; the guest catches it by his screen.
+  await guest.eval(`(() => { window.__caught = false; const c = __moonshot.client; const t0 = performance.now();
+    const look = () => { const v = c.view, me = v.players[c.seat]; if (window.__caught || performance.now() - t0 > 8000) return;
+      for (const r of v.rocks) { if (r.mode !== 'flying' || r.owner !== ${H} || r.prov) continue;
+        const R = __moonshot.render.world.radius, bc = me.u.map((x) => x * (R + 0.7 + (me.alt || 0)));
+        const d = Math.hypot(r.p[0] - bc[0], r.p[1] - bc[1], r.p[2] - bc[2]), sp = Math.hypot(r.v[0], r.v[1], r.v[2]) || 1;
+        if ((d - 0.75) / sp <= 0.12 && c.catchPress()) { window.__caught = true; return; } }
+      requestAnimationFrame(look); setTimeout(look, 8); };
+    look(); return true; })()`);
+  const aimed = await host.eval(`(async () => { const sim = await import('./src/sim/index.js'); const c = __moonshot.client, v = c.view, W = sim.getWorld(c.rules.world, c.rules.worldSeed);
+    const me = v.players[c.seat], g = v.players[${G}];
+    const dir = sim.tangentToward(me.u, g.u), gc = g.u.map((x) => x * (W.radius + sim.height(W, g.u) + 0.7));
+    let best = null, bd = 1e9;
+    for (let k = 0; k < 60; k++) { const sp = 3 + k * 0.08; const ls = sim.launchState(W, me.u, dir, sp); let m = 1e9;
+      sim.predictPath(W, ls.p, ls.v, { duration: 3, t0: v.time, onStep: (p) => { m = Math.min(m, Math.hypot(p[0] - gc[0], p[1] - gc[1], p[2] - gc[2])); return false; } });
+      if (m < bd) { bd = m; best = sp; } }
+    c.throwRock(dir, best); return { best, bd }; })()`);
+  await sleep(3500);
+  // 3. An armed mine (the host's) two units ahead of the guest; he walks onto it.
+  await host.eval(`(async () => { const sim = await import('./src/sim/index.js'); const st = __moonshot.host.state, W = sim.getWorld(st.rules.world, st.rules.worldSeed);
+    const g = st.players[${G}]; g.invuln = 0;
+    const m = st.rocks.find((r) => r.kind === sim.KIND.MINE && r.mode === 'ground') || st.rocks.find((r) => r.mode === 'ground');
+    m.kind = sim.KIND.MINE; const u = sim.freePoint(W, sim.slide(g.u, g.facing, 3 / W.radius)[0], 0.3); const r = W.radius + sim.height(W, u);
+    m.mode = 'mine'; m.p = u.map((x) => x * r); m.owner = ${H}; m.timer = 2; m.armed = true; window.__mineAt = u; return true; })()`);
+  await sleep(400);
+  const mu = await host.eval('JSON.stringify(window.__mineAt)');
+  await guest.eval(`__moonshot.client.walk(${mu})`);
+  await sleep(3000);
+  const hm = JSON.parse(await host.eval('JSON.stringify(window.__moves)')), gm = JSON.parse(await guest.eval('JSON.stringify(window.__moves)'));
+  const key = (l) => JSON.stringify(l.filter((e) => e[1] > 0).map((e) => e.join(':')).sort());
+  const has = (l, type, seat, cause = '') => l.some((e) => e[0] === type && e[2] === seat && e[3] === cause);
+  step('moves: the guest jumped (both pages saw the jump and the landing)', has(hm, 'jump', G) && has(gm, 'jump', G) && has(hm, 'jumpLand', G) && has(gm, 'jumpLand', G));
+  step(`moves: the guest caught the host's throw (power ${aimed.best.toFixed(2)}, passing ${aimed.bd.toFixed(2)} from him as the host saw him)`, has(hm, 'caught', G) && has(gm, 'caught', G));
+  step('moves: the guest stepped on the host\'s mine (both saw the blast and the hit)', has(hm, 'blast', -1) && has(gm, 'blast', -1) && has(hm, 'hit', G, 'mine') && has(gm, 'hit', G, 'mine'));
+  step('moves: both pages agree on every outcome', key(hm) === key(gm), `host ${key(hm)} / guest ${key(gm)}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

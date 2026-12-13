@@ -3,6 +3,8 @@
 // rocks on the ground, meteor targets, flying rocks with short tails, players, the aim path's
 // ground track and blinking warnings for rocks predicted to come close. The world's ground shows
 // faintly underneath: blocked ground (lava, cover) and high ground, and the moon's direction.
+// Special rocks on the ground (0.0.07) have small shapes of their own (heavy: an amber square;
+// splitter: a teal triangle; mine: a ring), and an armed mine blinks for everyone.
 import { SEAT_CSS, OUTCOME_CSS, VIEW } from '../render/render.js';
 import { worldOf, icosphere, height, zoneAt, blockedAt, ZONE, moonAt } from '../sim/index.js';
 
@@ -129,12 +131,27 @@ export function createRadar(canvas) {
       ctx.beginPath(); ctx.arc(rp.x, rp.y, 1.6, 0, Math.PI * 2); ctx.fill();
     }
 
-    // Pickups.
+    // Pickups: plain rocks a small square; the special kinds their own shapes.
     ctx.fillStyle = 'rgba(154,166,192,0.75)';
     for (const r of view.rocks) {
-      if (r.mode !== 'ground') continue;
+      if (r.mode !== 'ground' || r.kind) continue;
       xy(r.p[0], r.p[1], r.p[2]);
       ctx.fillRect(rp.x - 1.5, rp.y - 1.5, 3, 3);
+    }
+    for (const r of view.rocks) {
+      if (!(r.mode === 'ground' && r.kind) && r.mode !== 'mine') continue;
+      xy(r.p[0], r.p[1], r.p[2]);
+      if (r.mode === 'mine') {
+        // A mine where it landed: a ring while it arms; armed, a blinking red dot.
+        if (r.armed) { if (blinkOn) { ctx.fillStyle = '#FF5A5F'; ctx.beginPath(); ctx.arc(rp.x, rp.y, 3.2, 0, Math.PI * 2); ctx.fill(); } }
+        else { ctx.strokeStyle = 'rgba(255,90,95,0.7)'; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(rp.x, rp.y, 2.8, 0, Math.PI * 2); ctx.stroke(); }
+      } else if (r.kind === 1) {
+        ctx.fillStyle = '#FFBF3C'; ctx.fillRect(rp.x - 2.2, rp.y - 2.2, 4.4, 4.4);
+      } else if (r.kind === 2) {
+        ctx.fillStyle = '#2EC4B6'; ctx.beginPath(); ctx.moveTo(rp.x, rp.y - 3); ctx.lineTo(rp.x + 2.8, rp.y + 2); ctx.lineTo(rp.x - 2.8, rp.y + 2); ctx.closePath(); ctx.fill();
+      } else {
+        ctx.strokeStyle = '#C9D1E0'; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(rp.x, rp.y, 2.6, 0, Math.PI * 2); ctx.stroke();
+      }
     }
     // Meteor targets.
     ctx.strokeStyle = '#FF7A3C';

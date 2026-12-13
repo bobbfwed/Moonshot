@@ -54,6 +54,25 @@ export const C = Object.freeze({
   RESPAWN_INVULN: 2,        // ...and s he cannot be hit after coming back
   RESPAWN_FAR: 5,           // ...at a spot at least this far (units) from every other player, when there is one
   RESPAWN_ROCK_CLEAR: 4,    // ...and preferably this far from where any flying rock is over the ground
+  // Jump (0.0.07): a real ballistic hop under the planet's gravity (the moon does not pull players).
+  JUMP_APEX: 1.75,          // a standing hop's feet rise this high above the ground, on every world
+  JUMP_CHARGE_TIME: 0.7,    // s of holding the button for a full charge
+  JUMP_CHARGE_SPEED: 4,     // forward speed (u/s) a full charge adds to the walking velocity
+  JUMP_MAX_RING: 0.85,      // a jump's whole speed stays below this share of the world's ring speed
+  JUMP_COOLDOWN: 0.35,      // s after landing before the next jump
+  JUMP_LAND_CLEAR: 0.25,    // a jumper landing on cover slides to free ground this far from its edge
+  // Catch (0.0.07): a short window in which a rock that would hit you goes into your hand instead.
+  CATCH_WINDOW: 0.25,       // s the window stays open
+  CATCH_ROOT: 0.8,          // s rooted (no walking, jumping or throwing) after a window that caught nothing
+  CATCH_LOCKOUT: 1.2,       // s from a press before the next one, after a miss...
+  CATCH_AGAIN: 0.4,         // ...and after a catch
+  CATCH_PAST: 0.15,         // the host accepts a window that started this long ago (a slow link's press)
+  CATCH_FUTURE: 0.05,       // a start this far ahead (a client's clock estimate) is taken as now; further is refused
+  // Heavy rocks' knock-back: a short hop away from the impact; no acting until landing plus a moment.
+  KNOCK_FWD: 3,             // u/s along the rock's way
+  KNOCK_UP: 2.5,            // u/s upward
+  KNOCK_STUN: 0.3,          // s after landing before the player can act again
+  SPECIAL_SPAWN_CLEAR: 5,   // at a round's start no special rock lies this close to a spawn (units)
 });
 
 /** Teams: -1 for free-for-all, else 0 (team A, the ring) or 1 (team B, the diamond). */
@@ -79,6 +98,7 @@ export const DEFAULT_RULES = Object.freeze({
   teams: false,      // two teams (each seat's team comes with the seats) or free-for-all
   matchTime: 300,    // Respawn: s in the match's one period
   scoreTarget: 15,   // Respawn: the score that wins at once; 0 for none
+  specialRocks: true, // some rocks are heavy, splitters or mines (src/sim/rocks.js); off: all plain
 });
 
 /** Allowed range of each numeric rule, [lowest, highest]. Out-of-range values are clamped. */
