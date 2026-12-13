@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Moonshot's icon: a dark world, a thin orbit ring around it, one rock on the ring. -->
+  <defs>
+    <radialGradient id="w" cx="0.38" cy="0.34" r="0.75">
+      <stop offset="0" stop-color="#26304A"/>
+      <stop offset="1" stop-color="#121829"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="#0B1020"/>
+  <g transform="rotate(-20 256 256)">
+    <ellipse cx="256" cy="256" rx="210" ry="78" fill="none" stroke="#F4F1EA" stroke-opacity="0.55" stroke-width="7"/>
+    <circle cx="256" cy="256" r="132" fill="url(#w)" stroke="#9AA6C0" stroke-opacity="0.35" stroke-width="3"/>
+    <path d="M46 256A210 78 0 0 0 466 256" fill="none" stroke="#F4F1EA" stroke-width="7" stroke-linecap="round"/>
+    <path d="M446.3 289A210 78 0 0 1 385.3 317.5" fill="none" stroke="#FF5A5F" stroke-opacity="0.55" stroke-width="9" stroke-linecap="round"/>
+    <circle cx="376.5" cy="319.9" r="21" fill="#FF5A5F"/>
+  </g>
+</svg>

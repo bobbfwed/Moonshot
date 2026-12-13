@@ -10,6 +10,7 @@ import { h, setText, setClass } from './dom.js';
 import { PALETTE_CSS } from '../render/render.js';
 import { C } from '../sim/index.js';
 import { CFG_CHOICES } from '../net/protocol.js';
+import { SETTINGS_ICONS } from './settings.js';
 
 const ICONS = {
   copy: '<svg viewBox="0 0 24 24" class="ico"><rect x="8" y="8" width="11" height="12" rx="2"></rect><path d="M5 16V5a1 1 0 0 1 1-1h9"></path></svg>',
@@ -30,7 +31,7 @@ const fmtTime = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}
  * @param {HTMLElement} root
  * @param {Object} o
  * @param {string} o.code        the room code
- * @param {Object} o.on          { leave, copy, share, ready(on), color(c), cfg(obj), seat(i, kind), kick(i), start() }
+ * @param {Object} o.on          { leave, copy, share, ready(on), color(c), cfg(obj), seat(i, kind), kick(i), start(), settings() }
  * @returns {{ el, chatSlot, update(lobby, you, owner) }}
  */
 export function createLobby(root, { code, on }) {
@@ -43,6 +44,7 @@ export function createLobby(root, { code, on }) {
     h('div', { class: 'room-btns' },
       btn('wide', 'Copy the invite link', ICONS.copy, () => on.copy(), 'Copy link'),
       btn('wide', 'Share the invite link', ICONS.share, () => on.share(), 'Share')),
+    btn('lobby-gear', 'Settings', SETTINGS_ICONS.gear, () => { if (on.settings) on.settings(); }),
     btn('leave', 'Leave the room', ICONS.leave, () => on.leave(), 'Leave'));
 
   // ---- Seats --------------------------------------------------------------------------------------
@@ -51,7 +53,7 @@ export function createLobby(root, { code, on }) {
 
   // ---- Your colour ---------------------------------------------------------------------------------
   const swatches = PALETTE_CSS.map((css, c) => {
-    const b = h('button', { type: 'button', class: 'swatch', title: 'colour', 'aria-label': `colour ${c + 1}`, onclick: () => on.color(c) });
+    const b = h('button', { type: 'button', class: 'swatch', title: 'colour', 'aria-label': `colour ${c + 1}`, 'data-sound': 'toggle', onclick: () => on.color(c) });
     b.style.setProperty('--c', css);
     return b;
   });
@@ -59,7 +61,7 @@ export function createLobby(root, { code, on }) {
 
   // ---- Settings -------------------------------------------------------------------------------------
   const seg = (key, values, label, fmt) => {
-    const buttons = values.map((v) => h('button', { type: 'button', class: 'seg-btn', 'data-v': String(v), onclick: () => on.cfg({ [key]: v }) }, fmt(v)));
+    const buttons = values.map((v) => h('button', { type: 'button', class: 'seg-btn', 'data-v': String(v), 'data-sound': 'toggle', onclick: () => on.cfg({ [key]: v }) }, fmt(v)));
     return { key, values, buttons, row: h('div', { class: 'set-row' }, h('small', null, label), h('div', { class: 'seg', role: 'group', 'aria-label': label }, buttons)) };
   };
   const seatChoices = [];
@@ -73,7 +75,8 @@ export function createLobby(root, { code, on }) {
   const setBox = h('div', { class: 'settings' }, settings.map((s) => s.row));
 
   // ---- Ready / Start ------------------------------------------------------------------------------
-  const action = h('button', { type: 'button', class: 'btn wide big-action', id: 'lobby-action' });
+  // (Its sound is the game's: 'ready' when you ready, a toggle when you take it back.)
+  const action = h('button', { type: 'button', class: 'btn wide big-action', id: 'lobby-action', 'data-sound': 'none' });
   const why = h('p', { class: 'lobby-why', role: 'status' });
   let actionFn = null;
   action.addEventListener('click', () => { if (actionFn) actionFn(); });

@@ -64,7 +64,8 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   `?local=host|join&code=ABCDE` (tabs of one browser), `?name=`, `?auto=1` (checks: a guest
   readies, a host starts when allowed), `?relay=only`; solo at once with `?solo=1`, `?demo=1`
   (computer players on every seat), `?players=2|3|4`, `?lag=<ms>` (a simulated slow link);
-  `?seed=N`. The page exposes `window.__moonshot` for checks.
+  `?seed=N`; `?sound=0` (start muted, this page only). The page exposes `window.__moonshot` for
+  checks (`.audio`: the sound's state and per-effect counters against their rate caps).
 - Lint/format: none.
 
 ## Git

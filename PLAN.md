@@ -75,6 +75,20 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
 - A join that gets no answer for 20 seconds is reported as "no such room": the public
   introduction service does not always say that a room does not exist.
 
+### Sound and settings (0.1.01), decided while building it
+- Your own throw sounds when you let go, not when the host confirms it: waiting made it feel late.
+- Other players' sounds are always quieter than your own, and quieter and duller the further
+  round the world they are.
+- A rock about to pass close gives a short warning whoosh, louder the closer it will pass; a
+  ring shot coming round again may whoosh again.
+- The mixer is louder than in the earlier games (input level 1, not 0.7) because phone speakers
+  are small; a limiter keeps the peak under 0.9.
+- Settings: master, game and interface volume, mute (also the M key and a button in the top
+  bar), render scale (auto, full, half), keep the screen awake during a match.
+- "Reduced effects" was left out: the renderer has no such switch yet.
+- The service worker does nothing; it exists only so a phone offers "install". There is no
+  offline play.
+
 ## 3. Design of what is still to be built
 
 These are the maintainer's working designs for the owner's choices. Numbers are starting points
@@ -144,7 +158,7 @@ One release per push. Every commit message ends with the release it belongs to.
 | 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon | 0.1.01 on | in progress |
 | 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | | planned |
 | 5 | Moves and rocks: jump, catch, the special rock kinds | | planned |
-| 6 | Sound effects, settings, phone pass, install as an app | | planned |
+| 6 | Sound effects, settings, install as an app (done, 0.1.01); a pass on real phones (open) | 0.1.01 | mostly done |
 | 7 | Rejoining, the host handing over when he leaves, tuning by many matches | | planned |
 
 ## 5. Open questions for the owner

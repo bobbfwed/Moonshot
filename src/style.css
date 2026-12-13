@@ -776,3 +776,112 @@ body[data-screen="lobby"] #toast-root, body[data-screen="menu"] #toast-root { to
 .chat-overlay { z-index: 10; }
 /* The host's page being in the background matters only while a match runs. */
 body:not([data-screen="game"]) .notice.standing { display: none; }
+
+/* ======================================================================================
+   Settings, the mute button, the menu's gear and Install button (0.1.01).
+   ====================================================================================== */
+.settings-shade {
+  position: fixed;
+  inset: 0;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(var(--pad), env(safe-area-inset-top)) max(var(--pad), env(safe-area-inset-right)) max(var(--pad), env(safe-area-inset-bottom)) max(var(--pad), env(safe-area-inset-left));
+  background: rgba(11, 16, 32, 0.62);
+  touch-action: none;
+}
+.settings-card {
+  width: min(440px, 100%);
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: rgba(19, 26, 43, 0.97);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+}
+.set-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 6px 6px 14px; border-bottom: 1px solid var(--border); }
+.set-title { color: var(--muted); font-size: 11px; letter-spacing: 0.22em; }
+.set-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  padding: 10px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.set-group { display: flex; flex-direction: column; gap: 8px; }
+.set-group > small { color: var(--muted); font-size: 10px; letter-spacing: 0.18em; }
+.set-line { display: flex; align-items: center; gap: 10px; min-height: 36px; }
+.set-name { width: 118px; flex: none; font-size: 12px; letter-spacing: 0.1em; }
+.set-line .seg { margin-left: auto; }
+.set-vol .set-slider { flex: 1; min-width: 0; }
+.set-val { width: 4.2ch; text-align: right; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.set-vol.is-off .set-slider, .set-vol.is-off .set-val { opacity: 0.4; }
+.set-note { margin: -2px 0 0; color: var(--muted); font-size: 11px; }
+.set-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; letter-spacing: 0.08em; }
+.set-link { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; color: var(--teal); text-decoration: none; letter-spacing: 0.12em; }
+.set-link .ico { width: 16px; height: 16px; stroke: var(--teal); }
+.set-link:hover span { text-decoration: underline; }
+
+/* The volume sliders: a thin track filled up to the value, a small round thumb (a big touch area). */
+.set-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 36px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  touch-action: pan-x;
+  --v: 50%;
+}
+.set-slider:focus { outline: none; }
+.set-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--text) var(--v), rgba(255, 255, 255, 0.14) var(--v));
+}
+.set-slider::-moz-range-track { height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.14); }
+.set-slider::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--text); }
+.set-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px; height: 18px;
+  margin-top: -7px;
+  border-radius: 50%;
+  background: var(--bg2);
+  border: 2px solid var(--text);
+}
+.set-slider::-moz-range-thumb { width: 14px; height: 14px; border-radius: 50%; background: var(--bg2); border: 2px solid var(--text); }
+.set-slider:focus-visible::-webkit-slider-thumb { border-color: var(--teal); box-shadow: 0 0 0 3px rgba(46, 196, 182, 0.3); }
+
+@media (max-height: 500px) {
+  .set-body { padding: 6px 12px 8px; gap: 6px; }
+  .set-group { gap: 2px; }
+  .set-line { min-height: 32px; }
+  .set-slider { height: 32px; }
+  .set-head { padding: 3px 4px 3px 12px; }
+  .set-foot { padding: 2px 12px; }
+  .settings-card { width: min(520px, 100%); }
+}
+@media (max-width: 400px) {
+  .set-name { width: 92px; font-size: 11px; letter-spacing: 0.06em; }
+  .set-line .seg-btn { min-width: 44px; padding: 0 8px; }
+}
+
+/* The mute button in the top bar: struck through and dimmed while muted. */
+#btn-mute.is-muted { border-color: rgba(255, 90, 95, 0.55); }
+#btn-mute.is-muted .ico { stroke: var(--coral); }
+
+/* The menu's gear (top left of the card; the version is top right) and the Install button. */
+.menu-gear { position: absolute; top: 6px; left: 6px; }
+.menu-install { align-self: center; height: 40px; font-size: 12px; border-color: var(--teal); }
+.menu-install .ico { stroke: var(--teal); }
+.btn.lobby-gear { flex: none; }
+@media (max-height: 500px) {
+  .menu-gear { top: 4px; left: 4px; width: 34px; height: 34px; }
+  .menu-install { height: 36px; }
+}

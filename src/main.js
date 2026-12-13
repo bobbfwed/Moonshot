@@ -18,9 +18,14 @@
 //   ?demo=1               computer players on every seat; you watch
 //   ?players=2|3|4        seats in a solo match (default 4)
 //   ?lag=<ms>             a pretend slow link in solo play: one-way delay, 20% jitter, 3% lost
+//   ?sound=0              start muted (this page only; the saved mute is not changed)
 // In solo play the game clock stops while paused, and everything (host, link, client) reads it,
 // so a pause freezes the whole pretend network too. A room's clock never stops: it is everyone's.
-// window.__moonshot exposes the sessions for checks.
+// Sound: src/audio/sound.js plays, src/audio/hooks.js decides what (from the client's events and
+// view, the input, the lobby and the interface's buttons); this file only tells the hooks what
+// happened. The settings panel (src/ui/settings.js) holds the volumes, the render scale and
+// whether the screen is kept awake during a match (src/ui/wakelock.js).
+// window.__moonshot exposes the sessions for checks (and .audio: the sound's state and counters).
 import './ui/errors.js';
 import { C, findThreats, hasNaN } from './sim/index.js';
 import { HostSession } from './net/host.js';
@@ -40,6 +45,12 @@ import { createToasts } from './ui/toasts.js';
 import { createOverlay } from './ui/overlays.js';
 import { loadName, saveName, loadToken } from './ui/identity.js';
 import { h } from './ui/dom.js';
+import { createSound } from './audio/sound.js';
+import { createHooks, capPerSecond } from './audio/hooks.js';
+import { createSettings } from './ui/settings.js';
+import { prefs as sharedPrefs } from './ui/prefs.js';
+import { createScreenKeeper, browserWakeRequest } from './ui/wakelock.js';
+import { watchInstall, registerServiceWorker } from './ui/install.js';
 
 /** Frame-loop tuning. */
 const LOOP = Object.freeze({
@@ -50,6 +61,10 @@ const LOOP = Object.freeze({
   RADAR_EVERY: 1 / 30,      // s between radar redraws
   DEMO_RESTART: 4,          // s after a demo match ends
   RAF_STALL_MS: 100,        // the fallback timer acts only if no animation frame for this long
+  // The render scale chosen in the settings. The renderer picks its scale from the frame times it
+  // is given (render.adaptQuality); "full" and "half" give it a frame time that holds it at its
+  // sharpest or its fewest pixels, "auto" the real one.
+  SCALE_FEED_MS: { full: 8, half: 60 },
 });
 
 /** Room tuning. */
@@ -89,6 +104,7 @@ const NAME_PARAM = params.get('name');
 const LOCAL = params.get('local'), ONLINE = params.get('online');
 const CODE_PARAM = normalizeCode(params.get('code') || '');
 const JOIN_CODE = codeFromLocation(location.search) || '';
+const SOUND_OFF = params.get('sound') === '0';
 if (params.get('relay') === 'only') forceRelayOnly();
 const TOKEN = loadToken();
 /** The name to play under: ?name= (for checks, not saved), else the saved one. */
@@ -131,6 +147,47 @@ try {
   throw e;
 }
 
+// ---- Sound, settings, the screen kept on ---------------------------------------------------------
+/** The sound (null if it could not start: then everything is silent and nothing else changes). */
+let sound = null;
+try { sound = createSound({ startMuted: SOUND_OFF }); } catch { sound = null; }
+const SILENT = { on: () => false, play: () => false, loop: () => {} };
+const hooks = createHooks(sound || SILENT);
+const prefs = sharedPrefs();
+// Filled each frame for the hooks (no new object per frame).
+const soundCtx = { mySeat: -1, listenerSeat: 0, right: [1, 0, 0], aimActive: false, aimSpeed: 0, paused: false };
+const keeper = createScreenKeeper({ request: browserWakeRequest(), visible: () => !document.hidden });
+/** The screen is kept on during a match, if the player wants it. */
+const updateWake = () => keeper.setWanted(screen === 'game' && prefs.get('wakeLock') === true);
+prefs.on(updateWake);
+
+/** The mute, from the top bar's button or the M key. */
+function toggleMute() {
+  if (!sound) return;
+  sound.unlock();
+  if (!sound.toggleMute()) hooks.ui('toggle');
+}
+
+debug.audio = {
+  get state() { return sound ? sound.state : 'unavailable'; },
+  get muted() { return sound ? sound.muted : true; },
+  /** Effects asked for by the hooks, and those held back by their rate caps. */
+  get requested() { return hooks.stats.requested; },
+  get capped() { return hooks.stats.capped; },
+  /** Sounds actually started, and those cut short to make room for a newer one. */
+  get played() { return sound ? sound.stats.started : 0; },
+  get stolen() { return sound ? sound.stats.stolen : 0; },
+  get voicesMax() { return sound ? sound.stats.voicesMax : 0; },
+  /** Per effect asked for: { n, capped, maxPerSec, cap } (cap: the most a second its gap allows). */
+  counts() {
+    const out = {};
+    for (const [name, s] of Object.entries(hooks.stats.per)) if (s.n || s.capped) out[name] = { n: s.n, capped: s.capped, maxPerSec: s.maxPerSec, cap: capPerSecond(name) };
+    return out;
+  },
+  get meteor() { return hooks.meteor; },
+};
+debug.wakeHeld = () => keeper.held;
+
 let paused = false, helpOpen = false;
 let follow = -1;           // the seat the camera follows while you are out or watching
 let demoEndAt = -1;
@@ -172,6 +229,7 @@ function restart() {
   seed = (seed + 1) >>> 0;
   if (host && host.started) host.restart({ seed });
   else startSolo();
+  hooks.reset();
   demoEndAt = -1;
   hurtUntil = 0;
   setPaused(false);
@@ -192,7 +250,11 @@ const hud = createHud(app, {
   leave: () => (net ? leaveRoom() : leaveSolo()),
   lobby: () => { if (client && client.owner) client.toLobby(); },
   canLobby: () => !!net && !!client && client.owner && client.status === 'playing',
+  mute: toggleMute,
+  settings: () => openSettings(),
 });
+hud.setMuted(sound ? sound.muted : true);
+if (sound) sound.onChange(() => hud.setMuted(sound.muted));
 const radar = createRadar(hud.radarCanvas);
 
 const input = createInput({
@@ -206,16 +268,22 @@ const input = createInput({
     stop: () => client && client.stop(),
     aim: (d) => client.aim(d),
     cancelAim: () => client && client.cancelAim(),
-    throwRock: (d, s) => client.throwRock(d, s),
-    noRock: () => hud.flashNoRock(mySeat()),
+    throwRock: (d, s) => {
+      const seq = client.throwRock(d, s);
+      // Your throw is heard as you let go, not a round trip later.
+      if (seq) hooks.ownThrow(s);
+      return seq;
+    },
+    noRock: () => { hud.flashNoRock(mySeat()); hooks.noRock(); },
     key: (code, e) => {
       if (screen !== 'game') return;
-      if (e.repeat && (code === 'KeyP' || code === 'KeyR' || code === 'KeyH')) return;
+      if (e.repeat && (code === 'KeyP' || code === 'KeyR' || code === 'KeyH' || code === 'KeyM')) return;
       if (code === 'Escape' && hud.menuOpen()) hud.setMenu(false);
       else if (code === 'Escape' && helpOpen) toggleHelp(false);
       else if (code === 'KeyP' && !helpOpen && !net) setPaused(!paused);
       else if (code === 'KeyR' && !net) restart();
       else if (code === 'KeyH' || code === 'Slash') toggleHelp();
+      else if (code === 'KeyM') toggleMute();
     },
   },
 });
@@ -232,6 +300,29 @@ app.append(menuRoot, lobbyRoot, chatOverlayRoot, toastRoot, overlayRoot);
 const toasts = createToasts(toastRoot);
 const overlay = createOverlay(overlayRoot);
 let menu = null, lobbyUi = null, chat = null;
+const settingsUi = createSettings(app, { sound, prefs, wakeAvailable: !!browserWakeRequest() });
+/** Opens the settings panel (from the menu, the lobby or the game menu). */
+function openSettings() {
+  input.releaseAll();
+  settingsUi.open();
+}
+debug.settings = settingsUi;
+
+// Every button press has a soft click (a toggle for the buttons marked data-sound="toggle"; none
+// for those marked "none"), from one listener, so no screen has to remember to ask for it.
+document.addEventListener('click', (e) => {
+  const b = e.target && e.target.closest ? e.target.closest('button') : null;
+  if (!b || b.disabled) return;
+  const kind = b.dataset.sound;
+  if (kind === 'none') return;
+  hooks.ui(kind === 'toggle' ? 'toggle' : 'click');
+}, true);
+
+// Installing as an app: the menu's Install button shows while the browser offers it.
+let installFn = null;
+watchInstall((fn) => { installFn = fn; if (menu) menu.setInstall(!!fn); });
+registerServiceWorker();
+debug.canInstall = () => !!installFn;
 
 /** Matches everything to the window size. */
 function onResize() {
@@ -254,7 +345,9 @@ function setScreen(s) {
     input.releaseAll();
     hud.setMenu(false);
     helpOpen = false;
+    hooks.reset(); // the meteor warning stops with the match
   }
+  updateWake();
   if (chat) {
     if (s === 'lobby' && lobbyUi) chat.setMode('lobby', lobbyUi.chatSlot);
     else chat.setMode(s === 'game' ? 'game' : 'off');
@@ -271,6 +364,10 @@ function showMenu(error = '') {
     onHost: (name) => { remember(name); hostRoom('online'); },
     onJoin: (name, code) => { remember(name); joinRoom('online', code); },
     onSolo: (name) => { remember(name); startSolo(); },
+    onSettings: () => openSettings(),
+    onInstall: () => { if (installFn) installFn(); },
+    canInstall: !!installFn,
+    onError: () => hooks.ui('error'),
   });
   setScreen('menu');
   if (error) menu.setStatus(error, 'error');
@@ -301,6 +398,7 @@ function startSolo() {
   demoEndAt = -1;
   hurtUntil = 0;
   names = null; namesKey = '';
+  hooks.reset();
   setScreen('game');
 }
 
@@ -341,6 +439,7 @@ function bindClient(c) {
       overlay.hide();
       if (chat) chat.setLines(c.chatLines);
       setAway(c.hostAway);
+      hooks.lobbyReset(); // the room as it is now is only remembered, not announced
       applyLobby();
       setScreen(c.status === 'playing' ? 'game' : 'lobby');
     }),
@@ -350,10 +449,14 @@ function bindClient(c) {
       failRoom(new JoinError(kind), kind === 'full' || kind === 'other');
     }),
     c.on('lobby', applyLobby),
-    c.on('start', () => { setScreen('game'); hud.resetChips(); hurtUntil = 0; follow = -1; }),
+    c.on('start', () => { setScreen('game'); hud.resetChips(); hurtUntil = 0; follow = -1; hooks.reset(); hooks.ui('roomStart'); }),
     c.on('ended', () => setScreen('lobby')),
-    c.on('chat', (l) => { if (chat) chat.add(l); }),
+    c.on('chat', (l) => {
+      if (chat) chat.add(l);
+      if (!l.sys && !(l.seat >= 0 && l.seat === c.seat)) hooks.ui('chat');
+    }),
     c.on('nope', ({ why }) => {
+      hooks.ui('error');
       if (why === 'chat-fast') { if (chat) chat.showNote('Too fast. Wait a moment.'); }
       else if (why === 'color') toasts.notice('That colour is taken', 'warn');
       else if (why === 'cfg') toasts.notice('Too many players for that', 'warn');
@@ -372,6 +475,8 @@ function applyLobby() {
   names = l.seats.map((s) => (s.kind === 'bot' ? (s.hold ? s.name : 'CPU') : s.kind === 'human' ? s.name : ''));
   namesKey = names.join('\n');
   seatFree = l.seats.some((s) => s.kind === 'bot' && !s.hold);
+  // Guests coming, going and readying are heard in the lobby; during a match only remembered.
+  hooks.lobby(l, client.seat, client.status !== 'lobby');
   if (lobbyUi) lobbyUi.update(l, client.seat, client.owner);
   if (AUTO && client.status === 'lobby') {
     const mine = l.seats[client.seat];
@@ -414,6 +519,7 @@ async function copyText(text) {
 /** Sets up the screens for a room once its client exists. */
 function enterRoom() {
   const code = net.code;
+  hooks.lobbyReset();
   lobbyUi = createLobby(lobbyRoot, {
     code,
     on: {
@@ -426,12 +532,13 @@ function enterRoom() {
         }
         toasts.notice(await copyText(url) ? 'Link copied' : url, 'good');
       },
-      ready: (on) => client && client.setReady(on),
+      ready: (on) => { hooks.ui(on ? 'ready' : 'toggle'); return client && client.setReady(on); },
       color: (c) => client && client.setColor(c),
       cfg: (cfg) => client && client.setCfg(cfg),
       seat: (i, kind) => client && client.setSeat(i, kind),
       kick: (i) => client && client.kick(i),
       start: () => client && client.start(),
+      settings: () => openSettings(),
     },
   });
   if (!chat) {
@@ -451,6 +558,7 @@ function failRoom(err, noRetry = false) {
   const kind = err && err.kind ? err.kind : 'other';
   const again = net ? { kind: net.kind, code: net.code, owner: net.owner } : null;
   teardownRoom();
+  hooks.ui('error');
   const buttons = [];
   if (again && !noRetry && kind !== 'kicked' && kind !== 'version') {
     buttons.push({ id: 'retry', label: 'RETRY', primary: true, onClick: () => (again.owner ? hostRoom(again.kind, again.code) : joinRoom(again.kind, again.code)) });
@@ -561,6 +669,7 @@ async function reconnect() {
 /** The room is over for this player: one sentence, and back to the menu. */
 function endRoom(id, text) {
   teardownRoom();
+  hooks.ui('error');
   overlay.show({ id, text, buttons: [{ id: 'back', label: 'BACK TO MENU', primary: true, onClick: () => { overlay.hide(); showMenu(); } }] });
 }
 
@@ -624,8 +733,9 @@ function followSeat() {
   return follow;
 }
 
-/** Effects for the host's events. */
+/** Effects for the host's events (the sounds: src/audio/hooks.js). */
 function onEvents(evs, v, seat) {
+  hooks.events(evs, v, soundCtx);
   for (const ev of evs) {
     if (ev.type === 'hit') {
       const pl = v.players[ev.seat];
@@ -682,6 +792,23 @@ function currentAim(seat) {
   return null;
 }
 
+/**
+ * What the sound hooks need this frame: whose ears (the seat the camera follows), the screen's
+ * right (the camera's forward x up, as input.js turns keys into walking), and your drag.
+ */
+function fillSoundCtx(seat) {
+  soundCtx.mySeat = mySeat();
+  soundCtx.listenerSeat = seat;
+  soundCtx.paused = paused;
+  soundCtx.aimActive = input.aim.active && input.aim.valid;
+  soundCtx.aimSpeed = input.aim.speed;
+  const cam = render.cam, r = soundCtx.right;
+  if (cam && cam.fwd && cam.up) {
+    const fw = cam.fwd, up = cam.up;
+    r[0] = fw.y * up.z - fw.z * up.y; r[1] = fw.z * up.x - fw.x * up.z; r[2] = fw.x * up.y - fw.y * up.x;
+  } else { r[0] = 0; r[1] = 0; r[2] = 0; }
+}
+
 let lastDraw = -1;
 // Options for the renderer and the HUD, filled in each frame (no new objects per frame).
 const drawOpts = { dt: 0, clock: 0, followSeat: 0, turn: 0, aim: null, mySeat: -1, showMarker: false, frozen: false };
@@ -704,7 +831,9 @@ function draw(now) {
   if (!v.ready) return;
   const seat = followSeat();
   render.follow(seat);
+  fillSoundCtx(seat);
   onEvents(client.drainFx(), v, seat);
+  hooks.frame(v, soundCtx);
   if (DEMO && v.phase === 'matchEnd') {
     if (demoEndAt < 0) demoEndAt = clock + LOOP.DEMO_RESTART;
     else if (clock >= demoEndAt) restart();
@@ -750,7 +879,7 @@ function frame() {
   requestAnimationFrame(frame);
   try {
     const now = performance.now();
-    if (lastRaf > 0 && screen === 'game') render.adaptQuality(now - lastRaf);
+    if (lastRaf > 0 && screen === 'game') render.adaptQuality(LOOP.SCALE_FEED_MS[prefs.get('renderScale')] || now - lastRaf);
     lastRaf = now;
     const t0 = performance.now();
     advance();
@@ -783,7 +912,9 @@ setInterval(() => {
 }, 16);
 
 // Leaving the tab pauses solo play (the demo keeps running); a host's room says it is away.
+// The screen's wake lock is dropped by the browser while hidden: it is taken again on return.
 document.addEventListener('visibilitychange', () => {
+  keeper.onVisibility();
   if (host && net) host.setAway(document.hidden);
   else if (document.hidden && !DEMO && !net && client && screen === 'game' && view().phase === 'play') setPaused(true);
 });

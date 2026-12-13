@@ -6,7 +6,7 @@ A multiplayer physics game for 2 to 4 players, online by room code: walk on a ti
 
 ## Status
 
-0.1.00: online play with friends by room code (up to 4 players, people or computer players), with a lobby, chat, and players who drop out getting their seat back when they return. Solo play against up to three computer players as before. Matches are rounds; the first to win the chosen number of rounds wins.
+0.1.01: online play with friends by room code (up to 4 players, people or computer players), with a lobby, chat, and players who drop out getting their seat back when they return. Solo play against up to three computer players as before. Matches are rounds; the first to win the chosen number of rounds wins. Sound effects made in code, a settings panel, and installing as an app on a phone.
 
 ## How it plays
 
@@ -14,6 +14,21 @@ A multiplayer physics game for 2 to 4 players, online by room code: walk on a ti
 - Drag back and release to throw a rock. The longer the drag, the faster the throw; a dotted line shows where the rock will go.
 - Rocks are limited. Walk over one to pick it up; you can carry two.
 - Three hits and you are out. The last one standing wins the round; the first to win three rounds wins the match.
+- Sound: effects made in code (throws, rocks flying past and landing, hits, the meteor warning, the countdown), no music. The speaker button at the top mutes them (M on a PC); the gear on the menu, in the lobby, and in the game menu opens the settings: volumes, render scale, keeping the screen on.
+
+## On a phone or tablet
+
+The game works by touch. A match needs the phone held sideways (the menu and the lobby work either way); a tablet is the most comfortable.
+
+- Sound starts after your first tap: phones do not allow a page to play sound before that. If the phone's silent switch is on, or the browser blocks sound, the game simply plays silently.
+- During a match the screen is kept on, so it does not dim between throws (the settings can turn this off; some browsers do not allow it).
+- If the picture is slow on an older phone, set **Render scale** to **Half** in the settings; on a fast phone, **Full** gives the sharpest picture.
+
+**Install it as an app** (its own icon, opens full screen, no browser bars):
+- Android (Chrome) and computers (Chrome or Edge): press **Install app** on the menu when it shows, or use the browser's menu, then **Install app** or **Add to Home screen**.
+- iPhone and iPad (Safari): tap the Share button, then **Add to Home Screen**.
+
+The installed game always loads the newest version from the internet; it does not work offline.
 
 ## Play online with friends
 
@@ -43,7 +58,9 @@ Static files only: no build step and no game server.
 - `src/sim/`: rules, physics, bots and snapshots; deterministic, also runs in Node
 - `src/net/`: host and client sessions, the message protocol, the transports between browsers (PeerJS, BroadcastChannel, in-memory), the heartbeat, room codes, chat rules, the relay settings
 - `src/render/`: the 3D view (three.js)
-- `src/ui/`: menu, lobby, chat, HUD, radar, input, notices, overlays; `src/main.js` wires it all together; `src/style.css`; `src/version.js`
+- `src/audio/`: sound effects made in code (`synth.js`), the master chain (`mix.js`), the volume settings (`groups.js`), the player (`sound.js`) and what is heard when (`hooks.js`)
+- `src/ui/`: menu, lobby, chat, HUD, radar, input, notices, overlays, the settings panel, screen preferences, keeping the screen on, installing; `src/main.js` wires it all together; `src/style.css`; `src/version.js`
+- `manifest.webmanifest`, `sw.js` (a service worker that does nothing, so browsers offer to install), `icons/`
 - `test/`: tests; `tools/`: local server (`serve.mjs`), screenshot script (`realshot.mjs`), two-browser check (`pair.mjs`), network check page (`net-check.html`)
 - `vendor/`: third-party libraries, unmodified
 - `docs/DESIGN.md`: rules, architecture and network design
@@ -56,6 +73,7 @@ Page options:
 - `?local=host&code=ABCDE`, `?local=join&code=ABCDE`: the same between tabs of one browser, no internet
 - `?name=Ann`: the name to use; `?auto=1`: for automated checks, a guest readies at once and a host starts as soon as another person is in and everyone is ready; `?relay=only`: online connections only through a relay
 - Solo play at once: `?solo=1`, `?demo=1` (computer players on every seat; you watch), `?players=2`, `3` or `4` (seats; default 4), `?lag=<ms>` (pretend slow link: one-way delay with 20% jitter and 3% of snapshots lost; shows the round trip); `?seed=N` sets the match's random seed
+- `?sound=0`: start muted (this page only; the saved setting is not changed)
 
 The page exposes `window.__moonshot` for automated checks.
 

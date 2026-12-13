@@ -1,13 +1,15 @@
 // The HUD: everything drawn in HTML over the 3D view. Player chips (name, lives, rocks held, round
 // wins), the round clock, the round-trip readout, the power gauge, the countdown, the round-end
 // and match-end panels, help, the game menu (leave; back to the lobby for the host), a place for
-// the chat button, and the "rotate your phone" cover. It reads the client's view and the input
+// the chat button, the mute button (always one tap away during a match; it shows its state), and
+// the "rotate your phone" cover. It reads the client's view and the input
 // state each frame and writes to the page only what changed. Text goes in with textContent
 // (player names included); the only markup set directly is this file's own icons.
 import { h, setText, setClass, setStyle } from './dom.js';
 import { SEAT_CSS, OUTCOME_CSS } from '../render/render.js';
 import { C, LAND_LIMIT_SPEED, LOST_SPEED, CIRCULAR_SPEED } from '../sim/index.js';
 import { versionText } from '../version.js';
+import { SETTINGS_ICONS } from './settings.js';
 
 const ICONS = {
   flying: '<svg viewBox="0 0 24 24" class="ico"><ellipse cx="12" cy="12" rx="10" ry="4.5" transform="rotate(-20 12 12)"></ellipse><circle cx="12" cy="12" r="3.2" class="fill"></circle></svg>',
@@ -41,9 +43,10 @@ const RTT_GOOD = 100, RTT_FAIR = 220;
 
 /**
  * Builds the HUD inside `root`. `on` holds the buttons' actions:
- *   restart(), pause(), help(force), again(), canAgain(), chip(seat), leave(), lobby(), canLobby()
+ *   restart(), pause(), help(force), again(), canAgain(), chip(seat), leave(), lobby(), canLobby(),
+ *   mute() (toggles the sound's mute), settings() (opens the settings panel)
  * Returns { update(view, ui), layoutGauge(gaugeFrac), flashHit(seat), flashNoRock(seat),
- *   radarCanvas, turnLeft, turnRight, chatSlot, setMenu(open), menuOpen() }.
+ *   radarCanvas, turnLeft, turnRight, chatSlot, setMenu(open), menuOpen(), setMuted(on) }.
  */
 export function createHud(root, on) {
   const el = {};
@@ -62,16 +65,24 @@ export function createHud(root, on) {
   el.help = h('button', { class: 'btn', id: 'btn-help', title: 'help (H)', 'aria-label': 'help', onclick: () => on.help() }, h('span', { class: 'q' }, '?'));
   el.chatSlot = h('span', { class: 'chat-slot' });
   el.menuBtn = btn('btn-menu', 'menu', ICONS.menu, () => setMenu(!menuOpen));
+  // Mute: its own sound would be muted by the tap that turns it off, so it plays none of the clicks.
+  el.mute = btn('btn-mute', 'mute (M)', SETTINGS_ICONS.sound + SETTINGS_ICONS.muted, () => on.mute());
+  el.mute.dataset.sound = 'none';
+  el.mute.setAttribute('aria-pressed', 'false');
+  el.soundIco = el.mute.querySelector('.ico-sound');
+  el.mutedIco = el.mute.querySelector('.ico-muted');
+  el.mutedIco.classList.add('hidden');
   const topbar = h('div', { id: 'topbar' },
     h('div', { class: 'chip title' }, 'MOONSHOT'),
     el.players,
-    h('div', { class: 'right-group' }, el.rtt, el.flying, el.timer, el.restart, el.pause, el.chatSlot, el.help, el.menuBtn));
+    h('div', { class: 'right-group' }, el.rtt, el.flying, el.timer, el.restart, el.pause, el.chatSlot, el.mute, el.help, el.menuBtn));
 
-  // The game menu: leave, and for the host of a room, back to the lobby.
+  // The game menu: settings, leave, and for the host of a room, back to the lobby.
   el.leave = h('button', { class: 'btn wide', id: 'menu-leave', onclick: () => { setMenu(false); on.leave(); } }, 'LEAVE');
   el.toLobby = h('button', { class: 'btn wide', id: 'menu-lobby', onclick: () => { setMenu(false); on.lobby(); } }, 'BACK TO LOBBY');
+  el.settingsBtn = h('button', { class: 'btn wide', id: 'menu-settings', onclick: () => { setMenu(false); on.settings(); } }, 'SETTINGS');
   el.menuPanel = h('div', { id: 'game-menu', class: 'panel modal hidden' },
-    el.toLobby, el.leave,
+    el.settingsBtn, el.toLobby, el.leave,
     h('button', { class: 'btn wide', onclick: () => setMenu(false) }, 'CLOSE'));
   let menuOpen = false;
   function setMenu(open) {
@@ -98,6 +109,9 @@ export function createHud(root, on) {
 
   el.left = btn('btn-left', 'turn view (Q)', ICONS.left, null);
   el.right = btn('btn-right', 'turn view (E)', ICONS.right, null);
+  // Held to turn, many times a minute: no click sound each time.
+  el.left.dataset.sound = 'none';
+  el.right.dataset.sound = 'none';
   const turn = h('div', { id: 'turn' }, el.left, el.right);
 
   el.status = h('div', { id: 'status', class: 'chip hidden' });
@@ -114,6 +128,7 @@ export function createHud(root, on) {
     row('Q E', 'turn view'),
     row('ESC', 'cancel throw'),
     row('CHIP', 'tap a player: watch them'),
+    row('M', 'sound on / off'),
     h('button', { class: 'btn wide', onclick: () => on.help(false) }, 'OK'),
     h('div', { class: 'version' }, `v${versionText()}`));
 
@@ -384,6 +399,14 @@ export function createHud(root, on) {
     chatSlot: el.chatSlot,
     setMenu,
     menuOpen: () => menuOpen,
+    /** Shows the sound's state on the mute button. */
+    setMuted(muted) {
+      setClass(el.soundIco, 'hidden', !!muted);
+      setClass(el.mutedIco, 'hidden', !muted);
+      setClass(el.mute, 'is-muted', !!muted);
+      el.mute.setAttribute('aria-pressed', String(!!muted));
+      el.mute.setAttribute('aria-label', muted ? 'sound off: tap to turn it on' : 'sound on: tap to mute');
+    },
     /** Forgets the chips, so the next update builds them afresh (a new room or match). */
     resetChips() { chipKey = null; },
     /** A player was hit: their chip flashes. */
