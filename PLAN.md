@@ -223,9 +223,22 @@ Phones drop pages all the time, so a room must not die with the page that opened
 names an heir (the human guest on the lowest seat) and sends him a full copy of the match every
 2 seconds. If the host leaves or is lost, the heir's browser becomes the host from that copy,
 the others re-connect by themselves, and play resumes after a 3-second "NEW HOST" countdown.
-The old host can come back as an ordinary guest and gets his seat back. The room code stays
-the same; behind it the address carries a generation number that goes up at each hand-over
-(at most five). After a reload the menu offers "Rejoin ABCDE" for 10 minutes.
+The old host can come back as an ordinary guest and gets his seat back. After a reload the menu
+offers "Rejoin ABCDE" for 10 minutes.
+
+Addresses (changed after a review of the first build, before anything was published). The first
+build gave each new host a guessable address (the code plus a number), which anyone knowing the
+code could occupy in advance and so draw the players to himself. Decided instead:
+- The room's public address is always the plain code, held by one browser at a time, as before.
+- The next host's address is the heir's own private connection id, which the broker already
+  holds for him alone and which only the people in the room are told, by the host.
+- A guest only ever re-connects to an address his host told him. The heir takes over only when
+  the broker says the old host is really gone, so a heir with a bad connection does not split
+  the room in two.
+- After taking over, the new host also claims the plain code as soon as it is free, so joining
+  by code works as before.
+- A player's permanent identity never leaves his browser: each room gets a token made from it
+  and the room code, so a host learns nothing he could use in another room.
 
 ## 4. Build order and status
 
