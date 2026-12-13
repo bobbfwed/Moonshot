@@ -1,41 +1,61 @@
-// Tuning numbers for the simulation, all in one place, and the orbital speeds that follow from
-// them. Units: distances in planet units (the planet's radius is 10), time in seconds.
+// Tuning numbers for the simulation, all in one place. Units: distances in world units, time in
+// seconds. The size and gravity of the world, and every speed that follows from them, belong to
+// the world (src/sim/worlds.js): C.R and C.G0 below are the standard world's, kept for the few
+// places that still need a fixed scale (the keyboard's walk-ahead distance, the drag-to-power
+// curve, which is laid out for the standard world and scaled to the others).
 // The simulation runs in fixed steps of DT; everything else (rendering, networking) adapts to it.
 
 /** Physics and handling. Changing these changes how the game plays for everyone. */
 export const C = Object.freeze({
   TICK_HZ: 120,             // simulation steps per second
   DT: 1 / 120,              // one step (s)
-  R: 10,                    // planet radius (units)
-  G0: 6,                    // surface gravity (units/s^2); a = G0 * R^2 / r^2
+  R: 10,                    // the standard world's radius (units)
+  G0: 6,                    // ...and its surface gravity (units/s^2); a = G0 * R^2 / r^2
   PLAYER_HEIGHT: 1.4,
-  HAND_HEIGHT: 1.2,         // throws leave the hand at r0 = R + 1.2
-  BODY_CENTRE_HEIGHT: 0.7,  // hit sphere centre above the surface
+  HAND_HEIGHT: 1.2,         // throws leave the hand this high above the ground the thrower stands on
+  BODY_CENTRE_HEIGHT: 0.7,  // hit sphere centre above the ground
   HIT_RADIUS: 0.75,         // rock-to-body-centre distance that counts as a hit
-  ROCK_RADIUS: 0.35,        // a rock lands when r <= R + ROCK_RADIUS
+  ROCK_RADIUS: 0.35,        // a rock lands when its centre is this close to the ground
   SELF_IMMUNE_TIME: 0.4,    // a rock never hits its thrower this soon after release
-  MIN_THROW_SPEED: 2.5,
-  MAX_THROW_SPEED: 12,
+  MIN_THROW_SPEED: 1.5,     // the widest range a throw command may carry (u/s); the world's own
+  MAX_THROW_SPEED: 16,      // range (THROW_MIN_RING..THROW_MAX_RING) is applied on top
+  THROW_MIN_RING: 2.5 / Math.sqrt(600 / 11.2),  // slowest throw, as a share of the world's ring speed (2.5 u/s on the standard world)
+  THROW_MAX_RING: 12 / Math.sqrt(600 / 11.2),   // fastest throw (12 u/s on the standard world)
   THROW_COOLDOWN: 0.25,     // s between two throws by one player
   THROW_QUEUE_TIME: 0.5,    // a throw that arrives during the cooldown waits this long for it
   INVULN_TIME: 1.5,
   START_NEAR_ROCKS: 2,      // ground rocks placed near each spawn
   MAX_CARRY: 2,
   PICKUP_RADIUS: 0.9,
-  WALK_SPEED: 3,            // along the great circle (units/s)
+  DIG_TIME: 0.6,            // s spent in reach of a half-buried rock (on dust) to pick it up
+  WALK_SPEED: 3,            // on level ground (units/s)
+  SLOPE_UP: 0.9,            // uphill: speed x (1 - SLOPE_UP * rise per unit), but at least...
+  SLOPE_FLOOR: 0.4,         // ...this share of the walking speed
+  SLOPE_DOWN: 0.3,          // downhill: speed x (1 + SLOPE_DOWN * fall per unit), at most...
+  SLOPE_CEIL: 1.15,         // ...this share
+  DUST_SPEED: 0.55,         // walking speed on dust, as a share
+  ICE_ACCEL: 2.2,           // on ice a walker changes velocity at most this fast (units/s^2)
+  ICE_ARRIVE: 0.35,         // on ice a walk ends this close to its target (and slides on)
+  WAYPOINT_REACH: 0.3,      // a path's turning point counts as reached this close (units)
+  ARRIVE_NEAR: 0.05,        // off ice, a walk ends (on the target) once this close
+  TARGET_CLEAR: 0.15,       // a walk target on cover or lava moves to free ground this far from its edge
+  REPLAN_EVERY: 8,          // steps between re-plans of a path round obstacles (the host's snapshot interval)
   ESCAPE_R: 60,             // rocks beyond this radius are removed...
   METEOR_DELAY: 5,          // ...and return this many seconds later as a meteor
-  METEOR_START_ALT: 10,     // meteor appears this high above its target point
+  METEOR_START_ALT: 10,     // meteor appears this high above the world's radius
   METEOR_START_SPEED: 14,   // initial inward speed of a meteor
   PREDICT_TIME: 12,         // predicted-path length (s)
+  MOON_MU_SHARE: 0.04,      // a moon pulls with this share of its planet's gravitational parameter
   MIN_SEATS: 2,
-  MAX_SEATS: 4,
+  MAX_SEATS: 4,             // seats the network and the screen offer today
+  SIM_MAX_SEATS: 8,         // seats the simulation itself accepts
   BOT_PLANS_PER_TICK: 1,    // bot throw searches (the costly part of a bot) allowed per step
 });
 
 /**
  * The rules of a match. A host may change any of these (within RULE_LIMITS) when it creates a
- * match; everything else is fixed.
+ * match; everything else is fixed. `world` is a world id (src/sim/worlds.js) and `worldSeed`
+ * varies its details.
  */
 export const DEFAULT_RULES = Object.freeze({
   roundWins: 3,      // round wins that take the match
@@ -45,9 +65,11 @@ export const DEFAULT_RULES = Object.freeze({
   roundEndPause: 4,  // s between a round's end and the next countdown
   rocksPerSeat: 6,   // rocks in the world for each seat (conserved)
   startCarried: 1,   // rocks each player holds at the start of a round
+  world: 'standard', // the world played on
+  worldSeed: 1,      // varies the world's details
 });
 
-/** Allowed range of each rule, [lowest, highest]. Out-of-range values are clamped. */
+/** Allowed range of each numeric rule, [lowest, highest]. Out-of-range values are clamped. */
 export const RULE_LIMITS = Object.freeze({
   roundWins: [1, 9],
   roundTime: [1, 1e9],
@@ -56,13 +78,16 @@ export const RULE_LIMITS = Object.freeze({
   roundEndPause: [0, 10],
   rocksPerSeat: [1, 12],
   startCarried: [0, 2],
+  worldSeed: [0, 4294967295],
 });
 
+// The standard world's numbers (radius 10, gravity 6), for code that has no world at hand. Real
+// play reads them from the world (worlds.js: world.mu, world.r0, world.ring, ...).
 /** Gravitational parameter: acceleration is MU / r^2. */
 export const MU = C.G0 * C.R * C.R;
-/** Launch radius: where a thrown rock leaves the hand. */
+/** Launch radius from level ground: where a thrown rock leaves the hand. */
 export const R0 = C.R + C.HAND_HEIGHT;
-/** Contact radius: a rock's centre at or below this has landed. */
+/** Contact radius over level ground: a rock's centre at or below this has landed. */
 export const LAND_R = C.R + C.ROCK_RADIUS;
 // Horizontal launch at r0 below circular speed: r0 is the apoapsis and the periapsis is
 // r0 * v^2 / (2*MU/r0 - v^2). It reaches the ground when the periapsis <= LAND_R, that is when

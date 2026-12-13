@@ -1,17 +1,20 @@
 // The toy's eight physics and rules tests, carried over with their thresholds unchanged:
 // orbits, landing ranges, escape and meteors, energy drift, an all-bot round, the shared
-// predictor, and hits. Run with: npm test
+// predictor, and hits. They run on the featureless test world 'flat' (radius 10, gravity 6: the
+// old smooth sphere), so the thresholds still mean what they meant. Run with: npm test
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   C, MU, R0, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, ESCAPE_SPEED, createMatch, step, spawnFlyingRock,
-  launchState, predictPath, specificEnergy, countRocks, hasNaN, len, dist, norm, surfaceDist,
+  launchState, predictPath, specificEnergy, countRocks, hasNaN, len, dist, norm, surfaceDist, getWorld,
 } from '../src/sim/index.js';
+
+const FLAT = getWorld('flat', 1);
 
 /** An empty world (no players, no rocks) with one rock thrown horizontally from r0. */
 function worldWithThrow(speed) {
-  const st = createMatch({ seed: 7, seats: [], rules: { roundTime: 1e9, countdown: 0 } });
-  const ls = launchState([0, 0, 1], [1, 0, 0], speed);
+  const st = createMatch({ seed: 7, seats: [], rules: { roundTime: 1e9, countdown: 0, world: 'flat' } });
+  const ls = launchState(FLAT, [0, 0, 1], [1, 0, 0], speed);
   const rock = spawnFlyingRock(st, ls.p, ls.v, -1);
   return { st, rock, start: ls.p.slice() };
 }
@@ -84,11 +87,11 @@ test('4. 11.5 u/s escapes past r=60, is removed, meteor lands within 6 s', () =>
 
 test('5. orbit energy drifts < 0.5% over 60 s', () => {
   const w = worldWithThrow(8.5);
-  const E0 = specificEnergy(w.rock.p, w.rock.v);
+  const E0 = specificEnergy(FLAT, w.rock.p, w.rock.v);
   let worst = 0;
   for (let i = 0; i < 60 * 120; i++) {
     step(w.st, null);
-    const E = specificEnergy(w.rock.p, w.rock.v);
+    const E = specificEnergy(FLAT, w.rock.p, w.rock.v);
     worst = Math.max(worst, Math.abs((E - E0) / E0));
   }
   assert.ok(worst < 0.005, `max drift ${(worst * 100).toFixed(5)}%`);
@@ -96,7 +99,7 @@ test('5. orbit energy drifts < 0.5% over 60 s', () => {
 });
 
 test('6. 180 s all-bot round: 24 rocks conserved, no NaN, ends by winner or timer', () => {
-  const st = createMatch({ seed: 12345, seats: [0, 1, 2, 3].map(() => ({ kind: 'bot' })), rules: { countdown: 0 } });
+  const st = createMatch({ seed: 12345, seats: [0, 1, 2, 3].map(() => ({ kind: 'bot' })), rules: { countdown: 0, world: 'flat' } });
   const total0 = st.rocks.length;
   let conserved = true, nan = false, steps = 0, hits = 0, throws = 0;
   const maxSteps = Math.round((st.rules.roundTime + 1) / C.DT);
@@ -120,11 +123,11 @@ test('6. 180 s all-bot round: 24 rocks conserved, no NaN, ends by winner or time
 
 test('7. predictor agrees with the sim (same landing point) and zone speeds are ordered', () => {
   const w = worldWithThrow(6.5);
-  const pred = predictPath(w.rock.p, w.rock.v, { duration: 12 });
+  const pred = predictPath(FLAT, w.rock.p, w.rock.v, { duration: 12 });
   while (w.rock.mode === 'flying') step(w.st, null);
   const d = dist(pred.landPoint, w.rock.p);
-  const z = [C.MIN_THROW_SPEED, LAND_LIMIT_SPEED, CIRCULAR_SPEED, LOST_SPEED, ESCAPE_SPEED, C.MAX_THROW_SPEED];
-  const outcome = (v) => { const ls = launchState([0, 0, 1], [1, 0, 0], v); return predictPath(ls.p, ls.v).outcome; };
+  const z = [FLAT.minThrow, LAND_LIMIT_SPEED, CIRCULAR_SPEED, LOST_SPEED, ESCAPE_SPEED, C.MAX_THROW_SPEED];
+  const outcome = (v) => { const ls = launchState(FLAT, [0, 0, 1], [1, 0, 0], v); return predictPath(FLAT, ls.p, ls.v).outcome; };
   assert.ok(d < 1e-9, `landing diff ${d.toExponential(1)}`);
   assert.equal(pred.outcome, 'land');
   assert.ok(z.every((x, i) => i === 0 || z[i - 1] < x), 'zones ordered');
@@ -135,7 +138,7 @@ test('7. predictor agrees with the sim (same landing point) and zone speeds are 
 
 test('8. hits: rock within 0.75 costs a life, gives invulnerability, drops; thrower immune for 0.4 s', () => {
   const make = () => createMatch({ seed: 3, seats: [{ kind: 'human' }, { kind: 'human' }],
-    rules: { rocksPerSeat: 1, startCarried: 1, countdown: 0 } });
+    rules: { rocksPerSeat: 1, startCarried: 1, countdown: 0, world: 'flat' } });
   const st = make();
   st.players[0].u = [0, 0, 1]; st.players[1].u = norm([0.12, 0, 1]); // about 1.2 units apart
   // A throws straight at B with a slow drop that should hit B's body.

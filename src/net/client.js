@@ -34,7 +34,7 @@
 //     'closed'  {why: 'host' (the room closed) | 'kicked' | 'lost' (the connection dropped)}
 import {
   C, R0, createView, applySnapshot, advanceRock, advanceRocks, walkToward, tangentInto, P_FIELDS, PF, SEQ_MOD,
-  PHASE_CODES, makeRules,
+  PHASE_CODES, makeRules, worldOfRules, handRadius, makeWalker, walkerFrom, walkBetween, setWalkTarget, stopWalk,
 } from '../sim/index.js';
 import { checkFromHost, hello, cmdMsg, ping, bye } from './protocol.js';
 import { cleanChatText, CHAT_KEEP } from './chat.js';
@@ -361,7 +361,8 @@ export class ClientSession extends Emitter {
     let slot = 0;
     while (used.has(slot) && slot < NET.PROV_SLOTS) slot++;
     if (slot >= NET.PROV_SLOTS) { this._prov.shift(); slot = this._prov.length ? this._prov[0].slot : 0; }
-    this._prov.push({ seq, slot, mode: 'flying', born: this.view.time, p: [u[0] * R0, u[1] * R0, u[2] * R0], v: [w[0] * p, w[1] * p, w[2] * p], meteor: false });
+    const hr = handRadius(worldOfRules(this.rules), u);
+    this._prov.push({ seq, slot, mode: 'flying', born: this.view.time, p: [u[0] * hr, u[1] * hr, u[2] * hr], v: [w[0] * p, w[1] * p, w[2] * p], meteor: false });
     return seq;
   }
 
@@ -465,14 +466,14 @@ export class ClientSession extends Emitter {
   _rebuildModel(H) {
     const model = this._model;
     applySnapshot(model, this._baseSnap);
-    advanceRocks(model, H - this._base.t);
+    advanceRocks(model, H - this._base.t, worldOfRules(this.rules));
     this._modelT = Math.max(H, this._base.t);
   }
 
   /** Brings the whole view to host time H. `rebase`: new data just arrived (see update()). */
   _frame(H, dt, rebase) {
     this.view.time = H;
-    if (!rebase) { advanceRocks(this._model, H - this._modelT); this._modelT = H; }
+    if (!rebase) { advanceRocks(this._model, H - this._modelT, worldOfRules(this.rules)); this._modelT = H; }
     this._updateMatch(H);
     this._updatePlayers(H, dt, rebase);
     this._updateRocks(H, dt, rebase);
@@ -513,7 +514,7 @@ export class ClientSession extends Emitter {
       if (rebase && i < known) {
         // pl.u is where the player is drawn this frame with the old data.
         err[0] = pl.u[0] - raw[0]; err[1] = pl.u[1] - raw[1]; err[2] = pl.u[2] - raw[2];
-        const off = Math.hypot(err[0], err[1], err[2]) * C.R;
+        const off = Math.hypot(err[0], err[1], err[2]) * worldOfRules(this.rules).radius;
         if (off > (local ? NET.HARD_SNAP : NET.MAX_BLEND)) { err[0] = 0; err[1] = 0; err[2] = 0; }
       } else if (rebase) {
         err[0] = 0; err[1] = 0; err[2] = 0;
@@ -560,7 +561,7 @@ export class ClientSession extends Emitter {
       // Past the newest snapshot: keep walking toward the target, as the host will.
       const ahead = Math.min(NET.EXTRAP_MAX, t - s0.t);
       if (ahead > 0 && pl.target && PHASE_CODES[s0.s[2]] === 'play' && (e0[0] & PF.ALIVE) && !(e0[0] & PF.AIMING)) {
-        if (walkToward(raw, pl.target, C.WALK_SPEED * ahead / C.R)) pl.target = null;
+        if (walkToward(raw, pl.target, C.WALK_SPEED * ahead / worldOfRules(this.rules).radius)) pl.target = null;
       }
     }
     pl.moveDir = pl.target && !pl.aiming && pl.alive && this._base.phase === 'play' && tangentInto(raw, pl.target, pl._moveDir) ? pl._moveDir : null;
@@ -590,10 +591,15 @@ export class ClientSession extends Emitter {
     const b = this._base;
     const delta = this.commandDelay();
     const raw = pl._raw;
-    copy3(raw, src.u);
-    let target = src.target ? copy3(tmpA, src.target) : null;
-    let aiming = src.aiming;
-    copy3(pl.facing, src.facing);
+    // Walked step by step with the host's own walking code (src/sim/walk.js), from the newest
+    // snapshot; the snapshot before it gives the velocity (it matters on ice).
+    const W = worldOfRules(this.rules);
+    const wk = this._walker || (this._walker = makeWalker());
+    const prev = this._snaps.length > 1 ? this._snaps[this._snaps.length - 2] : null;
+    const pe = prev && prev.s[9][this.seat];
+    if (pe) { tmpB[0] = pe[P_FIELDS.U]; tmpB[1] = pe[P_FIELDS.U + 1]; tmpB[2] = pe[P_FIELDS.U + 2]; }
+    walkerFrom(W, wk, src.u, src.target, src.aiming, pe ? tmpB : null, pe ? b.t - prev.t : 0);
+    copy3(wk.facing, src.facing);
     // When may the player move? In play until the time limit, or after the countdown.
     const from = b.phase === 'play' ? -Infinity : b.phase === 'countdown' ? b.phaseEndTick * C.DT : Infinity;
     const until = b.phase === 'play' ? b.phaseEndTick * C.DT : b.phase === 'countdown' ? Infinity : -Infinity;
@@ -603,16 +609,18 @@ export class ClientSession extends Emitter {
       const t1 = c ? Math.max(c.hSend + delta, b.t) : H + delta;
       // Walk from t to t1, inside the time the player may move.
       const a = Math.max(t, from), z = Math.min(t1, until);
-      if (target && !aiming && z > a && walkToward(raw, target, C.WALK_SPEED * (z - a) / C.R)) target = null;
+      if (z > a) walkBetween(W, wk, a, z);
       t = Math.max(t, t1);
       if (!c || t1 < from || t1 > until) continue; // the host will ignore a command out of play
-      if (c.type === 'walk') { target = copy3(tmpA, c.target); aiming = false; }
-      else if (c.type === 'stop' || c.type === 'throw') { target = null; aiming = false; }
-      else if (c.type === 'aim') { target = null; aiming = true; }
+      if (c.type === 'walk') setWalkTarget(W, wk, c.target);
+      else if (c.type === 'stop' || c.type === 'throw') { stopWalk(wk); wk.aiming = false; }
+      else if (c.type === 'aim') { stopWalk(wk); wk.aiming = true; }
     }
-    if (target) { copy3(pl._target, target); pl.target = pl._target; } else pl.target = null;
-    pl.aiming = aiming || this._aimDir !== null;
-    pl.moveDir = pl.target && !pl.aiming && tangentInto(raw, pl.target, pl._moveDir) ? pl._moveDir : null;
+    copy3(raw, wk.u);
+    if (wk.target) { copy3(pl._target, wk.target); pl.target = pl._target; } else pl.target = null;
+    pl.aiming = wk.aiming || this._aimDir !== null;
+    pl.moveDir = wk.moveDir && !pl.aiming ? copy3(pl._moveDir, wk.moveDir) : null;
+    copy3(pl.facing, wk.facing);
     if (pl.moveDir) copy3(pl.facing, pl.moveDir);
     else if (this._aimDir) copy3(pl.facing, this._aimDir);
     // Rocks you have thrown that the host has not seen yet are not in your hand any more.
@@ -633,7 +641,7 @@ export class ClientSession extends Emitter {
     v.rocks.length = total;
     while (this._rockErr.length < n) { this._rockErr.push([0, 0, 0]); this._rockTau.push(NET.ROCK_BLEND); }
     // Provisional rocks fly on (before a rebase, so a hand-over starts from where one is drawn).
-    if (!rebase) for (const q of this._prov) advanceRock(q, dt);
+    if (!rebase) for (const q of this._prov) advanceRock(q, dt, worldOfRules(this.rules), H - dt);
     for (let k = 0; k < n; k++) {
       const src = model.rocks[k], rk = v.rocks[k], err = this._rockErr[k];
       if (src.mode === 'flying') {

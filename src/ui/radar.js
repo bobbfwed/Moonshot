@@ -1,8 +1,39 @@
 // The radar: an azimuthal equidistant map of the whole planet centred on the player the camera
 // follows. That player's antipode is the rim; "up" on the radar is the camera's forward. Shows
 // rocks on the ground, meteor targets, flying rocks with short tails, players, the aim path's
-// ground track and blinking warnings for rocks predicted to come close.
+// ground track and blinking warnings for rocks predicted to come close. The world's ground shows
+// faintly underneath: blocked ground (lava, cover) and high ground, and the moon's direction.
 import { SEAT_CSS, OUTCOME_CSS, VIEW } from '../render/render.js';
+import { worldOf, icosphere, height, zoneAt, blockedAt, ZONE, moonAt } from '../sim/index.js';
+
+/** Radar tuning. */
+const RADAR = Object.freeze({
+  HIGH: 1.2,                // ground at least this high shows as high ground
+  LAVA: 'rgba(255,106,42,0.42)',
+  COVER: 'rgba(190,198,214,0.55)',
+  HIGHC: 'rgba(154,166,192,0.2)',
+  MOON: '#B8BECC',
+});
+
+/** A world's ground marks for the radar (worked out once per world): flat xyz arrays and kinds. */
+function groundMarks(W) {
+  if (W.radarMarks) return W.radarMarks;
+  const g = icosphere(4);
+  const pts = [], kinds = [];
+  const u = [0, 0, 0];
+  for (let i = 0; i < g.n; i++) {
+    u[0] = g.pos[i * 3]; u[1] = g.pos[i * 3 + 1]; u[2] = g.pos[i * 3 + 2];
+    const lava = zoneAt(W, u) === ZONE.LAVA;
+    const kind = lava ? 1 : blockedAt(W, u) ? 2 : height(W, u) >= RADAR.HIGH ? 3 : 0;
+    if (kind) { pts.push(u[0], u[1], u[2]); kinds.push(kind); }
+  }
+  for (const c of W.cover) {
+    const a = c.at || c.from, b = c.to || c.at;
+    for (const p of [a, b]) { const l = Math.hypot(p[0], p[1], p[2]); pts.push(p[0] / l, p[1] / l, p[2] / l); kinds.push(2); }
+  }
+  W.radarMarks = { pts: Float32Array.from(pts), kinds: Uint8Array.from(kinds) };
+  return W.radarMarks;
+}
 
 /** Builds a radar on a canvas. Returns { resize(), draw(view, seat, cam, threats, aimPath, outcome, trail, clock) }. */
 export function createRadar(canvas) {
@@ -11,6 +42,8 @@ export function createRadar(canvas) {
   let cx = 0, cy = 0, rad = 1;
   const rp = { x: 0, y: 0 };
   const up = [0, 0, 1], fwd = [1, 0, 0], right = [0, 1, 0];
+  const moonP = [0, 0, 0];
+  const MARK_STYLE = [null, RADAR.LAVA, RADAR.COVER, RADAR.HIGHC];
 
   /** Map position of the point (x, y, z) into rp. */
   function xy(x, y, z) {
@@ -73,6 +106,28 @@ export function createRadar(canvas) {
     // View direction tick at the top.
     ctx.fillStyle = 'rgba(244,241,234,0.7)';
     ctx.beginPath(); ctx.moveTo(cx, cy - rad + 1); ctx.lineTo(cx - 4, cy - rad + 8); ctx.lineTo(cx + 4, cy - rad + 8); ctx.closePath(); ctx.fill();
+
+    // The ground: high ground, blocked ground (lava, cover), in three passes of one colour each.
+    const W = worldOf(view);
+    const marks = groundMarks(W);
+    for (let kind = 3; kind >= 1; kind--) {
+      ctx.fillStyle = MARK_STYLE[kind];
+      const s = kind === 3 ? 2 : 2.2;
+      for (let i = 0; i < marks.kinds.length; i++) {
+        if (marks.kinds[i] !== kind) continue;
+        xy(marks.pts[i * 3], marks.pts[i * 3 + 1], marks.pts[i * 3 + 2]);
+        ctx.fillRect(rp.x - s / 2, rp.y - s / 2, s, s);
+      }
+    }
+    // The moon: a small open circle in its direction.
+    if (W.moon) {
+      moonAt(W, view.time != null ? view.time : view.t, moonP);
+      xy(moonP[0], moonP[1], moonP[2]);
+      ctx.strokeStyle = RADAR.MOON; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(rp.x, rp.y, 4.5, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = RADAR.MOON;
+      ctx.beginPath(); ctx.arc(rp.x, rp.y, 1.6, 0, Math.PI * 2); ctx.fill();
+    }
 
     // Pickups.
     ctx.fillStyle = 'rgba(154,166,192,0.75)';

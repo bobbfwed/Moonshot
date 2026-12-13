@@ -39,6 +39,9 @@ const shortName = (name, max) => {
 /** Round trip readout colours: good, fair, poor (ms). */
 const RTT_GOOD = 100, RTT_FAIR = 220;
 
+/** The gauge's speeds on the standard world; ui.speeds gives the world's own (scale: its ring speed over the standard's). */
+const STD_SPEEDS = { ring: CIRCULAR_SPEED, landLimit: LAND_LIMIT_SPEED, lost: LOST_SPEED, scale: 1 };
+
 /**
  * Builds the HUD inside `root`. `on` holds the buttons' actions:
  *   restart(), pause(), help(force), again(), canAgain(), chip(seat), leave(), lobby(), canLobby()
@@ -258,10 +261,11 @@ export function createHud(root, on) {
     if (ui.aim) {
       live = 2;
       outcome = ui.outcome;
-      ring = ui.demo || input.ptr.id === null ? Math.abs(ui.aim.speed - CIRCULAR_SPEED) < 0.01 : input.aim.detent;
+      const sp = ui.speeds || STD_SPEEDS;
+      ring = ui.demo || input.ptr.id === null ? Math.abs(ui.aim.speed - sp.ring) < 0.01 : input.aim.detent;
       speed = Math.round(ui.aim.speed * 100);
       // Your own aim: the marker follows the finger's travel exactly.
-      pct = input.aim.active ? 100 * Math.max(0, Math.min(1, (input.aim.len - 26) / input.power.usable)) : 100 * input.gaugeFrac(ui.aim.speed);
+      pct = input.aim.active ? 100 * Math.max(0, Math.min(1, (input.aim.len - 26) / input.power.usable)) : 100 * input.gaugeFrac(ui.aim.speed / sp.scale);
     } else if (input.aim.active) { live = 1; outcome = 'cancel'; }
     if (cache.gLive !== live || cache.gOutcome !== outcome || cache.gRing !== ring) {
       cache.gLive = live; cache.gOutcome = outcome; cache.gRing = ring;
@@ -363,13 +367,13 @@ export function createHud(root, on) {
   }
 
   /** Places the gauge's zones and labels from the orbital speeds (call on resize). */
-  function layoutGauge(gaugeFrac) {
-    const pct = (v) => 100 * gaugeFrac(v);
-    const pLand = pct(LAND_LIMIT_SPEED), pLost = pct(LOST_SPEED);
+  function layoutGauge(gaugeFrac, sp = STD_SPEEDS) {
+    const pct = (v) => 100 * gaugeFrac(v / sp.scale);
+    const pLand = pct(sp.landLimit), pLost = pct(sp.lost);
     el.zDrop.style.cssText = `bottom:0;height:${pLand}%`;
     el.zOrbit.style.cssText = `bottom:${pLand}%;height:${pLost - pLand}%`;
     el.zEsc.style.cssText = `bottom:${pLost}%;height:${100 - pLost}%`;
-    setStyle(el.gCirc, 'bottom', `${pct(CIRCULAR_SPEED)}%`);
+    setStyle(el.gCirc, 'bottom', `${pct(sp.ring)}%`);
     setStyle(el.lDrop, 'bottom', `${pLand / 2}%`);
     setStyle(el.lOrbit, 'bottom', `${(pLand + pLost) / 2}%`);
     setStyle(el.lEsc, 'bottom', `${(pLost + 100) / 2}%`);

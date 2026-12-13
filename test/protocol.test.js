@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkFromClient, checkFromHost, decodeSnapshot, cmdMsg, hello, PROTOCOL } from '../src/net/protocol.js';
-import { createMatch, snapshot, step } from '../src/sim/index.js';
+import { C, createMatch, snapshot, step } from '../src/sim/index.js';
 
 const s = Math.SQRT1_2;
 const goodThrow = { t: 'cmd', seq: 3, seat: 1, type: 'throw', dir: [s, s, 0], power: 7.3 };
@@ -28,7 +28,7 @@ test('malformed and illegal client messages are refused without throwing', () =>
     null, undefined, 42, 'cmd', [], [goodThrow], {}, { t: 7 }, { t: 'nonsense' }, { t: 'welcome', v: 1, ok: true },
     hostile,
     { ...goodThrow, power: NaN }, { ...goodThrow, power: Infinity }, { ...goodThrow, power: '7' },
-    { ...goodThrow, power: 1 }, { ...goodThrow, power: 12.5 }, { ...goodThrow, power: -3 },
+    { ...goodThrow, power: 1 }, { ...goodThrow, power: C.MAX_THROW_SPEED + 0.5 }, { ...goodThrow, power: -3 },
     { ...goodThrow, dir: [1, 1, 0] }, { ...goodThrow, dir: [0.5, 0, 0] }, { ...goodThrow, dir: [0, 0, 0] },
     { ...goodThrow, dir: [NaN, 0, 1] }, { ...goodThrow, dir: [1, 0] }, { ...goodThrow, dir: [1, 0, 0, 0] },
     { ...goodThrow, dir: huge }, { ...goodThrow, dir: '1,0,0' }, { ...goodThrow, dir: { 0: 1, 1: 0, 2: 0, length: 3 } },
@@ -63,7 +63,7 @@ test('host messages are checked too: bad snapshots and events are refused', () =
     mutate((c) => { c.s[10][0] = [2, 1, 2, 3]; }),   // flying rock, too short
     mutate((c) => { c.s[10][0] = [1, 7]; }),         // held by nobody
     mutate((c) => { c.s[10][0] = [9, 0, 0, 0]; }),   // unknown rock kind
-    mutate((c) => { c.s[9][0][0] = 16; }),           // says an aim power follows; none does
+    mutate((c) => { c.s[9][0][0] ^= 16; }),          // says an aim power follows when none does (or the reverse)
     mutate((c) => { c.s = 'snapshot'; }),
     mutate((c) => { c.z = -5; }),
   ];

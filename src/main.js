@@ -18,11 +18,12 @@
 //   ?demo=1               computer players on every seat; you watch
 //   ?players=2|3|4        seats in a solo match (default 4)
 //   ?lag=<ms>             a pretend slow link in solo play: one-way delay, 20% jitter, 3% lost
+//   ?world=<id>&wseed=N   the world of a solo match (default standard; its seed defaults to ?seed)
 // In solo play the game clock stops while paused, and everything (host, link, client) reads it,
 // so a pause freezes the whole pretend network too. A room's clock never stops: it is everyone's.
 // window.__moonshot exposes the sessions for checks.
 import './ui/errors.js';
-import { C, findThreats, hasNaN } from './sim/index.js';
+import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED } from './sim/index.js';
 import { HostSession } from './net/host.js';
 import { ClientSession } from './net/client.js';
 import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport } from './net/transports.js';
@@ -83,6 +84,8 @@ const playersParam = parseInt(params.get('players'), 10);
 const SEATS = playersParam >= C.MIN_SEATS && playersParam <= C.MAX_SEATS ? playersParam : 4;
 const lagParam = parseFloat(params.get('lag'));
 const LAG = Number.isFinite(lagParam) && lagParam > 0 ? Math.min(2000, lagParam) : 0;
+const wseedParam = parseInt(params.get('wseed'), 10);
+const soloRules = () => ({ world: params.get('world') || 'standard', worldSeed: Number.isFinite(wseedParam) ? wseedParam >>> 0 : seed });
 const SOLO_NOW = DEMO || params.get('solo') === '1' || params.has('lag') || params.has('players');
 const AUTO = params.get('auto') === '1';
 const NAME_PARAM = params.get('name');
@@ -206,7 +209,7 @@ const input = createInput({
     stop: () => client && client.stop(),
     aim: (d) => client.aim(d),
     cancelAim: () => client && client.cancelAim(),
-    throwRock: (d, s) => client.throwRock(d, s),
+    throwRock: (d, s) => client.throwRock(d, s * gaugeSpeeds.scale), // the drag curve is laid out for the standard world
     noRock: () => hud.flashNoRock(mySeat()),
     key: (code, e) => {
       if (screen !== 'game') return;
@@ -238,7 +241,7 @@ function onResize() {
   render.resize();
   radar.resize();
   input.layout(render.width, render.height);
-  hud.layoutGauge(input.gaugeFrac);
+  hud.layoutGauge(input.gaugeFrac, gaugeSpeeds);
   radarTimer = 0;
 }
 addEventListener('resize', onResize);
@@ -291,7 +294,7 @@ function startSolo() {
   setSeatColors(null);
   render.recolorPlayers();
   colorsKey++;
-  host = new HostSession({ clock: sched.now, seats: SEATS, seed, botsFill: true });
+  host = new HostSession({ clock: sched.now, seats: SEATS, seed, botsFill: true, rules: soloRules() });
   const [a, b] = link.pair();
   host.accept(a, { owner: true });
   client = new ClientSession(b, { clock: sched.now, spectate: DEMO, name: myName });
@@ -665,13 +668,24 @@ function advance() {
   }
 }
 
+/** The world's speeds for the gauge, and the drag curve's scale to them (it is laid out for the standard world). */
+const gaugeSpeeds = { ring: CIRCULAR_SPEED, landLimit: LAND_LIMIT_SPEED, lost: LOST_SPEED, scale: 1, key: '' };
+function worldSpeeds() {
+  const W = worldOfRules(client ? client.rules : null);
+  if (gaugeSpeeds.key !== W.key) {
+    Object.assign(gaugeSpeeds, { ring: W.ring, landLimit: W.landLimit, lost: W.lost, scale: W.ring / CIRCULAR_SPEED, key: W.key });
+    hud.layoutGauge(input.gaugeFrac, gaugeSpeeds);
+  }
+  return gaugeSpeeds;
+}
+
 const shownAim = { u: null, dir: null, speed: 0 };
 /** The aim to draw: yours while you drag, or a watched computer player's while it aims. */
 function currentAim(seat) {
   const v = view();
   const mine = me();
   if (input.aim.active && input.aim.valid && mine) {
-    shownAim.u = mine.u; shownAim.dir = input.aim.dir; shownAim.speed = input.aim.speed;
+    shownAim.u = mine.u; shownAim.dir = input.aim.dir; shownAim.speed = input.aim.speed * gaugeSpeeds.scale;
     return shownAim;
   }
   const pl = v.players[seat];
@@ -714,6 +728,7 @@ function draw(now) {
     threatTimer = LOOP.THREAT_EVERY;
     threats = findThreats(v, seat, LOOP.THREAT_HORIZON, LOOP.THREAT_RADIUS, threats);
   }
+  hudOpts.speeds = worldSpeeds();
   const aim = currentAim(seat);
   const t0 = performance.now();
   drawOpts.dt = dt; drawOpts.clock = clock; drawOpts.followSeat = seat; drawOpts.turn = input.turn(); drawOpts.aim = aim;

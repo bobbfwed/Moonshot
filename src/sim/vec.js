@@ -83,9 +83,9 @@ export function slide(u, w, s) {
   return [u2, w2];
 }
 
-/** Great-circle distance on the planet's surface between two unit vectors (in units). */
-export function surfaceDist(a, b) {
-  return C.R * Math.acos(Math.max(-1, Math.min(1, dot(a, b))));
+/** Great-circle distance between two unit vectors on a sphere of radius R (in units). */
+export function surfaceDist(a, b, R = C.R) {
+  return R * Math.acos(Math.max(-1, Math.min(1, dot(a, b))));
 }
 
 /**
