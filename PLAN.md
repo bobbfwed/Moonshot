@@ -34,7 +34,12 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
 - (owner) Commits are authored as Brandon Nimon <bnimon@gmail.com>. Commit after every round of
   changes. Push after each significant update, so the owner can try the latest version on his
   phone while away.
-- (owner) The first version with working online play, lobby and chat is 0.1.00.
+- (owner) Versions: everything in the build order of section 4 is the initial work and stays below
+  0.1.00 (releases 0.0.01, 0.0.02 and so on). When all of it is complete, that version is 0.1.00.
+  (This replaces an earlier answer that online play would be 0.1.00. Three releases were pushed
+  under the numbers 0.1.00, 0.1.01 and 0.1.02 before the owner corrected this; they are now
+  0.0.03, 0.0.04 and 0.0.05. The commit messages of that time still carry the old numbers, since
+  history is never rewritten; CHANGELOG.md has the table.)
 - (owner) While the owner is away: build his list first, then add what play-testing shows makes
   the game more fun; write every such decision here with its reason so it can be undone.
 - (owner) Worlds a host can choose: a set of sizes and gravities (a small fast moon, the standard
@@ -57,7 +62,7 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
   The earlier game Towers and Tunnels wrote its own renderer for speed with hundreds of workers;
   Moonshot draws a few dozen objects, so a library costs nothing that matters and saves much.
 
-### Online play (0.1.00), decided while building it
+### Online play (0.0.03), decided while building it
 - Snapshots travel on a second, unreliable connection per player (no resending, any order), so a
   lost one never holds up the next. Everything that must arrive (commands, lobby, chat) uses the
   reliable one. If the second connection cannot open, snapshots fall back to the reliable one.
@@ -75,7 +80,7 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
 - A join that gets no answer for 20 seconds is reported as "no such room": the public
   introduction service does not always say that a room does not exist.
 
-### Sound and settings (0.1.01), decided while building it
+### Sound and settings (0.0.04), decided while building it
 - Your own throw sounds when you let go, not when the host confirms it: waiting made it feel late.
 - Other players' sounds are always quieter than your own, and quieter and duller the further
   round the world they are.
@@ -89,7 +94,7 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
 - The service worker does nothing; it exists only so a phone offers "install". There is no
   offline play.
 
-### Worlds and terrain (0.1.02), decided while building it
+### Worlds and terrain (0.0.05), decided while building it
 - The seven worlds are standard, pebble, giant, rift, cinder, frost and twin; `docs/WORLDS.md`
   describes the data and how to add one. Until the lobby offers them, a solo match takes
   `?world=<id>`.
@@ -169,11 +174,11 @@ One release per push. Every commit message ends with the release it belongs to.
 |---|---|---|---|
 | 0 | The single-device toy, published | 0.0.01 | done, pushed |
 | 1 | Multiplayer-ready core: host and client parts, 2-4 seats, rounds and matches, solo play through the same path with simulated lag | 0.0.02 | done, pushed |
-| 2 | Online play: connections, relay, room codes, menu, lobby, chat, lost-connection handling | 0.1.00 | done, pushed |
-| 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon (done, 0.1.02); the host choosing a world in the lobby (next) | 0.1.02 | mostly done |
+| 2 | Online play: connections, relay, room codes, menu, lobby, chat, lost-connection handling | 0.0.03 | done, pushed |
+| 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon (done, 0.0.05); the host choosing a world in the lobby (next) | 0.0.05 | mostly done |
 | 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | | planned |
 | 5 | Moves and rocks: jump, catch, the special rock kinds | | planned |
-| 6 | Sound effects, settings, install as an app (done, 0.1.01); a pass on real phones (open) | 0.1.01 | mostly done |
+| 6 | Sound effects, settings, install as an app (done, 0.0.04); a pass on real phones (open) | 0.0.04 | mostly done |
 | 7 | Rejoining, the host handing over when he leaves, tuning by many matches | | planned |
 
 ## 5. Open questions for the owner
