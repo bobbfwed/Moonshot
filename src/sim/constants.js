@@ -73,6 +73,13 @@ export const C = Object.freeze({
   KNOCK_UP: 2.5,            // u/s upward
   KNOCK_STUN: 0.3,          // s after landing before the player can act again
   SPECIAL_SPAWN_CLEAR: 5,   // at a round's start no special rock lies this close to a spawn (units)
+  // Ring shots (0.0.09): a hit by a rock whose sweep about the world's centre since it was thrown
+  // (summed step by step along its flight; a splitter's part carries on its splitter's sweep) is at
+  // least RING_SHOT_MIN and at most RING_SHOT_MAX: three quarters of the way round, within its first
+  // pass. A rock that has circled further is an ordinary hit (the owner's decision: rocks left circling
+  // for laps hit by luck, and counted that way they gave 38% of Respawn's points).
+  RING_SHOT_MIN: 1.5 * Math.PI,   // 270 degrees
+  RING_SHOT_MAX: 2.5 * Math.PI,   // 450 degrees
 });
 
 /** Teams: -1 for free-for-all, else 0 (team A, the ring) or 1 (team B, the diamond). */
@@ -132,6 +139,9 @@ export const LAND_LIMIT_SPEED = Math.sqrt(2 * MU * LAND_R / (R0 * (R0 + LAND_R))
 // Above circular speed r0 is the periapsis; the apoapsis passes ESCAPE_R (and the rock is
 // removed) when v^2 >= 2*MU*ESCAPE_R / (r0*(r0+ESCAPE_R)).
 export const LOST_SPEED = Math.sqrt(2 * MU * C.ESCAPE_R / (R0 * (R0 + C.ESCAPE_R)));
+
+/** True if a rock's sweep (radians since the throw) makes a hit a ring shot: within [C.RING_SHOT_MIN, C.RING_SHOT_MAX]. */
+export const isRingSweep = (sweep) => sweep >= C.RING_SHOT_MIN - 1e-9 && sweep <= C.RING_SHOT_MAX + 1e-9;
 
 /** Seconds to whole steps. */
 export const ticksFor = (secs) => Math.round(secs / C.DT);

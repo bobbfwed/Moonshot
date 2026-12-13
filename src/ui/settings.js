@@ -1,7 +1,8 @@
 // The settings panel, over everything: sound (master, game and interface volumes, each slider
 // playing a short sample when let go, and the mute), the controls (a joystick or a tap on the
-// planet to walk, and the joystick's side), graphics (the render scale), the screen kept awake
-// during a match, and the game's version with a link to the project page. Opened from the
+// planet to walk, and the joystick's side), feedback (0.0.09: vibration where the browser can,
+// the camera's shake when you are hit, and bringing back the first-game coach), graphics (the render
+// scale), the screen kept awake during a match, and the game's version with a link to the project page. Opened from the
 // gear on the menu, in the lobby and in the game menu; closed by its own button, Escape, or a tap
 // outside it. Every change takes effect at once and is kept in this browser (src/audio/groups.js,
 // src/ui/prefs.js).
@@ -10,7 +11,7 @@
 // Only this file's own icons go in as markup; every other text with textContent.
 import { h, setText, setClass } from './dom.js';
 import { GROUPS } from '../audio/groups.js';
-import { RENDER_SCALES, controlScheme, touchFirst } from './prefs.js';
+import { RENDER_SCALES, controlScheme, touchFirst, shakeOn, reducedMotion, canVibrate } from './prefs.js';
 import { versionText } from '../version.js';
 
 export const PROJECT_URL = 'https://github.com/bobbfwed/Moonshot';
@@ -37,9 +38,10 @@ const SCALE_TIPS = {
  * @param {Object|null} o.sound      src/audio/sound.js, or null if sound could not start
  * @param {Object} o.prefs           src/ui/prefs.js prefs()
  * @param {boolean} o.wakeAvailable  the browser can keep the screen on
+ * @param {Function} [o.coachAgain] brings back the first-game coach (0.0.09)
  * @returns {{ el, open(), close(), refresh(), isOpen: boolean }}
  */
-export function createSettings(root, { sound, prefs, wakeAvailable }) {
+export function createSettings(root, { sound, prefs, wakeAvailable, coachAgain = null }) {
   let isOpen = false;
   let opener = null;
 
@@ -98,6 +100,15 @@ export function createSettings(root, { sound, prefs, wakeAvailable }) {
   const side = seg('STICK SIDE', ['left', 'right'], { left: 'LEFT', right: 'RIGHT' }, (v) => prefs.set('stickSide', v),
     { left: 'For the left hand: the joystick on the left, jump and catch on the right (with tap to walk, jump and catch on the left)', right: 'The joystick on the right, jump and catch on the left (with tap to walk, jump and catch on the right)' });
   sync.push(() => side.show(prefs.get('stickSide')));
+  // Feedback (0.0.09): vibration only where the browser can; the shake's default follows the system's reduced motion.
+  const vib = canVibrate() ? seg('VIBRATION', [true, false], { true: 'ON', false: 'OFF' }, (v) => prefs.set('vibrate', v), { true: 'A short buzz when you are hit or your rock hits', false: 'No vibration' }) : null;
+  if (vib) sync.push(() => vib.show(prefs.get('vibrate')));
+  const shake = seg('SCREEN SHAKE', ['on', 'off'], { on: 'ON', off: 'OFF' }, (v) => prefs.set('shake', v), { on: 'The view jolts when you are hit', off: 'The view stays still' });
+  sync.push(() => shake.show(shakeOn(prefs.get('shake'), reducedMotion()) ? 'on' : 'off'));
+  let coachNote = null;
+  const coachBtn = h('button', { type: 'button', class: 'btn wide set-coach', id: 'set-coach', title: 'The moving pictures of the first game, once more', onclick: () => { if (coachAgain) coachAgain(); setText(coachNote, 'ON'); } }, 'SHOW THE COACH AGAIN');
+  coachNote = h('span', { class: 'set-val' });
+  const coachRow = h('div', { class: 'set-line' }, coachBtn, coachNote);
   const wakeNote = h('p', { class: 'set-note' }, wakeAvailable ? 'The screen stays on during a match.' : 'The screen stays on during a match where the browser allows it (this one does not).');
 
   // ---- The panel ------------------------------------------------------------------------------------
@@ -109,6 +120,7 @@ export function createSettings(root, { sound, prefs, wakeAvailable }) {
     h('div', { class: 'set-body' },
       soundBox,
       h('div', { class: 'set-group', id: 'set-controls' }, h('small', null, 'CONTROLS'), controls.row, side.row),
+      h('div', { class: 'set-group', id: 'set-feel' }, h('small', null, 'FEEDBACK'), vib ? vib.row : null, shake.row, coachRow),
       h('div', { class: 'set-group' }, h('small', null, 'GRAPHICS'), scale.row),
       h('div', { class: 'set-group' }, h('small', null, 'SCREEN'), wake.row, wakeNote)),
     h('footer', { class: 'set-foot' }, h('span', { class: 'set-version' }, `v${versionText()}`), link));

@@ -5,7 +5,7 @@
 //
 // A snapshot is a plain array of numbers (rounded) so it stays small as JSON:
 //   [SNAP_VERSION, tick, phase, phaseEndTick, round, playStartTick, winnersMask, reason,
-//    matchWinnersMask, matchFlags, players, rocks, frags]
+//    matchWinnersMask, matchFlags, players, rocks, frags, stats]
 //   phase: 0 countdown, 1 play, 2 roundEnd, 3 matchEnd.
 //   reason: 0 none, 1 last, 2 time, 3 target (Respawn's score target), 4 sudden (sudden death).
 //   winnersMask / matchWinnersMask: bit s set for seat s. matchFlags: 1 sudden death.
@@ -35,6 +35,10 @@
 //     [6, owner, seq]                             a splitter whose parts are flying
 //   frags = [[slot, x, y, z, vx, vy, vz], ...]    the splitters' parts in flight (slot: the part's
 //                                                 place in the pool, three per splitter in rock order)
+//   stats (version 4, 0.0.09): 0, except once the match has ended (phase matchEnd): per seat
+//     [throws, hits, rings, catches, best, alive]: ring shots on opponents, rocks caught, the longest
+//     flight of a thrown rock that hit an opponent (s, 2 decimals) and time in play (whole s), for
+//     the awards on the end panel.
 import { C } from './constants.js';
 import { rockStep, rockContact, groundBelow, handRadius, CONTACT } from './physics.js';
 import { worldOf } from './worlds.js';
@@ -42,7 +46,7 @@ import { tangentInto } from './vec.js';
 import { height } from './terrain.js';
 import { KIND, kindOf } from './rocks.js';
 
-export const SNAP_VERSION = 3;
+export const SNAP_VERSION = 4;
 /** Rocks carry their thrower's command number modulo this (it keeps snapshots small). */
 export const SEQ_MOD = 65536;
 export const PHASE_CODES = Object.freeze(['countdown', 'play', 'roundEnd', 'matchEnd']);
@@ -54,7 +58,13 @@ export const PF_MAX = 16383;
 /** Where things are in a player's entry. */
 export const P_FIELDS = Object.freeze({ FLAGS: 0, LIVES: 1, CARRIED: 2, WINS: 3, HITS: 4, PLACE: 5, INVULN: 6, U: 7, F: 10, SCORE: 13, RESPAWN: 14, T: 15 });
 /** Where the player, rock and part lists are in a snapshot. */
-export const S_FIELDS = Object.freeze({ FLAGS: 9, PLAYERS: 10, ROCKS: 11, FRAGS: 12, LENGTH: 13 });
+export const S_FIELDS = Object.freeze({ FLAGS: 9, PLAYERS: 10, ROCKS: 11, FRAGS: 12, STATS: 13, LENGTH: 14 });
+/** Where things are in a seat's stats entry (sent once the match has ended). */
+export const ST_FIELDS = Object.freeze({ THROWS: 0, HITS: 1, RINGS: 2, CATCHES: 3, BEST: 4, ALIVE: 5, LENGTH: 6 });
+
+/** A seat's counters for the awards, as the snapshot carries them. */
+export const statsEntry = (pl) => [pl.throws || 0, pl.hits || 0, pl.rings || 0, pl.catches || 0,
+  Math.round((pl.flightBest || 0) * C.DT * 100) / 100, Math.round((pl.aliveTicks || 0) * C.DT)];
 /** Matchwide flags (the header's matchFlags). */
 export const MF = Object.freeze({ SUDDEN: 1 });
 /** Rock entry kinds. */
@@ -138,7 +148,8 @@ export function snapshot(state) {
   }
   return [SNAP_VERSION, state.tick, PHASE_CODES.indexOf(state.phase), state.phaseEndTick, state.round,
     state.playStartTick, maskOf(state.winners), Math.max(0, REASON_CODES.indexOf(state.endReason)),
-    maskOf(state.matchWinners), state.sudden ? MF.SUDDEN : 0, players, rocks, frags];
+    maskOf(state.matchWinners), state.sudden ? MF.SUDDEN : 0, players, rocks, frags,
+    state.phase === 'matchEnd' ? state.players.map(statsEntry) : 0];
 }
 
 /** A view player (the fields drawing needs, with arrays made once). */
@@ -167,7 +178,7 @@ function newViewFrag(id) {
 /** An empty view, ready for applySnapshot(). */
 export function createView() {
   return { tick: 0, t: 0, rockT: 0, phase: 'countdown', phaseEndTick: 0, round: 0, playStartTick: 0, winners: [],
-    endReason: '', matchWinners: [], sudden: false, players: [], rocks: [], frags: [] };
+    endReason: '', matchWinners: [], sudden: false, players: [], rocks: [], frags: [], stats: null };
 }
 
 /**
@@ -186,6 +197,8 @@ export function applySnapshot(view, snap, W = worldOf(view)) {
   view.endReason = REASON_CODES[snap[7]];
   seatsOf(snap[8], view.matchWinners);
   view.sudden = !!(snap[9] & MF.SUDDEN);
+  // The awards' counters, once the match has ended (the snapshot's own lists, kept as they are).
+  view.stats = Array.isArray(snap[S_FIELDS.STATS]) ? snap[S_FIELDS.STATS] : null;
   const ps = snap[10], rs = snap[11], fs = snap[12] || [];
   while (view.players.length < ps.length) view.players.push(newViewPlayer(view.players.length));
   view.players.length = ps.length;

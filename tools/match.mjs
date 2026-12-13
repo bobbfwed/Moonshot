@@ -90,6 +90,10 @@ async function main() {
     step('the match ends for both with the same table', JSON.stringify(th) === JSON.stringify(tg) && th.winners.length > 0, `host ${JSON.stringify(th)}, guest ${JSON.stringify(tg)}`);
     const shown = await guest.eval('!document.querySelector("#match-end").classList.contains("hidden") && document.querySelectorAll("#match-end .sb-row").length');
     step('the guest\'s end panel shows the table', shown >= 4, `${shown} rows`);
+    // The awards (0.0.09): worked out by each page from the counters the host sent; the same on both.
+    const AWARDS = 'JSON.stringify([...document.querySelectorAll("#match-end .aw")].map((e) => [e.className, e.dataset.seat, e.textContent]))';
+    const ah = JSON.parse(await host.eval(AWARDS)), ag = JSON.parse(await guest.eval(AWARDS));
+    step('both pages show the same awards at the end', ah.length >= 1 && ah.length <= 3 && JSON.stringify(ah) === JSON.stringify(ag), `host ${JSON.stringify(ah)}, guest ${JSON.stringify(ag)}`);
     await moves(host, guest, step);
     const errs = [...host.errors, ...guest.errors, ...(await host.eval('__moonshot.errors')), ...(await guest.eval('__moonshot.errors'))];
     step('no page errors', errs.length === 0, errs.slice(0, 3).join(' | '));
@@ -169,6 +173,53 @@ async function moves(host, guest, step) {
   step(`moves: the guest caught the host's throw (power ${aimed.best.toFixed(2)}, passing ${aimed.bd.toFixed(2)} from him as the host saw him)`, has(hm, 'caught', G) && has(gm, 'caught', G));
   step('moves: the guest stepped on the host\'s mine (both saw the blast and the hit)', has(hm, 'blast', -1) && has(gm, 'blast', -1) && has(hm, 'hit', G, 'mine') && has(gm, 'hit', G, 'mine'));
   step('moves: both pages agree on every outcome', key(hm) === key(gm), `host ${key(hm)} / guest ${key(gm)}`);
+  await ringShot(host, guest, step, H, G);
+}
+
+/**
+ * A ring shot (0.0.09): the host throws at ring speed the long way round; the guest stands where its
+ * path comes back down to body height most of a lap later (found by flying the throw with the game's
+ * own predictor over the world's terrain, among 36 directions, inside the ring-shot window of
+ * C.RING_SHOT_MIN to C.RING_SHOT_MAX); it hits him, and both pages must say it was a ring shot.
+ */
+async function ringShot(host, guest, step, H, G) {
+  const REC = `(() => { window.__rings = []; __moonshot.client.on('fx', (evs) => { for (const e of evs) if (e.type === 'hit') window.__rings.push([e.tick, e.seat, e.by, e.ring === true]); }); return true; })()`;
+  await host.eval(REC); await guest.eval(REC);
+  await sleep(2000); // the mine's hit leaves him unhittable for a moment
+  const plan = await host.eval(`(async () => { const sim = await import('./src/sim/index.js'); const st = __moonshot.host.state, W = sim.getWorld(st.rules.world, st.rules.worldSeed);
+    const h = st.players[${H}], g = st.players[${G}];
+    const sweepOf = (a, b) => Math.atan2(Math.hypot(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]), a[0] * b[0] + a[1] * b[1] + a[2] * b[2]);
+    for (let k = 0; k < 36; k++) {
+      const a = 2 * Math.PI * k / 36, t0 = sim.anyPerp(h.u), t1 = sim.cross(h.u, t0);
+      const dir = sim.norm([t0[0] * Math.cos(a) + t1[0] * Math.sin(a), t0[1] * Math.cos(a) + t1[1] * Math.sin(a), t0[2] * Math.cos(a) + t1[2] * Math.sin(a)]);
+      const ls = sim.launchState(W, h.u, dir, W.ring);
+      let sw = 0, prev = ls.p.slice(), spot = null;
+      sim.predictPath(W, ls.p, ls.v, { duration: 14, t0: st.t, onStep: (p) => { sw += sweepOf(prev, p); prev = p.slice();
+        // Inside the ring-shot window (sim.C.RING_SHOT_MIN..MAX), with a margin, and before it comes back over the host.
+        if (sw < sim.C.RING_SHOT_MIN + 0.2 || sw > Math.min(1.9 * Math.PI, sim.C.RING_SHOT_MAX - 0.2)) return false;
+        const u = sim.norm(p), r = Math.hypot(p[0], p[1], p[2]), ht = r - W.radius - sim.height(W, u);
+        if (ht > 0.35 && ht < 1.1 && !sim.blockedAt(W, u, 0.5)) { spot = u; return true; } return false; } });
+      if (spot) return { dir, spot };
+    }
+    return null; })()`);
+  if (!plan) { step('ring shot: a path round the world was found', false); return; }
+  // The guest stands there, still, hittable; the host holds a plain rock and throws it.
+  await host.eval(`(async () => { const sim = await import('./src/sim/index.js'); const st = __moonshot.host.state, W = sim.getWorld(st.rules.world, st.rules.worldSeed);
+    const g = st.players[${G}], h = st.players[${H}], u = ${JSON.stringify(plan.spot)};
+    g.u = u; g.gh = sim.height(W, u); g.target = null; g.path = null; g.vel = [0, 0, 0]; g.invuln = 0; g.lives = 9; h.lives = 9;
+    for (const r of st.rocks) if (r.mode === 'held' && r.holder === ${H}) { r.mode = 'ground'; r.holder = -1; }
+    const rk = st.rocks.find((r) => r.mode === 'ground' && r.kind === 0); rk.mode = 'held'; rk.holder = ${H}; h.carried = 1; h.hand = [rk.id];
+    return true; })()`);
+  await sleep(800);
+  await host.eval(`(async () => { const sim = await import('./src/sim/index.js'); const c = __moonshot.client, W = sim.getWorld(c.rules.world, c.rules.worldSeed); c.throwRock(${JSON.stringify(plan.dir)}, W.ring); return true; })()`);
+  await host.waitFor(`window.__rings.some((e) => e[1] === ${G} && e[2] === ${H})`, 20000, 300).catch(() => {});
+  await sleep(800);
+  const hr = JSON.parse(await host.eval('JSON.stringify(window.__rings)')), gr = JSON.parse(await guest.eval('JSON.stringify(window.__rings)'));
+  const hit = (l) => l.find((e) => e[1] === G && e[2] === H);
+  const a = hit(hr), b = hit(gr);
+  const rings = JSON.parse(await host.eval(`JSON.stringify(__moonshot.host.state.players.map((p) => p.rings))`));
+  step('ring shot: the host\'s ring-speed throw came round and hit the guest, and both pages say it was a ring shot', !!a && !!b && a[3] === true && b[3] === true && a[0] === b[0] && rings[H] >= 1,
+    `host ${JSON.stringify(a)}, guest ${JSON.stringify(b)}, ring shots counted ${JSON.stringify(rings)}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

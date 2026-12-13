@@ -336,8 +336,7 @@ html, body {
 .end-sub { color: var(--muted); margin: 4px 0 12px; letter-spacing: 0.1em; }
 .end-buttons { display: flex; gap: 8px; justify-content: center; }
 
-/* ---------- hit flash ---------- */
-#hud.hurt { box-shadow: inset 0 0 80px rgba(255, 90, 95, 0.45); }
+/* ---------- hit flash (0.0.09: #edge, below) ---------- */
 
 /* ---------- rotate overlay ---------- */
 #rotate {
@@ -1116,8 +1115,9 @@ body:not([data-screen="game"]) .notice.standing { display: none; }
 #hud.ctl-stick.side-left #radar-wrap { left: auto; right: var(--pad); }
 #hud.ctl-stick.side-left #board { left: auto; right: calc(var(--pad) + var(--radar-up) + 8px); }
 
-/* Watching: the moves are of no use. */
+/* Watching: the moves are of no use (0.0.09: the gauge too). */
 #hud.spectating #pad, #hud.spectating #stick { opacity: 0.3; }
+#hud.spectating #gauge { opacity: 0.22; }
 
 /* The rock kinds' marks (chips and help): plain a diamond, heavy an amber square, a splitter a teal
    triangle, a mine a round disc with a light. Filled while in hand. */
@@ -1144,3 +1144,112 @@ body:not([data-screen="game"]) .notice.standing { display: none; }
 #hud.ctl-tap.side-left #radar-wrap { left: auto; right: var(--pad); }
 #hud.ctl-tap.side-left #gauge { bottom: calc(var(--pad) + 138px + 12px); }
 @media (min-height: 501px) and (min-width: 901px) { #hud.ctl-tap.side-left #gauge { bottom: calc(var(--pad) + 196px + 12px); } }
+
+/* ======================================================================================
+   Feel and feedback (0.0.09): the hit feed beside Respawn's scoreboard (where the scoreboard
+   would be when there is none; with the joystick beside the gauge), the red flash at the screen's edge, the mark at the centre when
+   your rock hits, points rising from a chip, the eye on the chip you watch, the awards on the
+   end panel, and the first-game coach (its layer, its x, the ghost fill on the gauge, the
+   joystick's pulse and ghost thumb, the ORBIT mark's pulse).
+   ====================================================================================== */
+#hud { --board-w: 168px; }
+@media (max-height: 500px), (max-width: 900px) { #hud { --board-w: 136px; } }
+#feed { position: absolute; top: calc(var(--top-h, 46px) + var(--pad) + 4px); left: var(--pad); display: flex; flex-direction: column; align-items: flex-start; gap: 3px; pointer-events: none; }
+#hud.has-board #feed { left: calc(var(--pad) + var(--board-w) + 8px); }
+/* With the joystick the radar is up under the top bar with the scoreboard beside it, and the feed beside the
+   scoreboard came over the player at 640x360: it goes beside the gauge instead (the other upper corner). */
+#hud { --gauge-w: 104px; }
+@media (max-height: 500px), (max-width: 900px) { #hud { --gauge-w: 96px; } }
+#hud.ctl-stick #feed { left: auto; right: calc(var(--pad) + var(--gauge-w) + 8px); align-items: flex-end; }
+#hud.ctl-stick.side-left #feed { right: auto; left: calc(var(--pad) + var(--gauge-w) + 8px); align-items: flex-start; }
+.fd { display: flex; align-items: center; gap: 5px; height: 22px; padding: 0 7px; border-radius: 8px; background: rgba(19, 26, 43, 0.74); border: 1px solid var(--border); }
+.fd.fd-ring { border-color: rgba(255, 210, 122, 0.65); box-shadow: 0 0 8px rgba(255, 210, 122, 0.25); }
+.fm { display: inline-flex; align-items: center; gap: 3px; min-width: 10px; }
+.fm i { display: block; width: 10px; height: 10px; border-radius: 2px; background: var(--c); }
+.fm .tm { width: 8px; height: 8px; border-width: 1.5px; }
+.fm .tm.b { width: 6px; height: 6px; }
+.fd-how { display: inline-flex; }
+.fico { width: 16px; height: 16px; display: block; overflow: visible; }
+.fico .i-plain { fill: var(--text); }
+.fico .i-heavy { fill: #5A4520; stroke: var(--amber); stroke-width: 1.5; }
+.fico .i-split { fill: var(--teal); }
+.fico .i-mine { fill: #2A3142; stroke: var(--text); stroke-width: 1.2; }
+.fico .i-mine-l { fill: var(--coral); }
+.fico .i-meteor { fill: #FF7A3C; }
+.fico .i-trail { fill: none; stroke: #FF7A3C; stroke-width: 1.3; stroke-linecap: round; opacity: 0.75; }
+.fico .i-lava { fill: #FF6A2C; }
+.fico .i-ring { fill: none; stroke: #FFD27A; stroke-width: 1.4; }
+.fico .i-line { fill: none; stroke: var(--text); stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.fico .i-dot { fill: var(--text); }
+@media (max-height: 500px) {
+  .fd { height: 19px; padding: 0 5px; gap: 4px; }
+  .fico { width: 14px; height: 14px; }
+  .fm i { width: 9px; height: 9px; }
+}
+
+#edge { position: absolute; inset: 0; pointer-events: none; opacity: 0; box-shadow: inset 0 0 64px 8px rgba(255, 60, 70, 0.8); }
+#edge.on { animation: edgeflash 0.45s ease-out; }
+#edge.out { box-shadow: inset 0 0 110px 26px rgba(255, 50, 60, 0.9); }
+#edge.on.out { animation: edgeflash 0.9s ease-out; }
+@keyframes edgeflash { 0% { opacity: 1; } 100% { opacity: 0; } }
+
+#hitmark { position: absolute; left: 50%; top: 50%; width: 40px; height: 40px; margin: -20px 0 0 -20px; pointer-events: none; opacity: 0; }
+#hitmark .hm { width: 100%; height: 100%; display: block; fill: none; stroke: var(--text); stroke-width: 3; stroke-linecap: round; filter: drop-shadow(0 0 3px rgba(11, 16, 32, 0.9)); }
+#hitmark.ring .hm { stroke: #FFD27A; }
+#hitmark.on { animation: hitmark 0.38s ease-out; }
+@keyframes hitmark { 0% { opacity: 1; transform: scale(0.7); } 55% { opacity: 1; transform: scale(1.05); } 100% { opacity: 0; transform: scale(1.15); } }
+
+.peye { display: none; position: absolute; top: -7px; right: -5px; width: 19px; height: 14px; border-radius: 7px; background: var(--bg2); border: 1px solid var(--text); align-items: center; justify-content: center; pointer-events: none; z-index: 1; }
+.peye .ico.eye { width: 12px; height: 12px; stroke-width: 1.3; }
+.pchip.watch .peye { display: inline-flex; }
+.ppop { position: absolute; left: 50%; top: 100%; transform: translate(-50%, 0); font-weight: 700; font-size: 13px; color: var(--green); opacity: 0; pointer-events: none; text-shadow: 0 1px 6px rgba(11, 16, 32, 0.95); z-index: 1; }
+.ppop.two { color: #FFD27A; font-size: 15px; }
+.ppop.neg { color: var(--coral); }
+.ppop.on { animation: ppop 1.2s ease-out; }
+@keyframes ppop { 0% { opacity: 0; transform: translate(-50%, -4px); } 15% { opacity: 1; } 70% { opacity: 1; } 100% { opacity: 0; transform: translate(-50%, 16px); } }
+
+.awards { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: -4px auto 12px; }
+.aw { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px; border-radius: 9px; border: 1px solid var(--border); background: rgba(11, 16, 32, 0.5); }
+.aw .aw-pic .fico { width: 18px; height: 18px; }
+.aw .swatch { width: 10px; height: 10px; border-radius: 2px; background: var(--c); flex: none; }
+.aw-n { font-weight: 700; font-variant-numeric: tabular-nums; }
+.aw-ring { border-color: rgba(255, 210, 122, 0.55); }
+@media (max-height: 500px) {
+  .awards { margin: -2px auto 8px; gap: 6px; }
+  .aw { height: 24px; padding: 0 7px; }
+  .aw .aw-pic .fico { width: 15px; height: 15px; }
+}
+
+/* The coach (src/ui/coach.js). */
+#coach { position: absolute; inset: 0; pointer-events: none; }
+#coach .coach-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+#coach .c-line { stroke: var(--text); stroke-width: 1.5; stroke-dasharray: 4 4; opacity: 0; }
+#coach .c-origin { fill: none; stroke: var(--text); stroke-width: 1.5; opacity: 0; }
+#coach .c-tip { fill: rgba(244, 241, 234, 0.25); stroke: var(--text); stroke-width: 1.5; }
+#coach .c-core { fill: var(--text); }
+#coach .c-pointer { fill: var(--text); stroke: var(--bg); stroke-width: 1; stroke-linejoin: round; }
+#coach .c-ripple { fill: none; stroke: var(--text); stroke-width: 1.5; opacity: 0; }
+#coach-x { position: absolute; left: 0; top: 0; width: 36px; height: 36px; border-radius: 50%; opacity: 0.8; }
+#coach-x .ico { width: 16px; height: 16px; }
+.g-bar .g-ghost { position: absolute; left: 3px; right: 3px; bottom: 0; height: 0; background: var(--text); opacity: 0; border-radius: 1px; }
+#gauge.coach-throw, #gauge.coach-orbit { opacity: 1; }
+#gauge.coach-throw .g-ghost { opacity: 0.45; }
+#gauge.coach-orbit .z-orbit { animation: orbitlabel 1.6s ease-in-out 1; }
+#gauge.coach-orbit .g-bar .tick { animation: orbittick 1.6s ease-in-out 1; }
+@keyframes orbitlabel { 0%, 100% { transform: translateY(50%) scale(1); } 50% { transform: translateY(50%) scale(1.35); text-shadow: 0 0 10px var(--coral); } }
+@keyframes orbittick { 0%, 100% { opacity: 0.55; } 50% { left: -10px; right: -10px; height: 3px; opacity: 1; background: var(--coral); box-shadow: 0 0 10px var(--coral); } }
+#stick .stick-ghost { position: absolute; left: 50%; top: 50%; width: 46px; height: 46px; margin: -23px 0 0 -23px; border-radius: 50%; border: 2px solid rgba(244, 241, 234, 0.9); background: rgba(244, 241, 234, 0.18); opacity: 0; pointer-events: none; }
+#stick.coach { animation: stickpulse 1.3s ease-in-out infinite; }
+#stick.coach .stick-ghost { animation: stickghost 1.6s ease-in-out infinite; }
+@keyframes stickpulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(244, 241, 234, 0.1); border-color: rgba(244, 241, 234, 0.55); } 50% { box-shadow: 0 0 0 10px rgba(244, 241, 234, 0.28), 0 0 22px rgba(244, 241, 234, 0.35); border-color: rgba(244, 241, 234, 1); } }
+@keyframes stickghost { 0% { opacity: 0.2; transform: translate(0, 0); } 15% { opacity: 1; transform: translate(0, 0); } 65% { opacity: 1; transform: translate(0, -30px); } 100% { opacity: 0.2; transform: translate(0, -30px); } }
+@media (prefers-reduced-motion: reduce) {
+  #stick.coach, #stick.coach .stick-ghost { animation-duration: 3s; }
+}
+/* A short screen (a phone held sideways) and more than four players: the end panel's table in two
+   columns, so the panel with its awards fits without scrolling (640x360 with 8 players in teams). */
+@media (max-height: 420px) {
+  .tally.scores.many { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 18px; row-gap: 2px; min-width: 420px; }
+  .tally.scores.many .sb-team + .sb-row:not(.sb-team) { margin-top: 0; border-top: none; padding-top: 0; height: 19px; }
+  .tally.scores.many.teams .sb-row:nth-child(3), .tally.scores.many.teams .sb-row:nth-child(4) { margin-top: 3px; border-top: 1px solid var(--border); padding-top: 3px; height: 22px; }
+}

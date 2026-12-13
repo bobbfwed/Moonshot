@@ -68,7 +68,7 @@
 //   { kind: 'human', name, color, ready, conn, host }   conn: connected now; host: the room's owner
 //   { kind: 'bot', name, color, hold }   hold: playing for a person who dropped out (name is theirs)
 import {
-  C, COMMAND_TYPES, SNAP_VERSION, SEQ_MOD, PHASE_CODES, REASON_CODES, RK, RK_LEN, PF, PF_MAX, S_FIELDS, makeRules, WORLD_IDS, MODE_IDS,
+  C, COMMAND_TYPES, SNAP_VERSION, SEQ_MOD, PHASE_CODES, REASON_CODES, RK, RK_LEN, PF, PF_MAX, S_FIELDS, ST_FIELDS, makeRules, WORLD_IDS, MODE_IDS,
   LEVEL_IDS, DEFAULT_LEVEL, DEFAULT_RULES, ROCK_KINDS,
 } from '../sim/index.js';
 import { CHAT_RAW_MAX } from './chat.js';
@@ -80,9 +80,10 @@ import { GID_RE, KEY_RE, NONCE_RE, MAC_RE } from './knock.js';
  * commands, their events, rock kinds, the special-rocks setting; snapshot version 3. 6 (0.0.08):
  * the room outlives its host: the generation, the heir and his address, checkpoints, the hand-over,
  * the hold, room tokens in the hello. 7 (0.0.08): the link key in the welcome (gid, key), the knock and
- * its answers (proof, not-room). 5 and 6 were versions of 0.0.08 never published.
+ * its answers (proof, not-room). 5 and 6 were versions of 0.0.08 never published. 8 (0.0.09): ring
+ * shots (ring: true on a hit event), snapshot version 4 (the awards' counters once a match has ended).
  */
-export const PROTOCOL = 7;
+export const PROTOCOL = 8;
 /** The highest generation a message may carry (a counter, not a limit on hand-overs). */
 export const GEN_MAX = 1e6;
 /** Longest address (a PeerJS id or a channel name; see src/net/transports.js). */
@@ -408,7 +409,7 @@ function checkEvent(ev) {
   if (ev.kind !== undefined) { if (!isInt(ev.kind, 0, KIND_MAX)) return null; c.kind = ev.kind; }
   if (ev.cause !== undefined) { if (!HIT_CAUSES.includes(ev.cause)) return null; c.cause = ev.cause; }
   if (ev.charge !== undefined) { if (!isNum(ev.charge, 0, 1)) return null; c.charge = ev.charge; }
-  for (const k of ['drop', 'frag']) if (ev[k] !== undefined) c[k] = ev[k] === true;
+  for (const k of ['drop', 'frag', 'ring']) if (ev[k] !== undefined) c[k] = ev[k] === true;
   if (ev.score !== undefined) { if (!isInt(ev.score, -1e6, 1e6)) return null; c.score = ev.score; }
   for (const k of ['speed', 'delay', 'back']) if (ev[k] !== undefined) { if (!isNum(ev[k], 0, 1e3)) return null; c[k] = ev[k]; }
   if (ev.at !== undefined) { c.at = vec3(ev.at, -1e3, 1e3); if (!c.at) return null; }
@@ -443,7 +444,20 @@ function checkSnapshot(s) {
   for (const e of ps) if (!checkPlayerEntry(e)) return null;
   for (const e of rs) if (!checkRockEntry(e, ps.length)) return null;
   for (const e of fs) if (!checkFragEntry(e)) return null;
+  if (!checkStats(s[S_FIELDS.STATS], ps.length)) return null;
   return s;
+}
+
+/** The awards' counters: 0 during a match; once it has ended, one entry per seat (src/sim/snapshot.js). */
+function checkStats(st, seats) {
+  if (st === 0) return true;
+  if (!Array.isArray(st) || st.length !== seats) return false;
+  for (const e of st) {
+    if (!Array.isArray(e) || e.length !== ST_FIELDS.LENGTH) return false;
+    for (const k of [ST_FIELDS.THROWS, ST_FIELDS.HITS, ST_FIELDS.RINGS, ST_FIELDS.CATCHES]) if (!isInt(e[k], 0, 1e6)) return false;
+    if (!isNum(e[ST_FIELDS.BEST], 0, 1e5) || !isInt(e[ST_FIELDS.ALIVE], 0, 1e8)) return false;
+  }
+  return true;
 }
 
 /** One player entry of a snapshot. */

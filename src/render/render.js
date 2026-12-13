@@ -4,6 +4,9 @@
 // each rock kind's look, a splitter's parts, armed mines with their reach, an aim preview that knows
 // the kind: a heavy rock's shorter reach, a splitter's fan, where a mine would arm), which follows the player over the terrain without sinking into it. It draws the client's view of the game (see
 // src/net/client.js) and never changes it. three.js is loaded as a classic script (global THREE).
+// 0.0.09: a short camera shake when you are hit (opts.shake), a ring shot's gold ring round the world
+// (ringFlourish), the first-game coach's dotted ring at hand height (opts.coachRing), and the camera swinging
+// back to you after watching someone (follow(seat, true)).
 // The frame loop creates no objects: every vector, matrix and colour it needs is made once here.
 import { C, predictPath, launchState, worldOf, heightXYZ, zoneXYZ, ZONE, moonAt, KIND, kindOf, throwSpeed } from '../sim/index.js';
 import { buildWorldScene, disposeWorldScene } from './worldmesh.js';
@@ -43,6 +46,7 @@ export const VIEW = Object.freeze({
   MAX_ROCKS: 100,           // rock slots drawn: the rocks, a splitter's parts, provisional throws
   CATCH_RING: 0.95,         // the catch window's ring round a pawn (radius, units)
   JUMP_DOT_EVERY: 4,        // the jump's arc: a dot every this many stored points
+  SHAKE: 0.12,              // the camera's shake at its strongest when you are hit (units; 0.0.09)
 });
 
 /** The player colours to choose from in the lobby (the first four are the solo seats' colours). */
@@ -468,6 +472,77 @@ export function createRenderer(canvas) {
     f.mesh.material.color.setHex(hex);
     f.age = 0; f.life = life; f.size = size;
     f.mesh.visible = true;
+  }
+
+  // ---- Feel and feedback (0.0.09) ---------------------------------------------------------------
+  // A ring shot's flourish: a bright ring round the whole world in the plane of the shot, swelling
+  // and fading for a moment (only the thrower is shown it). The coach's dotted ring: dots marching
+  // round the world at hand height, the way the player faces (the path a ring-speed throw takes).
+  const flourishMesh = new THREE.Mesh(new THREE.TorusGeometry(1, 0.011, 6, 160), new THREE.MeshBasicMaterial({ color: 0xFFD27A, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+  flourishMesh.visible = false;
+  flourishMesh.frustumCulled = false;
+  scene.add(flourishMesh);
+  const flourish = { age: 0, life: 1.3, on: false };
+  /** Starts a ring shot's flourish round the world, in the plane through the centre, `a` and `b` (unit-ish points). */
+  function ringFlourish(a, b) {
+    if (!W) return;
+    tA.set(a[0], a[1], a[2]); tB.set(b[0], b[1], b[2]);
+    tC.crossVectors(tA, tB);
+    // The shot came all the way round (a and b nearly the same way): the plane across the view.
+    if (tC.lengthSq() < 1e-6 * tA.lengthSq() * tB.lengthSq()) tC.crossVectors(cam.fwd, cam.up);
+    tC.normalize();
+    flourishMesh.quaternion.setFromUnitVectors(Z_AXIS, tC);
+    flourish.age = 0; flourish.on = true;
+    flourishMesh.visible = true;
+  }
+  function updateFlourish(dt) {
+    if (!flourish.on) return;
+    flourish.age += dt;
+    const k = flourish.age / flourish.life;
+    if (k >= 1) { flourish.on = false; flourishMesh.visible = false; return; }
+    flourishMesh.scale.setScalar(W.radius + C.HAND_HEIGHT + 0.6 * k);
+    flourishMesh.material.opacity = Math.min(1, 4 * k) * (1 - k) * 1.2;
+  }
+
+  const COACH_DOTS = 110;
+  const COACH_GAP = 1.6;      // no dots this close to the player (units): the ring never covers him
+  const coachDots = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 0), new THREE.MeshBasicMaterial({ color: 0xFF5A5F, transparent: true, opacity: 0.85, depthWrite: false }), COACH_DOTS);
+  coachDots.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  coachDots.frustumCulled = false; coachDots.visible = false;
+  scene.add(coachDots);
+  /** The coach's dotted ring round the world through player `pl`, the way he faces; hidden for null. */
+  function updateCoachRing(pl, clock) {
+    if (!pl || !W) { coachDots.visible = false; return; }
+    tA.fromArray(pl.u);
+    tB.fromArray(pl.facing).addScaledVector(tA, -tB.dot(tA));
+    if (tB.lengthSq() < 1e-8) tB.copy(cam.fwd).addScaledVector(tA, -cam.fwd.dot(tA));
+    tB.normalize();
+    const r = W.radius + heightXYZ(W, tA.x, tA.y, tA.z) + C.HAND_HEIGHT;
+    tQ.identity();
+    tS.setScalar(0.085);
+    const shift = (clock * 0.6) % 1;
+    const gap = COACH_GAP / r;
+    let n = 0;
+    for (let i = 0; i < COACH_DOTS; i++) {
+      const a = ((i + shift) / COACH_DOTS) * Math.PI * 2;
+      if (a < gap || a > Math.PI * 2 - gap) continue;
+      tC.copy(tA).multiplyScalar(Math.cos(a) * r).addScaledVector(tB, Math.sin(a) * r);
+      tM.compose(tC, tQ, tS);
+      coachDots.setMatrixAt(n++, tM);
+    }
+    coachDots.count = n;
+    coachDots.instanceMatrix.needsUpdate = true;
+    coachDots.visible = true;
+  }
+
+  // A short camera shake when you are hit: the camera is moved a little (no new objects; smooth
+  // noise from sines of the clock, so it reads as a jolt, not a jitter).
+  function shakeCamera(amount, clock) {
+    if (!(amount > 0)) return;
+    const a = amount * VIEW.SHAKE;
+    tC.crossVectors(cam.fwd, cam.up);
+    const sx = Math.sin(clock * 61) + 0.5 * Math.sin(clock * 113), sy = Math.cos(clock * 53) + 0.5 * Math.sin(clock * 97);
+    camera.position.addScaledVector(tC, a * sx).addScaledVector(cam.up, a * sy * 0.7);
   }
 
   /** Places a +z-facing flat object on the ground at unit direction (x, y, z), `lift` above it. */
@@ -1003,11 +1078,18 @@ export function createRenderer(canvas) {
       }
       return { feet, head, size: feet - head, horizon, height: viewH, width: viewW };
     },
-    /** Starts following another player: the camera starts from their facing. */
-    follow(seat) { if (seat !== cam.seat) { cam.seat = seat; cam.init = false; } },
+    /**
+     * Starts following another player: the camera starts from their facing; `swing`: it swings over
+     * to him from where it is instead (back to you after waiting to return, 0.0.09).
+     */
+    follow(seat, swing = false) { if (seat !== cam.seat) { cam.seat = seat; if (!swing) cam.init = false; } },
+    /** A ring shot's flourish round the world, in the plane through its centre and the points a and b (0.0.09). */
+    ringFlourish,
+    /** Where a world point is on the screen (CSS px) now, into out {x, y}; z > 1 behind the camera. */
+    project(p, out) { tE.set(p[0], p[1], p[2]).project(camera); out.x = (tE.x + 1) * 0.5 * viewW; out.y = (1 - tE.y) * 0.5 * viewH; out.z = tE.z; return out; },
     /**
      * Draws one frame. opts: { dt, clock, followSeat, turn, aim: {u, dir, speed} | null,
-     * mySeat, showMarker, frozen }
+     * mySeat, showMarker, frozen, shake (0..1, 0.0.09), coachRing (0.0.09) }
      */
     draw(view, opts) {
       const t0 = performance.now();
@@ -1021,6 +1103,9 @@ export function createRenderer(canvas) {
       if (ws.mats.lava) ws.mats.lava.color.setScalar(0.88 + 0.12 * Math.sin(opts.clock * 1.7));
       const pl = view.players[opts.followSeat] || view.players[0];
       if (pl) updateCamera(pl, opts.dt, opts.turn, opts.autoTurn !== false);
+      shakeCamera(opts.shake, opts.clock);
+      updateFlourish(opts.dt);
+      updateCoachRing(opts.coachRing ? pl : null, opts.clock);
       updatePlayers(view, opts.clock, opts);
       updateRocks(view, opts.frozen ? 0 : opts.dt, opts.clock);
       updateAimPath(opts.aim, opts.clock, time);

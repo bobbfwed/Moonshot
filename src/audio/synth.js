@@ -124,6 +124,15 @@ export const SOUNDS = {
     tone('triangle', 330, 220, 0.24, 0.12, { filter: 'lowpass', q: 0.8 }),
     hiss(400, 200, 0.2, 0.08, { filter: 'lowpass' }),
   ] },
+  // A ring shot (0.0.09): a quick rising run of three bright notes with a shimmer over it, clearly a
+  // reward, played on top of the hit's own sound.
+  ringShot: { group: 'game', gap: 400, layers: [
+    tone('triangle', 784, 790, 0.09, 0.13),
+    tone('triangle', 1175, 1180, 0.09, 0.13, { delay: 0.07 }),
+    tone('triangle', 1568, 1580, 0.3, 0.14, { delay: 0.14 }),
+    tone('sine', 3136, 3300, 0.32, 0.035, { delay: 0.14 }),
+    hiss(6000, 9000, 0.3, 0.05, { filter: 'highpass', delay: 0.1 }),
+  ] },
   // A heavy rock's hit (under the usual one) and the knock-back: a deep thump, then air.
   heavyHit: { group: 'game', gap: 150, layers: [
     tone('sine', 70, 34, 0.42, 0.42),

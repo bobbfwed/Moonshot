@@ -27,13 +27,19 @@
 //   ?controls=stick|tap   this page's control scheme (not saved): the joystick, or tap to walk
 // In solo play the game clock stops while paused, and everything (host, link, client) reads it,
 // so a pause freezes the whole pretend network too. A room's clock never stops: it is everyone's.
+// Feel and feedback (0.0.09): being hit shakes the camera a little (a setting; off by default when the
+// system asks for reduced motion), flashes the screen's edge and, on a phone, vibrates (a setting);
+// your rock hitting someone puts a mark at the centre and buzzes briefly; a ring shot of yours draws a
+// ring round the world; every hit goes into the HUD's hit feed. While you are out (and in the 3 s before
+// a respawn) the camera follows a player still in, first whoever hit you; a tap on a chip or the V key
+// (Shift+V back) switches. The first-game coach (src/ui/coach.js) runs in a first solo game.
 // Sound: src/audio/sound.js plays, src/audio/hooks.js decides what (from the client's events and
 // view, the input, the lobby and the interface's buttons); this file only tells the hooks what
 // happened. The settings panel (src/ui/settings.js) holds the volumes, the render scale and
 // whether the screen is kept awake during a match (src/ui/wakelock.js).
 // window.__moonshot exposes the sessions for checks (and .audio: the sound's state and counters).
 import './ui/errors.js';
-import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, isModeId, isLevel, isWorldId, predictJump, makeWalker, kindOf } from './sim/index.js';
+import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, isModeId, isLevel, isWorldId, predictJump, makeWalker, kindOf, height, modeOf, hitPoints } from './sim/index.js';
 import { HostSession } from './net/host.js';
 import { ClientSession } from './net/client.js';
 import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport, roomAddress } from './net/transports.js';
@@ -57,7 +63,8 @@ import { h } from './ui/dom.js';
 import { createSound } from './audio/sound.js';
 import { createHooks, capPerSecond } from './audio/hooks.js';
 import { createSettings } from './ui/settings.js';
-import { prefs as sharedPrefs, controlScheme, touchFirst } from './ui/prefs.js';
+import { prefs as sharedPrefs, controlScheme, touchFirst, shakeOn, canVibrate } from './ui/prefs.js';
+import { createCoachLogic, createCoachView, coachDone, setCoachDone } from './ui/coach.js';
 import { createScreenKeeper, browserWakeRequest } from './ui/wakelock.js';
 import { watchInstall, registerServiceWorker } from './ui/install.js';
 
@@ -230,7 +237,28 @@ let paused = false, helpOpen = false;
 let follow = -1;           // the seat the camera follows while you are out or watching
 let demoEndAt = -1;
 let clock = 0;             // s since load (animation only)
-let hurtUntil = 0;
+let hurtUntil = 0;         // the camera shakes until then (you were hit)
+/** Who last hit each seat (the camera goes to him when the one you watch, or you, are taken out). */
+const lastHitBy = new Int8Array(C.MAX_SEATS).fill(-1);
+/** The camera was watching someone else (you were out): the next look at you swings back to you. */
+let wasWatching = false;
+/** How long a hit shakes the camera (s), and the vibrations (ms): hit, knocked out, your rock hitting. */
+const FEEL = Object.freeze({ SHAKE_S: 0.25, BUZZ_HIT: 60, BUZZ_OUT: 150, BUZZ_SCORE: 20 });
+// Reduced motion as the system asks, kept up to date (read each frame without making anything).
+let reducedMotionNow = false;
+try {
+  const mq = matchMedia('(prefers-reduced-motion: reduce)');
+  reducedMotionNow = mq.matches;
+  if (mq.addEventListener) mq.addEventListener('change', () => { reducedMotionNow = mq.matches; });
+} catch { reducedMotionNow = false; }
+/** A short vibration, if this browser can, the player wants it, and the page has had a touch or click (browsers refuse before). */
+function buzz(ms) {
+  if (!prefs.get('vibrate') || !canVibrate()) return;
+  try {
+    if (navigator.userActivation && !navigator.userActivation.hasBeenActive) return;
+    navigator.vibrate(ms);
+  } catch { /* no vibration, no harm */ }
+}
 let threats = [], threatTimer = 0, radarTimer = 0;
 
 const mySeat = () => (client ? client.seat : -1);
@@ -274,6 +302,8 @@ function restart() {
   hooks.reset();
   demoEndAt = -1;
   hurtUntil = 0;
+  lastHitBy.fill(-1); wasWatching = false;
+  hud.resetChips();
   setPaused(false);
   helpOpen = false;
 }
@@ -285,9 +315,10 @@ const hud = createHud(app, {
   again: restart,
   canAgain: () => !DEMO && !net,
   chip: (seat) => {
-    // Watching (out, or a spectator): tap a player to follow them.
+    // Watching (out, waiting to come back, or a spectator): tap a player still in to follow him.
     const pl = me();
-    if (!pl || !pl.alive || view().phase !== 'play') follow = seat;
+    const o = client && view().players[seat];
+    if ((!pl || !pl.alive || view().phase !== 'play') && o && o.alive && seat !== mySeat()) follow = seat;
   },
   leave: () => (net ? leaveRoom() : leaveSolo()),
   lobby: () => { if (client && client.owner) client.toLobby(); },
@@ -317,7 +348,7 @@ const input = createInput({
     },
     swap: () => (canAct() && client ? client.swap() : 0),
     carried: () => { const pl = me(); return pl ? pl.carried : 0; },
-    walk: (t) => client.walk(t),
+    walk: (t) => { if (coach) coach.walked(); return client.walk(t); },
     stop: () => client && client.stop(),
     aim: (d) => client.aim(d),
     cancelAim: () => client && client.cancelAim(),
@@ -339,9 +370,24 @@ const input = createInput({
       else if (code === 'KeyR' && !net) restart();
       else if (code === 'KeyH' || code === 'Slash') toggleHelp();
       else if (code === 'KeyM') toggleMute();
+      else if (code === 'KeyV') watchNext(e.shiftKey ? -1 : 1);
     },
   },
 });
+
+/** While watching: the camera goes to the next (or, with -1, the previous) player still in. */
+function watchNext(dir) {
+  if (!client || !view().ready) return;
+  const v = view(), pl = me();
+  if (pl && pl.alive && v.phase === 'play') return;
+  const n = v.players.length;
+  const from = followSeat();
+  for (let k = 1; k <= n; k++) {
+    const s = ((from + dir * k) % n + n) % n;
+    const o = v.players[s];
+    if (o && o.alive && s !== mySeat()) { follow = s; return; }
+  }
+}
 input.holdTurn(hud.turnLeft, 1);
 input.holdTurn(hud.turnRight, -1);
 input.attachStick(hud.stick, hud.stickKnob);
@@ -372,7 +418,24 @@ app.append(menuRoot, lobbyRoot, chatOverlayRoot, toastRoot, overlayRoot);
 const toasts = createToasts(toastRoot);
 const overlay = createOverlay(overlayRoot);
 let menu = null, lobbyUi = null, chat = null;
-const settingsUi = createSettings(app, { sound, prefs, wakeAvailable: !!browserWakeRequest() });
+const settingsUi = createSettings(app, { sound, prefs, wakeAvailable: !!browserWakeRequest(), coachAgain: () => coachAgain() });
+
+// ---- The first-game coach (0.0.09; src/ui/coach.js) ------------------------------------------------
+/** The coach's steps in this solo game (null: none: coached already, a room, the demo). */
+let coach = null;
+const coachView = createCoachView(hud.root, { gauge: hud.gauge, stick: hud.stick, onDismiss: () => { if (coach) coach.dismiss(); } });
+/** A coach for a solo game, unless this browser has been coached (or it is the demo). */
+function startCoach() {
+  coach = !DEMO && !net && !coachDone() ? createCoachLogic({ onDone: () => setCoachDone() }) : null;
+  // With a mouse the ghost is a pointer mark, not a fingertip.
+  if (coach) coachFrame.mouse = !touchFirst();
+}
+/** The settings' "show the coach again": forgotten, and back at once in a solo game. */
+function coachAgain() {
+  setCoachDone(undefined, false);
+  if (!net && client && screen === 'game') startCoach();
+}
+debug.coach = () => ({ step: coachView.shown, state: coach ? { ...coach.state } : null });
 /** Opens the settings panel (from the menu, the lobby or the game menu). */
 function openSettings() {
   input.releaseAll();
@@ -487,8 +550,10 @@ function startSolo() {
   follow = DEMO ? 0 : -1;
   demoEndAt = -1;
   hurtUntil = 0;
+  lastHitBy.fill(-1); wasWatching = false;
   names = null; namesKey = '';
   hooks.reset();
+  if (!coach || coach.done) startCoach();
   setScreen('game');
 }
 
@@ -530,7 +595,7 @@ function bindClient(c) {
       failRoom(new JoinError(kind), kind === 'full' || kind === 'other');
     }),
     c.on('lobby', applyLobby),
-    c.on('start', () => { setScreen('game'); hud.resetChips(); hurtUntil = 0; follow = -1; hooks.reset(); hooks.ui('roomStart'); }),
+    c.on('start', () => { setScreen('game'); hud.resetChips(); hurtUntil = 0; follow = -1; lastHitBy.fill(-1); wasWatching = false; hooks.reset(); hooks.ui('roomStart'); }),
     c.on('ended', () => setScreen('lobby')),
     c.on('chat', (l) => {
       if (chat) chat.add(l);
@@ -1107,6 +1172,7 @@ function teardownRoom() {
   for (const s of trials) s.close();
   trials.clear();
   client = null; host = null; room = null; net = null;
+  coach = null;
   stopBackgroundTicker();
   setAway(false);
   if (chat) { chat.destroy(); chat = null; }
@@ -1137,15 +1203,20 @@ function stopBackgroundTicker() {
 }
 
 // ---- Each frame ------------------------------------------------------------------------------------
-/** The seat the camera follows: you while alive; otherwise someone still in. */
+/**
+ * The seat the camera follows: you while you are in (and between rounds); while you are out, or
+ * wait to come back (0.0.09: until 0.0.08 the camera stayed with you then), or only watch, a player
+ * still in: the one you picked (a chip, the V key), first whoever hit you.
+ */
 function followSeat() {
   const v = view();
   const mine = me();
-  // While you wait to come back (Respawn) the camera stays with you: it swings to where you return.
-  if (mine && (mine.alive || v.phase !== 'play' || mine.respawnT > 0)) return mySeat();
+  if (mine && (mine.alive || v.phase !== 'play')) return mySeat();
   const pick = v.players[follow];
-  if (pick && pick.alive) return follow;
-  for (const p of v.players) if (p.alive) { follow = p.seat; return follow; }
+  if (pick && pick.alive && follow !== mySeat()) return follow;
+  for (const p of v.players) if (p.alive && p.seat !== mySeat()) { follow = p.seat; return follow; }
+  // Nobody else is in (the round is ending): stay with you, or where the camera was.
+  if (mine) return mySeat();
   follow = Math.max(0, follow);
   return follow;
 }
@@ -1153,18 +1224,42 @@ function followSeat() {
 /** Effects for the host's events (the sounds: src/audio/hooks.js). */
 function onEvents(evs, v, seat) {
   hooks.events(evs, v, soundCtx);
+  const me0 = mySeat();
   for (const ev of evs) {
     if (ev.type === 'hit') {
       const pl = v.players[ev.seat];
       if (pl) render.spawnFx(pl.u, SEAT_HEX[ev.seat], 1.4, 0.7);
       hud.flashHit(ev.seat);
-      if (ev.seat === seat) hurtUntil = clock + 0.35;
+      hud.feedHit(ev, v);
+      const by = ev.by >= 0 && !ev.meteor ? ev.by : -1;
+      if (ev.seat >= 0 && ev.seat < lastHitBy.length) lastHitBy[ev.seat] = by >= 0 && by !== ev.seat ? by : -1;
+      // Respawn: the points it gave rise from the thrower's chip ("+2" for a ring shot).
+      if (by >= 0 && modeOf(v.rules).scored) hud.scorePop(by, hitPoints(by, ev.seat, false, (s) => (v.players[s] ? v.players[s].team : -1), !!ev.ring));
+      if (ev.seat === me0 && me0 >= 0) {
+        // You were hit: the edge flashes, the camera jolts, the phone buzzes (longer when you are out of the round).
+        const out = modeOf(v.rules).lives && ev.lives === 0;
+        hud.edgeFlash(out);
+        if (shakeOn(prefs.get('shake'), reducedMotionNow)) hurtUntil = clock + FEEL.SHAKE_S;
+        buzz(out ? FEEL.BUZZ_OUT : FEEL.BUZZ_HIT);
+        // Out (or gone until you come back): the camera goes to whoever hit you.
+        if (lastHitBy[me0] >= 0) follow = lastHitBy[me0];
+      } else if (by === me0 && me0 >= 0) {
+        // Your rock hit someone: a mark at the centre and a short buzz; a ring shot draws its ring round the world.
+        hud.hitMark(!!ev.ring);
+        buzz(FEEL.BUZZ_SCORE);
+        const mine = v.players[me0];
+        if (ev.ring && mine && ev.at) render.ringFlourish(mine.u, ev.at);
+      }
     } else if (ev.type === 'landed') render.spawnFx(ev.at, 0x9AA6C0, 0.6, 0.45);
     else if (ev.type === 'meteorLand') render.spawnFx(ev.at, 0xFF7A3C, 1.0, 0.6);
     else if (ev.type === 'eliminated') {
       const pl = v.players[ev.seat];
       if (pl) render.spawnFx(pl.u, SEAT_HEX[ev.seat], 2.4, 1.0);
-      if (ev.seat === mySeat()) input.cancelAim();
+      if (ev.seat === me0) input.cancelAim();
+      // The player you watch is out: the camera goes to whoever took him out, if he is still in.
+      else if (ev.seat === follow) { const k = lastHitBy[ev.seat]; if (k >= 0 && v.players[k] && v.players[k].alive && k !== me0) follow = k; }
+    } else if (ev.type === 'thrown' && ev.seat === me0 && coach) {
+      coach.thrown(ev.speed || 0, worldOfRules(client.rules).ring);
     }
   }
 }
@@ -1268,10 +1363,34 @@ function fillSoundCtx(seat) {
   } else { r[0] = 0; r[1] = 0; r[2] = 0; }
 }
 
+/** The coach's frame (where the player is on the screen, his size, the screen), filled each frame it shows. */
+const coachFrame = { x: 0, y: 0, feet: 0, size: 60, w: 1, h: 1, scheme: 'tap', mouse: false, side: 1, t: 0 };
+const coachP = [0, 0, 0], coachOut = { x: 0, y: 0, z: 0 };
+/** Shows the coach's step beside your player (or hides it). */
+function updateCoach(step, v) {
+  const pl = step ? me() : null;
+  if (!pl) { coachView.update('', coachFrame); return; }
+  const W = worldOfRules(client.rules);
+  const g = W.radius + height(W, pl.u) + (pl.alt || 0);
+  coachP[0] = pl.u[0] * g; coachP[1] = pl.u[1] * g; coachP[2] = pl.u[2] * g;
+  render.project(coachP, coachOut);
+  const feetY = coachOut.y;
+  const gh = g + C.PLAYER_HEIGHT;
+  coachP[0] = pl.u[0] * gh; coachP[1] = pl.u[1] * gh; coachP[2] = pl.u[2] * gh;
+  render.project(coachP, coachOut);
+  coachFrame.size = Math.max(20, feetY - coachOut.y);
+  coachFrame.x = coachOut.x; coachFrame.y = (feetY + coachOut.y) / 2; coachFrame.feet = feetY;
+  coachFrame.w = render.width; coachFrame.h = render.height;
+  coachFrame.scheme = input.scheme; coachFrame.t = clock;
+  // The ghost beside the player on the side clear of the scoreboard (with the joystick on the left the scoreboard is right of the middle).
+  coachFrame.side = input.scheme === 'stick' && prefs.get('stickSide') === 'left' ? -1 : 1;
+  coachView.update(step, coachFrame);
+}
+
 let lastDraw = -1;
 // Options for the renderer and the HUD, filled in each frame (no new objects per frame).
-const drawOpts = { dt: 0, clock: 0, followSeat: 0, turn: 0, aim: null, mySeat: -1, showMarker: false, frozen: false, jump: null, catchOpen: false, rooted: false };
-const hudOpts = { mySeat: -1, followSeat: 0, paused: false, helpOpen: false, settingsOpen: false, demo: DEMO, showRtt: LAG > 0, input: null, aim: null, outcome: 'land', hurt: false,
+const drawOpts = { dt: 0, clock: 0, followSeat: 0, turn: 0, aim: null, mySeat: -1, showMarker: false, frozen: false, jump: null, catchOpen: false, rooted: false, shake: 0, coachRing: false };
+const hudOpts = { mySeat: -1, followSeat: 0, paused: false, helpOpen: false, settingsOpen: false, demo: DEMO, showRtt: LAG > 0, input: null, aim: null, outcome: 'land',
   online: false, owner: false, names: null, namesKey: '', colorsKey: 0, seatFree: false, clock: 0 };
 // Frame costs (ms, smoothed): sim = the sessions (host, client, input); draw = everything drawn;
 // view = updating the 3D scene from the view; gl = three.js drawing it; hud = the HUD and radar;
@@ -1293,7 +1412,10 @@ function draw(now) {
   if (!v.ready) return;
   const tTop = performance.now();
   const seat = followSeat();
-  render.follow(seat);
+  // Back to you after watching someone (you came back, or a new round): the camera swings over.
+  const watching = seat !== mySeat() && mySeat() >= 0;
+  render.follow(seat, wasWatching && !watching);
+  wasWatching = watching;
   fillSoundCtx(seat);
   onEvents(client.drainFx(), v, seat);
   hooks.frame(v, soundCtx);
@@ -1315,6 +1437,10 @@ function draw(now) {
   drawOpts.mySeat = mySeat(); drawOpts.showMarker = input.showMarker; drawOpts.frozen = paused;
   drawOpts.jump = currentJump();
   drawOpts.autoTurn = !input.steering();
+  // A hit's jolt fades over its quarter second; the coach's step (its dotted ring is the renderer's).
+  drawOpts.shake = clock < hurtUntil && !paused ? (hurtUntil - clock) / FEEL.SHAKE_S : 0;
+  const coachStep = coach ? coach.update(paused ? 0 : dt, canAct() && !helpOpen && !settingsUi.isOpen && !hud.menuOpen() && seat === mySeat()) : '';
+  drawOpts.coachRing = coachStep === 'orbit';
   const ci = client.catchInfo(catchTmp);
   drawOpts.catchOpen = ci.open;
   drawOpts.rooted = ci.rooted;
@@ -1325,10 +1451,11 @@ function draw(now) {
   const tHud = performance.now();
   hudOpts.mySeat = mySeat(); hudOpts.followSeat = seat; hudOpts.paused = paused; hudOpts.helpOpen = helpOpen;
   hudOpts.settingsOpen = settingsUi.isOpen; hudOpts.clock = clock;
-  hudOpts.input = input; hudOpts.aim = aim; hudOpts.outcome = render.aimOutcome; hudOpts.hurt = clock < hurtUntil;
+  hudOpts.input = input; hudOpts.aim = aim; hudOpts.outcome = render.aimOutcome;
   hudOpts.online = !!net; hudOpts.owner = !!net && client.owner; hudOpts.showRtt = LAG > 0 || (!!net && !net.owner);
   hudOpts.names = names; hudOpts.namesKey = namesKey; hudOpts.colorsKey = colorsKey; hudOpts.seatFree = seatFree;
   hud.update(v, hudOpts);
+  updateCoach(coachStep, v);
   radarTimer -= dt;
   if (radarTimer <= 0) {
     radarTimer = LOOP.RADAR_EVERY;

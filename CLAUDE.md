@@ -62,10 +62,10 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   cinder in two teams between two pages and checks they agree (world, mode, teams, scores, the final
   table). `node tools/uicheck.mjs --out=<folder>` takes screenshots of the lobby, the solo panel and a
   match at desktop and phone sizes, checks nothing sticks out sideways at narrow widths, and presses
-  every control with trusted input (`--only=lobby,solo,controls,match,restart,moves`: `restart` checks that a restart or a
+  every control with trusted input (`--only=lobby,solo,controls,match,restart,moves,feel`: `match` also checks, since 0.0.09, that the hit feed, the awards and the first-game coach overlap no control, the player or the planet's centre at 844x390, 740x360, 640x360 and 1280x720 in both control schemes and both stick sides, and that the end panel fits without scrolling (`feel` runs only that part); `restart` checks that a restart or a
   new room never leaves the player moving faster than walking; `moves` checks both control schemes and both stick sides with
   trusted multi-touch, and the Jump and Catch buttons). `tools/match.mjs` also plays a short match in which the guest jumps,
-  catches the host's throw and steps on a mine, and both pages must agree. Both start their own server
+  catches the host's throw and steps on a mine, and is hit by a ring shot (0.0.09), and both pages must agree; and both pages must show the same awards at the end of the first match. Both start their own server
   unless given `--base=<url>`. `node tools/handover.mjs [--local | --online] [--only=...] [--shots=<folder>]`
   checks that a room outlives its host (three pages: the host leaving on purpose and vanishing, Rejoin,
   a fourth page joining by code after the hand-over, a hand-over in the lobby, made-up addresses nobody
@@ -73,7 +73,9 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   taking the heir's freed address getting no hello, a wrong code; `--only=a,b,c,d,e,f,g,h,i,w`; `--online` runs
   a, d, f and w; it reports what the knock costs).
   `tools/net-check.html` shows which STUN and relay servers answer from
-  a device.
+  a device. `node tools/ringstats.mjs [--matches=20] [--worlds=a,b] [--sim=<another copy's src/sim/index.js>] [--sweep=<degrees>] [--max=<degrees>]`
+  plays four-seat Respawn matches of normal computer players on every world and prints hits a minute, ring shots a match
+  and their share of the points (measured from outside the simulation, so it also runs on an older copy).
 - Page options: `?join=CODE` (menu with the code filled in), `?online=host|join&code=ABCDE`,
   `?local=host|join&code=ABCDE` (tabs of one browser), `?name=`, `?auto=1` (checks: a guest
   readies, a host starts when allowed), `?relay=only`; solo at once (skipping the solo panel) with
@@ -83,7 +85,7 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   this page only); `?controls=stick|tap` (this page's control scheme, not saved). The
   page exposes `window.__moonshot` for checks (`.audio`: the sound's state and per-effect counters
   against their rate caps; `.prof`: frame costs in ms, `own` being the game's code without the
-  drawing; `.render.measure(view, seat)`: where a player and the horizon are on screen; for the hand-over checks
+  drawing; `.render.measure(view, seat)`: where a player and the horizon are on screen; `.coach()`: the first-game coach's step and state (0.0.09); for the hand-over checks
   `.room` (with `hostAddr`, `holdsCode`, `port`), `.block(addr, kind)` / `.unblock()` (an address made
   unreachable with that error) and `.cutLink()` (this page's link ends as if it had died), `.attempts()` (the last tries at a host, with their timings)).
 - Lint/format: none.

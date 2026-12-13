@@ -694,6 +694,7 @@ export class ClientSession extends Emitter {
     const b = this._base, v = this.view;
     v.tick = b.tick; v.t = H; v.phase = b.phase; v.phaseEndTick = b.phaseEndTick; v.round = b.round;
     v.playStartTick = b.playStartTick; v.endReason = b.endReason; v.ready = true; v.sudden = b.sudden;
+    v.stats = b.stats; // the awards' counters, once the match has ended (else null)
     // A new host's hold: play goes on when host time reaches the snapshot's.
     if (this._holdW > 0) { v.hold = Math.max(0, b.t - H); v.resumeT = b.t; } else v.hold = 0;
     v.winners.length = 0; for (const s of b.winners) v.winners.push(s);

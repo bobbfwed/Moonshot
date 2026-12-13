@@ -49,14 +49,24 @@
 //   after 1.2 s of flight; the parts live in state.frags and vanish when they land; the splitter
 //   comes back as a meteor 5 s after the last), mine (arms where it lands; goes off near anyone).
 //   What each does is in KIND_RULES below.
-import { C, DEFAULT_RULES, RULE_LIMITS, TEAM_NONE, ticksFor } from './constants.js';
+//
+// Ring shots and the awards' counters (0.0.09):
+//   Every thrown rock in flight sums the angle it turns about the world's centre, step by step
+//   (rock.sweep; a splitter's parts carry on from their splitter's). A hit on an opponent by a rock
+//   whose sweep is from C.RING_SHOT_MIN to C.RING_SHOT_MAX (270 to 450 degrees: three quarters of the
+//   way round, on its first pass; further is an ordinary hit) is a ring shot: the hit event
+//   says so (ring: true), the thrower's `rings` counts it, and in Respawn it scores POINTS.ring (2).
+//   Per seat, for the awards at the end of a match: throws, hits, rings, catches, flightBest (the
+//   longest flight, in steps, of a thrown rock that hit an opponent) and aliveTicks (steps of play in
+//   play). They live in the player records, so the hand-over checkpoint carries them.
+import { C, DEFAULT_RULES, RULE_LIMITS, TEAM_NONE, ticksFor, isRingSweep } from './constants.js';
 import { rand, randUnit, norm, len, cross, finite3, anyPerp, tangentOf, tangentToward, slide } from './vec.js';
 import { rockStep, rockContact, CONTACT, handRadius } from './physics.js';
 import { createBot, botInput, botRespawned, botWasHit, isLevel, DEFAULT_LEVEL } from './bots.js';
 import { worldOfRules, isWorldId, ringClear, spherePoints } from './worlds.js';
 import { height, zoneAt, blockedAt, freePoint, onMainRegion, ZONE } from './terrain.js';
 import { walkStep, setWalkTarget, stopWalk, AIR, startJump, launch, canJumpAt } from './walk.js';
-import { isModeId, modeOf, hitPoints } from './modes.js';
+import { isModeId, modeOf, hitPoints, onOpponent } from './modes.js';
 import { KIND, ROCK_KINDS, kindOf, assignKinds, throwSpeed } from './rocks.js';
 
 export const PHASES = Object.freeze(['countdown', 'play', 'roundEnd', 'matchEnd']);
@@ -152,6 +162,11 @@ function newPlayer(seat, kind, team = TEAM_NONE, level = DEFAULT_LEVEL) {
     digT: 0,
     hits: 0,               // hits on others, whole match
     throws: 0,             // throws, whole match
+    // For the awards at the end of a match (0.0.09), whole match:
+    rings: 0,              // ring shots that hit an opponent
+    catches: 0,            // rocks caught
+    flightBest: 0,         // the longest flight (steps) of a thrown rock that hit an opponent
+    aliveTicks: 0,         // steps of play spent in play (not out, not waiting to come back)
     outAt: -1,
     place: 0,
     wins: 0,               // rounds won
@@ -162,12 +177,23 @@ function newPlayer(seat, kind, team = TEAM_NONE, level = DEFAULT_LEVEL) {
 /** A rock record. Rocks are never made or destroyed during a match; index = id. */
 function newRock(id) {
   return { id, mode: 'ground', p: [0, 0, 0], v: [0, 0, 0], owner: -1, holder: -1, releaseT: 0,
-    timer: 0, mp: null, meteor: false, seq: 0, buried: false, kind: KIND.PLAIN, armed: false, frag0: -1 };
+    timer: 0, mp: null, meteor: false, seq: 0, buried: false, kind: KIND.PLAIN, armed: false, frag0: -1, sweep: 0 };
 }
 
 /** A splitter's part (a slot of state.frags, belonging to rock `parent`): flying, or 'none'. */
 function newFrag(id, parent) {
-  return { id, parent, mode: 'none', p: [0, 0, 0], v: [0, 0, 0], owner: -1, seq: 0, releaseT: 0, meteor: false, kind: KIND.SPLITTER, frag: true };
+  return { id, parent, mode: 'none', p: [0, 0, 0], v: [0, 0, 0], owner: -1, seq: 0, releaseT: 0, meteor: false, kind: KIND.SPLITTER, frag: true, sweep: 0 };
+}
+
+/**
+ * Adds to a flying rock's (or part's) sweep the angle it turned about the world's centre since
+ * (x0, y0, z0), where it was before this step: the sum, along its flight, is how far round the
+ * world it has gone (ring shots, 0.0.09). Makes no objects.
+ */
+function addSweep(rock, x0, y0, z0) {
+  const p = rock.p;
+  const cx = y0 * p[2] - z0 * p[1], cy = z0 * p[0] - x0 * p[2], cz = x0 * p[1] - y0 * p[0];
+  rock.sweep += Math.atan2(Math.sqrt(cx * cx + cy * cy + cz * cz), x0 * p[0] + y0 * p[1] + z0 * p[2]);
 }
 
 /**
@@ -322,6 +348,7 @@ function setGroundRock(W, rock, u) {
   rock.meteor = false;
   rock.seq = 0;
   rock.armed = false;
+  rock.sweep = 0;
   rock.buried = zoneAt(W, u) === ZONE.DUST;
 }
 
@@ -443,6 +470,7 @@ function loseRock(state, W, rock) {
   rock.seq = 0;
   rock.buried = false;
   rock.armed = false;
+  rock.sweep = 0;
   emit(state, { type: 'meteorWarn', rock: rock.id, at: rock.mp.slice(), delay: C.METEOR_DELAY });
 }
 
@@ -581,6 +609,7 @@ function tryThrow(state, W, pl, dir, power, seq) {
   rock.meteor = false;
   rock.buried = false;
   rock.armed = false;
+  rock.sweep = 0;
   rock.seq = seq;
   pl.carried--;
   pl.lastThrowT = state.t;
@@ -717,7 +746,8 @@ const teamOfSeat = (state) => (s) => (state.players[s] ? state.players[s].team :
 
 /**
  * The 'hit' event for a hit on `pl` from `src` = { owner, meteor, rock (id, or -1), at, cause
- * ('' a rock, 'lava', 'mine'), kind, frag }.
+ * ('' a rock, 'lava', 'mine'), kind, frag, ring (a ring shot on an opponent), flight (steps since
+ * the throw, or -1) }.
  */
 function hitEvent(state, pl, src, more) {
   const ev = { type: 'hit', seat: pl.seat, by: src.owner, meteor: src.meteor, at: src.at, lives: Math.max(0, pl.lives), ...more };
@@ -725,7 +755,19 @@ function hitEvent(state, pl, src, more) {
   if (src.cause) ev.cause = src.cause;
   if (src.kind) ev.kind = src.kind;
   if (src.frag) ev.frag = true;
+  if (src.ring) ev.ring = true;
   emit(state, ev);
+}
+
+/**
+ * The thrower's counters for the awards (0.0.09): a ring shot, and the longest flight of a rock
+ * that hit an opponent (a hit on yourself or a team-mate counts for neither).
+ */
+function countHit(state, pl, src) {
+  const thrower = src.owner >= 0 ? state.players[src.owner] : null;
+  if (!thrower || !onOpponent(src.owner, pl.seat, teamOfSeat(state))) return;
+  if (src.ring) thrower.rings++;
+  if (src.flight > thrower.flightBest) thrower.flightBest = src.flight;
 }
 
 /** Last One Standing: a life lost, a short invulnerability; out at no lives. */
@@ -743,7 +785,7 @@ function hitRespawn(state, W, pl, src) {
   const owner = src.owner;
   const thrower = owner >= 0 ? state.players[owner] : null;
   if (thrower) {
-    thrower.score += hitPoints(owner, pl.seat, src.meteor, teamOfSeat(state));
+    thrower.score += hitPoints(owner, pl.seat, src.meteor, teamOfSeat(state), src.ring);
     if (owner !== pl.seat) thrower.hits++;
     state.scoreVer++;
   }
@@ -765,11 +807,23 @@ const modeRules = (state) => MODE_RULES[modeOf(state.rules).id];
 /** A hit: the mode decides what it costs; a computer player remembers who threw it. */
 function hitPlayer(state, W, pl, src) {
   if (pl.bot && src.owner >= 0 && src.owner !== pl.seat) botWasHit(pl.bot, src.owner, state.t);
+  countHit(state, pl, src);
   modeRules(state).hit(state, W, pl, src);
 }
 
 /** A hit's description, made for each hit (they are rare). */
-const hitSrc = (owner, meteor, rock, at, cause = '', kind = 0, frag = false) => ({ owner, meteor, rock, at, cause, kind, frag });
+const hitSrc = (owner, meteor, rock, at, cause = '', kind = 0, frag = false, ring = false, flight = -1) => ({ owner, meteor, rock, at, cause, kind, frag, ring, flight });
+
+/**
+ * A thrown rock (or part) hitting `pl`: was it a ring shot (its sweep since the throw is from
+ * C.RING_SHOT_MIN to C.RING_SHOT_MAX, and he is an opponent of its thrower), and how long it flew (steps; -1 for a meteor).
+ */
+function rockHitSrc(state, pl, rock, isFrag) {
+  const thrown = rock.owner >= 0 && !rock.meteor;
+  const ring = thrown && isRingSweep(rock.sweep) && onOpponent(rock.owner, pl.seat, teamOfSeat(state));
+  const flight = thrown ? Math.max(0, Math.round((state.t - rock.releaseT) / C.DT)) : -1;
+  return hitSrc(rock.owner, rock.meteor, isFrag ? rock.parent : rock.id, rock.p.slice(), '', rock.kind, isFrag, ring, flight);
+}
 
 /**
  * A heavy rock (its velocity vel at the impact) knocks the player back: a short hop along the
@@ -798,13 +852,14 @@ function knockBack(state, W, pl, vel) {
 function catchRock(state, W, pl, rock, isFrag) {
   pl.catchGot = true;
   pl.catchReady = Math.min(pl.catchReady, pl.catchFrom + C.CATCH_AGAIN);
+  pl.catches++;
   const at = rock.p.slice();
   const vel = rock.v.slice();
   const owner = rock.owner, meteor = rock.meteor;
   let drop = false;
   if (isFrag) fragGone(state, W, rock);
   else if (pl.carried < C.MAX_CARRY) {
-    rock.mode = 'held'; rock.holder = pl.seat; rock.meteor = false; rock.buried = false; rock.mp = null; rock.armed = false;
+    rock.mode = 'held'; rock.holder = pl.seat; rock.meteor = false; rock.buried = false; rock.mp = null; rock.armed = false; rock.sweep = 0;
     pl.carried++;
     pl.hand.push(rock.id);
   } else {
@@ -837,7 +892,7 @@ function meetPlayers(state, W, rock, isFrag) {
     if (pl.catchOpen && state.t >= pl.catchFrom - 1e-9) { catchRock(state, W, pl, rock, isFrag); return true; }
     if (pl.invuln > 0) continue;
     const vel = kd.knock ? rock.v.slice() : null;
-    hitPlayer(state, W, pl, hitSrc(rock.owner, rock.meteor, isFrag ? rock.parent : rock.id, p.slice(), '', rock.kind, isFrag));
+    hitPlayer(state, W, pl, rockHitSrc(state, pl, rock, isFrag));
     if (isFrag) fragGone(state, W, rock);
     else dropRockAt(W, rock, p);
     // A heavy rock knocks a player still standing back (in Respawn the hit takes him out anyway).
@@ -866,15 +921,17 @@ function splitRock(state, W, rock, sp) {
     f.v[0] = v[0] * c + cx * s + ux * d * (1 - c);
     f.v[1] = v[1] * c + cy * s + uy * d * (1 - c);
     f.v[2] = v[2] * c + cz * s + uz * d * (1 - c);
-    f.owner = rock.owner; f.seq = rock.seq; f.releaseT = rock.releaseT;
+    f.owner = rock.owner; f.seq = rock.seq; f.releaseT = rock.releaseT; f.sweep = rock.sweep;
   }
   rock.mode = 'split';
+  rock.sweep = 0;
   emit(state, { type: 'split', rock: rock.id, at: p.slice() });
 }
 
 /** A splitter's part is gone; when the last of them is, the splitter comes back as a meteor. */
 function fragGone(state, W, f) {
   f.mode = 'none';
+  f.sweep = 0;
   const rock = state.rocks[f.parent];
   if (!rock || rock.mode !== 'split') return;
   const n = kindOf(rock.kind).split.parts;
@@ -1001,6 +1058,7 @@ function stepInner(state, commands) {
       }
       continue;
     }
+    if (play) pl.aliveTicks++;
     if (pl.catchOpen && state.t >= pl.catchTo - 1e-9) closeCatch(state, pl);
     const q = pl.pendingThrow;
     if (q) {
@@ -1018,8 +1076,10 @@ function stepInner(state, commands) {
   for (let k = 0; k < frags.length; k++) {
     const f = frags[k];
     if (f.mode !== 'flying') continue;
+    const fx0 = f.p[0], fy0 = f.p[1], fz0 = f.p[2];
     rockStep(f.p, f.v, dt, W, state.t);
     if (!finite3(f.p) || !finite3(f.v)) { fragGone(state, W, f); continue; }
+    addSweep(f, fx0, fy0, fz0);
     if (play && meetPlayers(state, W, f, true)) continue;
     const c = rockContact(W, f.p, state.t + dt);
     if (c !== CONTACT.NONE) {
@@ -1032,9 +1092,12 @@ function stepInner(state, commands) {
   for (let k = 0; k < state.rocks.length; k++) {
     const rock = state.rocks[k];
     if (rock.mode === 'flying') {
+      const x0 = rock.p[0], y0 = rock.p[1], z0 = rock.p[2];
       rockStep(rock.p, rock.v, dt, W, state.t);
       const p = rock.p;
       if (!finite3(p) || !finite3(rock.v)) { setGroundRock(W, rock, randomGround(state, W)); continue; }
+      // How far round the world it has gone (ring shots): thrown rocks only (a meteor's never counts).
+      if (!rock.meteor) addSweep(rock, x0, y0, z0);
       // Hits (before landing, so a rock skimming into someone's feet still counts).
       if (play && meetPlayers(state, W, rock, false)) continue;
       const kd = kindOf(rock.kind), kr = rulesOf(kd);
@@ -1061,6 +1124,7 @@ function stepInner(state, commands) {
         rock.p[0] = mp[0] * a; rock.p[1] = mp[1] * a; rock.p[2] = mp[2] * a;
         rock.v[0] = -mp[0] * C.METEOR_START_SPEED; rock.v[1] = -mp[1] * C.METEOR_START_SPEED; rock.v[2] = -mp[2] * C.METEOR_START_SPEED;
         rock.timer = 0;
+        rock.sweep = 0;
       }
     } else if (rock.mode === 'held') {
       const h = players[rock.holder];

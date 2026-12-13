@@ -5,7 +5,10 @@
 // settings), then plays: taps to walk and drags to throw. Prints PASS or FAIL per check and the
 // counts, and exits non-zero on a failure.
 //
-// Usage: node tools/uicheck.mjs --out=<folder for pictures> [--base=http://localhost:5173/] [--only=lobby,solo,controls,match,restart]
+// Usage: node tools/uicheck.mjs --out=<folder for pictures> [--base=http://localhost:5173/] [--only=lobby,solo,controls,match,restart,moves,feel]
+//   match (0.0.09) also checks the hit feed, the awards and the first-game coach at 844x390, 740x360, 640x360 and
+//   1280x720 in both control schemes and both stick sides: nothing overlaps a control, the player or the planet's
+//   centre, and the end panel with its awards fits without scrolling ('feel' runs only that part).
 //   moves (0.0.07): both control schemes (joystick, tap to walk) and both joystick sides at phone
 //   sizes with trusted multi-touch, and with a mouse at desktop size: the stick held in 8
 //   directions walks the way the camera shows (standard and giant); letting go stops within 0.5 s;
@@ -171,6 +174,8 @@ async function main() {
     if (ONLY.includes('moves')) await movesCheck(browser, base, shot);
     if (ONLY.includes('controls')) await controls(browser, base, shot);
     if (ONLY.includes('match')) await match(browser, base, shot);
+    // Feel and feedback (0.0.09): part of 'match'; 'feel' runs it alone.
+    if (ONLY.includes('match') || ONLY.includes('feel')) await feelCheck(browser, base, shot);
   } catch (e) {
     check('the check ran', false, e.stack || e.message);
   } finally {
@@ -427,6 +432,114 @@ async function match(browser, base, shot) {
     const errs = await p.eval('__moonshot.errors');
     check(`play at ${W}x${H}: no page errors`, errs.length === 0, errs.slice(0, 2).join(' | '));
   }
+  await p.close();
+}
+
+/**
+ * In a page (0.0.09): the boxes (left, top, right, bottom in CSS px) of the controls, the hit feed, the
+ * coach's x and ghost, the player (from his feet to his head, about as wide as tall), and where the
+ * planet's centre is on the screen; and what overlaps what.
+ */
+const FEEL_BOXES = `(async () => {
+  const sim = await import('./src/sim/index.js');
+  const box = (e) => { if (!e || e.offsetParent === null && getComputedStyle(e).position !== 'fixed' || getComputedStyle(e).display === 'none' || getComputedStyle(e).visibility === 'hidden') return null; const r = e.getBoundingClientRect(); return r.width && r.height ? [r.left, r.top, r.right, r.bottom] : null; };
+  const q = (s) => box(document.querySelector(s));
+  const hit = (a, b) => a && b && a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+  const inside = (p, b) => p && b && p.x >= b[0] && p.x <= b[2] && p.y >= b[1] && p.y <= b[3] && p.z < 1;
+  const controls = { pad: q('#pad'), stick: q('#stick'), gauge: q('#gauge'), radar: q('#radar-wrap'), turn: q('#turn'), top: q('#topbar'), board: q('#board') };
+  const v = __moonshot.view, s = __moonshot.client.seat, pl = v.players[s], W = __moonshot.render.world;
+  const g = W.radius + sim.height(W, pl.u);
+  const a = __moonshot.render.project(pl.u.map((x) => x * g), {}), b = __moonshot.render.project(pl.u.map((x) => x * (g + 1.4)), {});
+  const size = a.y - b.y;
+  const player = [a.x - size * 0.45, b.y, a.x + size * 0.45, a.y];
+  const centre = __moonshot.render.project([0, 0, 0], {});
+  const lines = [...document.querySelectorAll('#feed .fd')].filter((e) => !e.classList.contains('hidden'));
+  const feed = lines.length ? q('#feed') : null;
+  const ghost = [...document.querySelectorAll('#coach .c-finger, #coach .c-pointer')].map((e) => (e.style.display === 'none' || e.style.opacity === '0' ? null : (() => { const r = e.getBoundingClientRect(); return r.width ? [r.left, r.top, r.right, r.bottom] : null; })())).find((x) => x) || null;
+  const items = { feed, coachX: document.querySelector('#coach') && !document.querySelector('#coach').classList.contains('hidden') ? q('#coach-x') : null, ghost };
+  const bad = [];
+  for (const [k, o] of Object.entries(items)) {
+    if (!o) continue;
+    for (const [c, cb] of Object.entries(controls)) if (hit(o, cb)) bad.push(k + '/' + c);
+    if (hit(o, player)) bad.push(k + '/player');
+    if (k !== 'feed' && hit(o, feed)) bad.push(k + '/feed');
+    if (inside(centre, o)) bad.push(k + '/planet centre');
+    if (o[0] < -1 || o[1] < -1 || o[2] > innerWidth + 1 || o[3] > innerHeight + 1) bad.push(k + ' off screen');
+  }
+  return JSON.stringify({ bad, lines: lines.length, coach: __moonshot.coach().step, has: Object.fromEntries(Object.entries(items).map(([k, o]) => [k, !!o])) });
+})()`;
+
+/**
+ * Feel and feedback (0.0.09) at 844x390, 740x360, 640x360 and 1280x720, in both control schemes and
+ * both stick sides: the hit feed (four lines; beside Respawn's scoreboard with 8 players in teams,
+ * and where the scoreboard would be in Last One Standing), the first-game coach's x and ghost (the
+ * throw, and with tap to walk the tap) overlap no control, the player or the planet's centre; and
+ * the end panel with its awards fits the screen without scrolling.
+ */
+async function feelCheck(browser, base, shot) {
+  const p = await browser.newPage();
+  const feedHits = JSON.stringify([{ type: 'hit', seat: 2, by: 1, kind: 0 }, { type: 'hit', seat: 3, by: 0, kind: 1, ring: true }, { type: 'hit', seat: 1, by: -1, meteor: true }, { type: 'hit', seat: 1, by: 2, kind: 2, frag: true, ring: true }]);
+  const inject = `(() => { for (const e of ${feedHits}) __moonshot.client.fx.push({ tick: 1, lives: 2, ...e }); return true; })()`;
+  const keep = '(() => { clearInterval(window.__keep); window.__keep = setInterval(() => { const st = __moonshot.host && __moonshot.host.state; if (!st) return; for (const o of st.players) { o.invuln = 9; o.lives = 9; } }, 300); return true; })()';
+  const sizes = [[844, 390, true], [740, 360, true], [640, 360, true], [1280, 720, false]];
+  for (const size of sizes) {
+    for (const [scheme, side] of [['stick', 'right'], ['stick', 'left'], ['tap', 'right'], ['tap', 'left']]) {
+      const tag = `${scheme}/${side} ${size[0]}x${size[1]}`;
+      await p.setSize(size[0], size[1], { touch: size[2] });
+      await p.goto(`${base}?name=Feel`);
+      await p.waitFor('window.__moonshot && __moonshot.screen === "menu"', 10000);
+      await p.eval(`localStorage.setItem('moonshot.prefs', JSON.stringify({ controls: '${scheme}', stickSide: '${side}' })); localStorage.removeItem('moonshot.coached'); true`);
+      for (const q of ['players=8&world=giant&mode=respawn&teams=1', 'players=4&world=standard&mode=lms']) {
+        await p.goto(`${base}?solo=1&seed=6&level=easy&${q}`);
+        await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.ready && __moonshot.view.phase === "play"', 15000);
+        await p.eval(keep);
+        await sleep(700);
+        await p.eval(inject);
+        // The coach's throw: looked at over its cycle (the ghost moves).
+        let worst = { bad: [] }, coachSeen = false;
+        for (let k = 0; k < 6; k++) {
+          await sleep(380);
+          const r = JSON.parse(await p.eval(FEEL_BOXES));
+          if (r.coach === 'throw') coachSeen = true;
+          if (r.bad.length > worst.bad.length || k === 0) worst = r;
+        }
+        const board = q.includes('respawn') ? 'beside the scoreboard' : 'no scoreboard';
+        check(`feel ${tag} (${board}): the hit feed (${worst.lines} lines) and the coach's throw overlap no control, the player or the planet's centre`, worst.lines === 4 && coachSeen && worst.bad.length === 0, worst.bad.join(', '));
+        if (size[0] === 844 || size[0] === 1280) await shot(p, `feel-${scheme}-${side}-${q.includes('respawn') ? 'respawn8' : 'lms4'}-${size[0]}x${size[1]}`);
+      }
+      // The coach's second step with tap to walk: a ghost tap beside the player.
+      if (scheme === 'tap') {
+        await p.eval('(() => { const st = __moonshot.host.state, s = __moonshot.client.seat, pl = st.players[s]; if (pl.carried < 1) { const r = st.rocks.find((k) => k.mode === "ground"); r.mode = "held"; r.holder = s; pl.carried = 1; pl.hand = [r.id]; } return true; })()');
+        await sleep(300);
+        await p.eval('(() => { const c = __moonshot.client, me = c.view.players[c.seat]; c.throwRock(me.facing, 3); return true; })()');
+        await sleep(900);
+        let worst = { bad: [] }, seen = false;
+        for (let k = 0; k < 6; k++) {
+          await sleep(380);
+          const r = JSON.parse(await p.eval(FEEL_BOXES));
+          if (r.coach === 'walk') seen = true;
+          if (r.bad.length > worst.bad.length) worst = r;
+        }
+        check(`feel ${tag}: the coach's tap overlaps no control or the player`, seen && worst.bad.length === 0, worst.bad.join(', '));
+      }
+      // The end panel with the awards (8 players in teams: its tallest table), on the screen whole.
+      if (scheme === 'stick' && side === 'right') {
+        await p.goto(`${base}?solo=1&seed=6&level=easy&players=8&world=giant&mode=respawn&teams=1`);
+        await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.ready && __moonshot.view.phase === "play"', 15000);
+        await p.eval(`(() => { const st = __moonshot.host.state; st.players.forEach((q, i) => { q.throws = 6 + i; q.hits = 2 + (i % 3); q.catches = i === 3 ? 2 : 0; q.rings = i === 5 ? 1 : 0; q.flightBest = 300 + 40 * i; }); st.phaseEndTick = st.tick + 2; st.players[0].score = 1; return true; })()`);
+        await p.waitFor('__moonshot.view.phase === "matchEnd" && !document.querySelector("#match-end").classList.contains("hidden")', 8000);
+        await sleep(500);
+        const fit = JSON.parse(await p.eval(`(() => { const e = document.querySelector('#match-end'), a = document.querySelector('#match-end .awards'), b = document.querySelector('#match-end .end-buttons');
+          const r = e.getBoundingClientRect(), ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+          return JSON.stringify({ top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right), w: innerWidth, h: innerHeight, scroll: e.scrollHeight > e.clientHeight + 1,
+            awards: a.children.length, inPanel: ra.top >= r.top && ra.bottom <= r.bottom, clear: ra.bottom <= rb.top + 0.5 }); })()`));
+        check(`feel ${size[0]}x${size[1]}: the end panel with ${fit.awards} awards fits the screen without scrolling (8 players in teams)`, fit.awards === 3 && fit.top >= 0 && fit.bottom <= fit.h && fit.left >= 0 && fit.right <= fit.w && !fit.scroll && fit.inPanel && fit.clear, JSON.stringify(fit));
+        await shot(p, `feel-awards-${size[0]}x${size[1]}`);
+      }
+    }
+  }
+  const errs = await p.eval('__moonshot.errors');
+  check('feel: no page errors', errs.length === 0, errs.slice(0, 2).join(' | '));
   await p.close();
 }
 

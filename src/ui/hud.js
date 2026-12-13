@@ -15,11 +15,17 @@
 // kind, first to be thrown first (a tap on them swaps the two). Where they sit depends on the control
 // scheme and the joystick's side (setControls): the stick in its corner, Jump and Catch in the other,
 // the radar moved up out of that corner; with tap to walk, Jump and Catch bottom right.
+// Feel and feedback (0.0.09): the hit feed near the scoreboard (thrower's colour mark, a picture of
+// how, the victim's mark; newest on top, at most four lines, each fading after 5 s), a red flash at
+// the screen's edge when you are hit, a mark at the centre when your rock hits someone, "+1" or
+// "+2" (a ring shot) rising from the thrower's chip in Respawn, an eye on the chip of the player you
+// watch while out, the moves' controls dimmed while out, and the awards under the end panel's table.
 import { h, setText, setClass, setStyle } from './dom.js';
 import { SEAT_CSS, OUTCOME_CSS } from '../render/render.js';
 import { C, LAND_LIMIT_SPEED, LOST_SPEED, CIRCULAR_SPEED, modeOf } from '../sim/index.js';
 import { versionText } from '../version.js';
 import { SETTINGS_ICONS } from './settings.js';
+import { pickAwards } from './awards.js';
 
 const ICONS = {
   flying: '<svg viewBox="0 0 24 24" class="ico"><ellipse cx="12" cy="12" rx="10" ry="4.5" transform="rotate(-20 12 12)"></ellipse><circle cx="12" cy="12" r="3.2" class="fill"></circle></svg>',
@@ -33,7 +39,46 @@ const ICONS = {
   drag: '<svg id="drag" class="hidden" aria-hidden="true"><line id="drag-line" x1="0" y1="0" x2="0" y2="0"></line><circle id="drag-origin" cx="0" cy="0" r="7"></circle><circle id="drag-tip" cx="0" cy="0" r="4"></circle></svg>',
   jump: '<svg viewBox="0 0 24 24" class="ico"><path d="M5 19c2-9 12-9 14 0"></path><path d="M12 13V4M8.5 7.5L12 4l3.5 3.5" class="join"></path></svg>',
   catch: '<svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="7.5"></circle><circle cx="12" cy="12" r="2.6" class="fill"></circle><path d="M12 1.5v3M12 19.5v3M1.5 12h3M19.5 12h3"></path></svg>',
+  // 0.0.09: the eye on the chip of the player you watch, and the mark at the centre when your rock hits.
+  eye: '<svg viewBox="0 0 16 16" class="ico eye"><path d="M1.5 8C3.5 4.6 5.6 3.3 8 3.3S12.5 4.6 14.5 8C12.5 11.4 10.4 12.7 8 12.7S3.5 11.4 1.5 8z" class="join"></path><circle cx="8" cy="8" r="2.2" class="fill"></circle></svg>',
+  hitmark: '<svg viewBox="0 0 40 40" class="hm"><path d="M9 9l7 7M31 9l-7 7M9 31l7-7M31 31l-7-7"></path></svg>',
 };
+
+/**
+ * The hit feed's and the awards' little pictures (0.0.09), 16 units square: how a hit was made (the
+ * rock kinds as on the chips' rock marks: plain a diamond, heavy an amber square, a splitter a teal
+ * triangle and its parts three small ones, a mine a disc with a red light; a meteor; lava), and the
+ * awards' (best aim, longest shot). A ring shot is the rock's picture inside a circle.
+ */
+const PICS = {
+  plain: '<path d="M8 3.2l4.6 4.8L8 12.8 3.4 8z" class="i-plain"></path>',
+  heavy: '<rect x="4" y="4" width="8" height="8" rx="1" class="i-heavy"></rect>',
+  split: '<path d="M8 3.5l5 8.5H3z" class="i-split"></path>',
+  part: '<path d="M5 3.5l2.6 4.3H2.4zM11 3.5l2.6 4.3H8.4zM8 8.7l2.6 4.3H5.4z" class="i-split"></path>',
+  mine: '<circle cx="8" cy="8" r="4.6" class="i-mine"></circle><circle cx="8" cy="8" r="1.6" class="i-mine-l"></circle>',
+  meteor: '<path d="M7.6 7.6L2.8 2.8M9.6 6.4L6.6 2.4M6.4 9.6L2.4 6.6" class="i-trail"></path><circle cx="10.2" cy="10.2" r="3.4" class="i-meteor"></circle>',
+  lava: '<path d="M2 13c1.6-2.6 2.6-.6 3.8-3.2C7 7 7.6 3.2 9.4 6.4c.9 1.6 2.6.8 2.9 3.2.3 1.6 1.2 2.2 1.7 3.4z" class="i-lava"></path>',
+  aim: '<circle cx="8" cy="8" r="4.8" class="i-line"></circle><circle cx="8" cy="8" r="1.3" class="i-dot"></circle><path d="M8 1v3M8 12v3M1 8h3M12 8h3" class="i-line"></path>',
+  long: '<path d="M1.8 13.2Q8 -1.6 14.2 13.2" class="i-line"></path><path d="M14.2 13.2l-3-0.9M14.2 13.2l.4-3.1" class="i-line"></path>',
+  catch: '<path d="M2.2 7.6a5.8 5.8 0 0 0 11.6 0" class="i-line"></path><path d="M8 1.6l2.6 2.8L8 7.2 5.4 4.4z" class="i-plain"></path>',
+};
+/** A picture as markup; `ring`: inside a circle (a ring shot). */
+const pic = (name, ring = false) => `<svg viewBox="0 0 16 16" class="fico">${ring
+  ? `<circle cx="8" cy="8" r="7" class="i-ring"></circle><g transform="translate(8 8) scale(0.62) translate(-8 -8)">${PICS[name]}</g>`
+  : PICS[name]}</svg>`;
+/** The hit feed's tuning: lines shown at most, how long each stays, and its fade at the end (s). */
+const FEED = Object.freeze({ MAX: 4, LIFE: 5, FADE: 0.8 });
+
+/** How a hit was made, as a picture's name (src/sim/rocks.js kinds: 0 plain, 1 heavy, 2 splitter, 3 mine). */
+export function hitHow(ev) {
+  if (ev.cause === 'lava') return 'lava';
+  if (ev.cause === 'mine') return 'mine';
+  if (ev.meteor) return 'meteor';
+  if (ev.kind === 1) return 'heavy';
+  if (ev.kind === 2) return ev.frag ? 'part' : 'split';
+  if (ev.kind === 3) return 'mine';
+  return 'plain';
+}
 
 /** The rock kinds' class names for their marks (src/sim/rocks.js ids: plain, heavy, splitter, mine). */
 const KIND_CLASS = ['k-plain', 'k-heavy', 'k-split', 'k-mine'];
@@ -128,12 +173,14 @@ export function createHud(root, on) {
   el.zDrop = h('div', { class: 'zone drop' }); el.zOrbit = h('div', { class: 'zone orbit' }); el.zEsc = h('div', { class: 'zone esc' });
   el.gCirc = h('div', { class: 'tick', title: 'ring speed' });
   el.gFill = h('div', { class: 'fill' }); el.gMarker = h('div', { class: 'marker' });
+  // The first-game coach's ghost fill (src/ui/coach.js), shown only while it shows the throw.
+  el.gGhost = h('div', { class: 'g-ghost' });
   el.lEsc = h('span', { class: 'z-esc' }, 'ESCAPE'); el.lOrbit = h('span', { class: 'z-orbit' }, 'ORBIT'); el.lDrop = h('span', { class: 'z-drop' }, 'DROP');
   el.gauge = h('div', { id: 'gauge', class: 'panel' },
     h('div', { class: 'g-head' }, 'PWR'),
     h('div', { class: 'g-body' },
       h('div', { class: 'g-labels' }, el.lEsc, el.lOrbit, el.lDrop),
-      h('div', { class: 'g-bar' }, el.zDrop, el.zOrbit, el.zEsc, el.gCirc, el.gFill, el.gMarker)),
+      h('div', { class: 'g-bar' }, el.zDrop, el.zOrbit, el.zEsc, el.gCirc, el.gGhost, el.gFill, el.gMarker)),
     h('div', { class: 'g-num' }, el.gSpeed = h('span', null, '--'), h('small', null, 'u/s')));
 
   el.left = btn('btn-left', 'turn view (Z)', ICONS.left, null);
@@ -153,7 +200,27 @@ export function createHud(root, on) {
   el.pad = h('div', { id: 'pad' }, el.catchBtn, el.jumpBtn);
   // The joystick (the joystick scheme only): a base and a knob that follows the thumb.
   el.stickKnob = h('div', { class: 'stick-knob' });
-  el.stick = h('div', { id: 'stick', class: 'touch-own', role: 'application', 'aria-label': 'walk: push the stick the way to go' }, h('div', { class: 'stick-ring' }), el.stickKnob);
+  el.stick = h('div', { id: 'stick', class: 'touch-own', role: 'application', 'aria-label': 'walk: push the stick the way to go' }, h('div', { class: 'stick-ring' }), h('div', { class: 'stick-ghost' }), el.stickKnob);
+
+  // The hit feed (0.0.09): FEED.MAX lines made once, each [thrower's mark] [how] [victim's mark].
+  el.feed = h('div', { id: 'feed', 'aria-hidden': 'true' });
+  const feedMark = () => {
+    const tm = h('b', { class: 'tm a' });
+    const node = h('span', { class: 'fm' }, h('i'), tm);
+    return { node, tm };
+  };
+  const feedLines = [];
+  for (let i = 0; i < FEED.MAX; i++) {
+    const a = feedMark(), b = feedMark(), how = h('span', { class: 'fd-how' });
+    const line = h('div', { class: 'fd hidden' }, a.node, how, b.node);
+    el.feed.append(line);
+    feedLines.push({ line, a, b, how, op: -1 });
+  }
+  /** The feed's entries, newest first: { by, seat, how, ring, t0 } (the last FEED.MAX hits). */
+  const feedData = [];
+  // A red flash at the screen's edge when you are hit; the mark at the centre when your rock hits.
+  el.edge = h('div', { id: 'edge' });
+  el.hitMark = h('div', { id: 'hitmark', html: ICONS.hitmark });
 
   el.status = h('div', { id: 'status', class: 'chip hidden' });
   // Respawn's scoreboard: team totals (team play), then everyone by score, yours marked.
@@ -175,7 +242,7 @@ export function createHud(root, on) {
     row(kindMarks, 'heavy · splitter · mine (Q swaps)'),
     row('WASD', 'walk'),
     row('Z X', 'turn view'),
-    row('CHIP', 'tap a player: watch them'),
+    row('CHIP · V', 'when out: watch another player'),
     row('M', 'sound on / off'),
     h('button', { class: 'btn wide', onclick: () => on.help(false) }, 'OK'),
     h('div', { class: 'version' }, `v${versionText()}`));
@@ -193,10 +260,12 @@ export function createHud(root, on) {
   el.again = h('button', { class: 'btn wide primary', onclick: () => on.again() }, 'AGAIN');
   el.lobbyBtn = h('button', { class: 'btn wide primary', id: 'end-lobby', onclick: () => on.lobby() }, 'LOBBY');
   el.matchNote = h('div', { class: 'end-note hidden' }, 'Back to the lobby in a moment');
-  el.matchPanel = h('div', { id: 'match-end', class: 'panel modal hidden' }, el.matchTitle, el.matchSub, el.matchTally,
+  // The awards (0.0.09): at most three, each a picture, a colour mark and one number (src/ui/awards.js).
+  el.awards = h('div', { class: 'awards hidden', 'aria-label': 'awards' });
+  el.matchPanel = h('div', { id: 'match-end', class: 'panel modal hidden' }, el.matchTitle, el.matchSub, el.matchTally, el.awards,
     h('div', { class: 'end-buttons' }, el.again, el.lobbyBtn), el.matchNote);
 
-  el.hud = h('div', { id: 'hud', class: 'ctl-tap side-right' }, topbar, el.board, radar, el.gauge, el.stick, el.pad, turn, el.status, el.count, el.helpPanel, el.roundPanel, el.matchPanel, el.menuPanel);
+  el.hud = h('div', { id: 'hud', class: 'ctl-tap side-right' }, el.edge, topbar, el.board, el.feed, radar, el.gauge, el.stick, el.pad, turn, el.status, el.count, el.hitMark, el.helpPanel, el.roundPanel, el.matchPanel, el.menuPanel);
   el.rotate = h('div', { id: 'rotate', html: ICONS.rotate }, h('div', null, 'ROTATE'));
   root.append(el.dragLayer, el.hud, el.rotate);
   el.drag = el.dragLayer.querySelector('#drag');
@@ -245,6 +314,7 @@ export function createHud(root, on) {
       const name = !compact && names && names[i] ? names[i] : '';
       const num = compact || !lifeMode ? h('span', { class: 'pnum' }, '0') : null;
       const bubble = compact ? h('span', { class: 'pbubble' }, nameOf(names, i, mySeat)) : null;
+      let pop = null;
       // The name sits beside the marks on a wide screen and above them on a small one (style.css).
       // Your own rock marks swap the two rocks in hand when tapped (not the chip's own tap).
       const ammoBox = ammo.length ? h('div', { class: `ammo${i === mySeat ? ' swap' : ''}`, title: i === mySeat ? 'swap the rocks in hand (Q)' : null,
@@ -258,12 +328,15 @@ export function createHud(root, on) {
           ammoBox,
           wins.length ? h('div', { class: 'wins', title: 'rounds won' }, wins) : null),
         !compact && i === mySeat && !name ? h('span', { class: 'tag' }, 'YOU') : null,
-        bubble);
+        bubble,
+        // The eye while you watch this player (0.0.09), and the points a hit just gave him (Respawn).
+        h('span', { class: 'peye', html: ICONS.eye }),
+        pop = h('span', { class: 'ppop' }));
       chip.style.setProperty('--c', SEAT_CSS[i]);
       if (view.rules.teams && lastTeam !== null && pl.team !== lastTeam) el.players.append(h('span', { class: 'team-gap' }));
       lastTeam = pl.team;
       el.players.append(chip);
-      chips[i] = { chip, num, lives, ammo, wins, bubble, l: -1, a: -1, w: -1, sc: null, alive: null, watch: null, named: false, hk: -1 };
+      chips[i] = { chip, num, lives, ammo, wins, bubble, pop, l: -1, a: -1, w: -1, sc: null, alive: null, watch: null, named: false, hk: -1 };
     }
     measureTop();
   }
@@ -287,6 +360,8 @@ export function createHud(root, on) {
   function updateBoard(view, ui) {
     const show = !modeOf(view.rules).lives && view.players.length > 0;
     setClass(el.board, 'hidden', !show);
+    // The hit feed sits beside the scoreboard when there is one, else where it would be (style.css).
+    setClass(el.hud, 'has-board', show);
     if (!show) { boardKey = null; return; }
     let key = view.players.length * 7919 + ui.mySeat * 31;
     for (const p of view.players) key = (Math.imul(key, 31) + p.score * 13 + p.team + 2) | 0;
@@ -348,6 +423,75 @@ export function createHud(root, on) {
     }
   }
 
+  // ---- The hit feed and the awards (0.0.09) ---------------------------------------------------------
+  /** A feed line's colour mark for seat s (with his team mark, as on the chips); none for -1. */
+  function setMark(m, view, s) {
+    const pl = s >= 0 ? view.players[s] : null;
+    m.node.style.visibility = pl ? '' : 'hidden';
+    if (!pl) return;
+    m.node.style.setProperty('--c', SEAT_CSS[s]);
+    m.tm.className = pl.team === 1 ? 'tm b' : pl.team === 0 ? 'tm a' : 'tm hidden';
+  }
+
+  /** Rewrites the feed's lines from its entries (on a hit only: rare). */
+  function drawFeed(view) {
+    for (let i = 0; i < FEED.MAX; i++) {
+      const L = feedLines[i], d = feedData[i];
+      if (!d) { setClass(L.line, 'hidden', true); continue; }
+      setMark(L.a, view, d.by);
+      setMark(L.b, view, d.seat);
+      L.how.innerHTML = pic(d.how, d.ring);
+      setClass(L.line, 'fd-ring', d.ring);
+      setClass(L.line, 'self', d.by === d.seat);
+      setClass(L.line, 'hidden', false);
+      L.op = -1;
+    }
+  }
+
+  /** A hit for the feed: the thrower (none for a meteor or lava), how, the victim; newest on top. */
+  function feedHit(ev, view) {
+    const by = ev.by >= 0 && !ev.meteor && ev.cause !== 'lava' ? ev.by : -1;
+    feedData.unshift({ by, seat: ev.seat, how: hitHow(ev), ring: !!ev.ring, t0: hudClock });
+    if (feedData.length > FEED.MAX) feedData.length = FEED.MAX;
+    drawFeed(view);
+  }
+
+  /** Each frame: the feed's lines fade out at the end of their FEED.LIFE (the oldest go first). */
+  function ageFeed() {
+    for (let i = 0; i < feedData.length; i++) {
+      const age = hudClock - feedData[i].t0;
+      if (age >= FEED.LIFE) {
+        for (let k = i; k < feedData.length; k++) setClass(feedLines[k].line, 'hidden', true);
+        feedData.length = i;
+        return;
+      }
+      const L = feedLines[i];
+      const op = age > FEED.LIFE - FEED.FADE ? Math.max(0, Math.round(10 * (FEED.LIFE - age) / FEED.FADE)) : 10;
+      if (L.op !== op) { L.op = op; L.line.style.opacity = op === 10 ? '' : String(op / 10); }
+    }
+  }
+
+  /** Each award's picture (a ring shot's is the rock in a circle). */
+  const AWARD_PIC = { ring: ['plain', true], aim: ['aim', false], catch: ['catch', false], long: ['long', false] };
+  const AWARD_TIP = { ring: 'ring shots', aim: 'best aim (hits per throw)', catch: 'most catches', long: 'longest shot (s)' };
+  /** The awards under the end panel's table: a picture, the player's colour (and team) mark, one number. */
+  function fillAwards(view) {
+    const list = pickAwards(view.stats);
+    el.awards.textContent = '';
+    setClass(el.awards, 'hidden', !list.length);
+    for (const a of list) {
+      const pl = view.players[a.seat];
+      const [name, ring] = AWARD_PIC[a.kind];
+      const item = h('div', { class: `aw aw-${a.kind}`, title: AWARD_TIP[a.kind], 'data-seat': String(a.seat) },
+        h('span', { class: 'aw-pic', html: pic(name, ring) }),
+        h('span', { class: 'swatch' }),
+        pl && pl.team >= 0 ? teamMark(pl.team) : null,
+        h('span', { class: 'aw-n' }, a.text));
+      item.style.setProperty('--c', SEAT_CSS[a.seat]);
+      el.awards.append(item);
+    }
+  }
+
   // ---- Per-frame update ----------------------------------------------------------------------------
   const cache = { flying: -1, secs: -1, low: null, gauge: '', gOutcome: '', gLive: -1, gRing: null, fill: -1, status: '', count: '', round: '', match: '', rtt: -2, rttBand: '', online: null };
 
@@ -362,6 +506,7 @@ export function createHud(root, on) {
     hudClock = ui.clock || 0;
     buildChips(view, ui.mySeat, ui.names, ui.namesKey, ui.colorsKey);
     updateBoard(view, ui);
+    ageFeed();
     const lifeMode = modeOf(view.rules).lives;
     if (cache.online !== ui.online) {
       cache.online = ui.online;
@@ -508,7 +653,7 @@ export function createHud(root, on) {
     }
 
     // Match end panel.
-    const matchKey = view.phase === 'matchEnd' ? `${view.round}/${view.matchWinners.join()}` : '';
+    const matchKey = view.phase === 'matchEnd' ? `${view.round}/${view.matchWinners.join()}/${view.stats ? view.stats.length : 0}` : '';
     if (cache.match !== matchKey) {
       cache.match = matchKey;
       setClass(el.matchPanel, 'hidden', !matchKey);
@@ -525,7 +670,8 @@ export function createHud(root, on) {
           setText(el.matchTitle, 'MATCH');
           setText(el.matchSub, lifeMode ? `${view.round} ROUNDS` : view.endReason === 'target' ? 'SCORE REACHED' : view.endReason === 'sudden' ? 'SUDDEN DEATH' : 'TIME');
         }
-        if (lifeMode) { el.matchTally.className = 'tally'; fillTally(el.matchTally, view, view.matchWinners); } else { el.matchTally.className = 'tally scores'; fillScores(el.matchTally, view, ui.names, ui.mySeat, false); }
+        if (lifeMode) { el.matchTally.className = 'tally'; fillTally(el.matchTally, view, view.matchWinners); } else { el.matchTally.className = `tally scores${view.players.length > 4 ? ' many' : ''}${view.rules.teams ? ' teams' : ''}`; fillScores(el.matchTally, view, ui.names, ui.mySeat, false); }
+        fillAwards(view);
         setClass(el.again, 'hidden', !!ui.demo || !on.canAgain());
         // In a room: the host may take everyone back now; it happens by itself a moment later.
         setClass(el.lobbyBtn, 'hidden', !ui.online || !ui.owner);
@@ -550,7 +696,6 @@ export function createHud(root, on) {
     setClass(el.helpPanel, 'hidden', !ui.helpOpen);
     setClass(el.pauseIco, 'hidden', ui.paused);
     setClass(el.playIco, 'hidden', !ui.paused);
-    setClass(el.hud, 'hurt', ui.hurt);
     setClass(el.hud, 'spectating', ui.mySeat < 0 || (me && !me.alive));
   }
 
@@ -604,8 +749,31 @@ export function createHud(root, on) {
       el.mute.setAttribute('aria-pressed', String(!!muted));
       el.mute.setAttribute('aria-label', muted ? 'sound off: tap to turn it on' : 'sound on: tap to mute');
     },
-    /** Forgets the chips, so the next update builds them afresh (a new room or match). */
-    resetChips() { chipKey = null; },
+    /** Forgets the chips, so the next update builds them afresh (a new room or match); the hit feed empties. */
+    resetChips() {
+      chipKey = null;
+      feedData.length = 0;
+      for (const L of feedLines) setClass(L.line, 'hidden', true);
+    },
+    /** A hit for the feed (0.0.09). */
+    feedHit,
+    /** You were hit: the screen's edge flashes red (`out`: knocked out, longer and stronger). */
+    edgeFlash(out = false) { setClass(el.edge, 'out', !!out); pulse(el.edge, 'on'); },
+    /** Your rock hit someone: a mark at the centre (`ring`: a ring shot's, golden). */
+    hitMark(ring = false) { setClass(el.hitMark, 'ring', !!ring); pulse(el.hitMark, 'on'); },
+    /** The points a hit gave seat `seat` rise from his chip ("+1", "+2" for a ring shot, "-1"). */
+    scorePop(seat, n) {
+      const cv = chips[seat];
+      if (!cv || !cv.pop || !n) return;
+      setText(cv.pop, n > 0 ? `+${n}` : `−${-n}`);
+      setClass(cv.pop, 'neg', n < 0);
+      setClass(cv.pop, 'two', n > 1);
+      pulse(cv.pop, 'on');
+    },
+    /** The HUD's moves elements the first-game coach animates (src/ui/coach.js). */
+    gauge: el.gauge,
+    /** The HUD's root, for layers that live with it (the coach). */
+    root: el.hud,
     /** A player was hit: their chip flashes. */
     flashHit(seat) { if (chips[seat]) pulse(chips[seat].chip, 'flash'); },
     /** No rock to throw: your rock marks blink and the gauge shakes. */

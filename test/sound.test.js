@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import {
   DEFAULTS, SOUND_KEY, readSettings, settingsToSave, setLevel, isOn, loadSettings, saveSettings, clampLevel,
 } from '../src/audio/groups.js';
-import { createPrefs, readPrefs, PREFS_KEY, PREF_DEFAULTS } from '../src/ui/prefs.js';
+import { createPrefs, readPrefs, PREFS_KEY, PREF_DEFAULTS, shakeOn } from '../src/ui/prefs.js';
 import { createHooks, HOOKS, capPerSecond, throwShape } from '../src/audio/hooks.js';
 import { SOUNDS, SOUND_NAMES, soundLength } from '../src/audio/synth.js';
 import { C, R0, CIRCULAR_SPEED, LOST_SPEED, createView, getWorld } from '../src/sim/index.js';
@@ -87,14 +87,20 @@ test('screen preferences: defaults, saving, bad values, storage that throws', ()
   assert.equal(p.set('wakeLock', 'no'), false);
   assert.equal(p.set('other', true), false);
   assert.equal(heard, 2);
-  assert.deepEqual(JSON.parse(store.m.get(PREFS_KEY)), { renderScale: 'half', wakeLock: false, controls: 'auto', stickSide: 'right' });
-  assert.deepEqual(createPrefs(store).all(), { renderScale: 'half', wakeLock: false, controls: 'auto', stickSide: 'right' });
+  assert.deepEqual(JSON.parse(store.m.get(PREFS_KEY)), { renderScale: 'half', wakeLock: false, controls: 'auto', stickSide: 'right', vibrate: true, shake: 'auto' });
+  assert.deepEqual(createPrefs(store).all(), { renderScale: 'half', wakeLock: false, controls: 'auto', stickSide: 'right', vibrate: true, shake: 'auto' });
   assert.deepEqual(readPrefs(memStore({ [PREFS_KEY]: JSON.stringify({ renderScale: 7, wakeLock: 'x' }) })), PREF_DEFAULTS);
   assert.deepEqual(readPrefs(memStore({ [PREFS_KEY]: '{oops' })), PREF_DEFAULTS);
   const broken = createPrefs(memStore({}, true));
   assert.deepEqual(broken.all(), PREF_DEFAULTS);
   assert.doesNotThrow(() => broken.set('wakeLock', false));
   assert.equal(broken.get('wakeLock'), false);
+  // 0.0.09: vibration (on by default) and the camera's shake ('auto': off when the system asks for reduced motion).
+  assert.ok(p.set('vibrate', false) && p.set('shake', 'off'));
+  assert.equal(p.set('vibrate', 'yes'), false);
+  assert.equal(p.set('shake', true), false);
+  assert.deepEqual([createPrefs(store).get('vibrate'), createPrefs(store).get('shake')], [false, 'off']);
+  assert.deepEqual([shakeOn('auto', false), shakeOn('auto', true), shakeOn('on', true), shakeOn('off', false)], [true, false, true, false]);
 });
 
 // ---- The recipe table ----------------------------------------------------------------------------------

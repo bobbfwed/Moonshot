@@ -189,6 +189,29 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
   fault (its player had no rock left in hand), not the game's. The check is fixed.
 - Sound loudness by distance now uses the size and gravity of the world being played.
 
+### Feel and feedback (0.0.09), decided while building it
+- A ring shot is a hit on an opponent by a rock on its first pass round the world: it has
+  turned between 270 and 450 degrees about the world's centre since it was thrown. It scores 2
+  points in Respawn and takes one life as usual in Last One Standing. Reason for the upper
+  limit: with no limit, ring shots gave 37.7% of all points, and nearly all were rocks that had
+  circled for more than a lap and a quarter and hit someone by chance. With the limit they are
+  2% of hits and 4.2% of points (20 matches per world: from 0.1 a match on the giant world to
+  1.5 on the small one). A later hit by the same rock is an ordinary hit.
+- On yourself or a team-mate a ring shot is an ordinary hit (minus one point). Meteors, mines
+  and lava never count.
+- In Respawn, +1, +2 or -1 rises from the thrower's chip.
+- The hit feed sits beside the scoreboard with tap to walk and beside the power gauge with the
+  joystick (elsewhere it covered the player on the smallest phones).
+- Vibration: 60 ms when hit, 150 ms when knocked out of a round, 20 ms when your rock hits.
+  Screen shake follows the system's "reduce motion" setting unless the player chooses.
+- After being knocked out, and while waiting to respawn, the camera follows whoever hit you;
+  a tap on a chip or the V key switches.
+- Awards, at most three, in this order: ring shots, best aim (at least 5 throws), most catches,
+  longest shot. Ties go to the lower seat. Computer players can win them.
+- The first-game coach is stored as done only when finished or dismissed; settings can show
+  it again.
+- Computer players were not retuned: hard beats normal 70.5%, normal beats easy 79.0%.
+
 ## 3. Design of what is still to be built
 
 These are the maintainer's working designs for the owner's choices. Numbers are starting points
@@ -301,7 +324,7 @@ One release per push. Every commit message ends with the release it belongs to.
 | 5 | Moves and rocks: jump, catch, the special rock kinds; joystick controls | 0.0.07 | done, pushed |
 | 6 | Sound effects, settings, install as an app (done, 0.0.04); a pass on real phones (open) | 0.0.04 | mostly done |
 | 7 | The room survives its host (another player's browser takes over the match; a Rejoin button after a reload), tuning by many matches | 0.0.08 | done, pushed |
-| 8 | Feel and feedback (section 3.8; maintainer's additions under the owner's "add what makes it more fun") | 0.0.09 | in progress |
+| 8 | Feel and feedback (section 3.8; maintainer's additions under the owner's "add what makes it more fun") | 0.0.09 | done, pushed |
 
 Everything the owner listed is now built. What stands between this and 0.1.00 is the pass on
 real phones (step 6), which needs the owner, and fixing what it finds.

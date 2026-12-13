@@ -22,6 +22,8 @@
 //   follows: sounds are heard from there), right: [x, y, z] (the screen's right, for the pan),
 //   aimActive, aimSpeed (your drag right now), paused }
 //
+// A ring shot (0.0.09, a hit event with ring: true) adds its own rising reward over the hit.
+//
 // Where a sound comes from: the angle between the listener and the thing around the world. Near:
 // full loudness, panned to its side of the screen. Over the horizon: quieter and muffled (a
 // low-pass), and at the far side of the world quietest. Other players' actions are always
@@ -257,6 +259,11 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
         case 'hit': {
           // A heavy rock's hit has a deep thump under it.
           if (e.kind === 1) { if (e.at) place(e.at[0], e.at[1], e.at[2]); fire('heavyHit', mine || e.by === me ? 1 : HOOKS.OTHERS * SP.gain, mine ? 0 : SP.pan, mine ? 0 : SP.muffle); }
+          // A ring shot (0.0.09): its reward over the hit, full for the thrower, placed and quieter for anyone else.
+          if (e.ring) {
+            if (e.by === me && me >= 0) fire('ringShot', 0.9);
+            else { const at = e.at || (view.players[e.seat] && view.players[e.seat].u); if (at) { place(at[0], at[1], at[2]); fire('ringShot', HOOKS.OTHERS * SP.gain, SP.pan, SP.muffle); } }
+          }
           if (e.seat === me && me >= 0) { fire('hurt'); break; }
           if (e.by === me && me >= 0) { fire('hitOther', 0.8); break; } // yours struck someone
           const at = e.at || (view.players[e.seat] && view.players[e.seat].u);

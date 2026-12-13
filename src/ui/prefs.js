@@ -1,7 +1,9 @@
 // The player's own choices about the screen: the render scale (phones differ: some draw a sharp
 // picture slowly, others need fewer pixels to keep 60 frames a second), whether the screen is
 // kept awake during a match, and the controls (0.0.07): a joystick on the screen or a tap on the
-// planet to walk, and which side the joystick is on. Kept in the player's browser (localStorage, key `moonshot.prefs`,
+// planet to walk, and which side the joystick is on; and (0.0.09) whether a phone vibrates when you
+// are hit or your rock hits, and whether the camera shakes when you are hit ('auto': not when the
+// system asks for reduced motion). Kept in the player's browser (localStorage, key `moonshot.prefs`,
 // quietly forgotten where storage is blocked), never in the game state: each player chooses for
 // himself. Pure apart from the storage it is handed, so the tests run it in Node with a stand-in.
 // Ported from "No Receipt No Mercy" src/ui/prefs.js (readPrefs, createPrefs, the shared prefs()).
@@ -15,6 +17,8 @@ export const RENDER_SCALES = ['auto', 'full', 'half'];
 export const CONTROL_SCHEMES = ['auto', 'stick', 'tap'];
 /** The joystick's side (the jump and catch buttons go on the other). */
 export const STICK_SIDES = ['right', 'left'];
+/** Screen shake: 'auto' shakes unless the system asks for reduced motion (0.0.09). */
+export const SHAKE_CHOICES = ['auto', 'on', 'off'];
 
 /** How the game comes. */
 export const PREF_DEFAULTS = Object.freeze({
@@ -22,6 +26,8 @@ export const PREF_DEFAULTS = Object.freeze({
   wakeLock: true, // keep the screen awake during a match
   controls: 'auto',
   stickSide: 'right',
+  vibrate: true,  // a short vibration when you are hit or your rock hits (where the browser can)
+  shake: 'auto',  // the camera shakes when you are hit
 });
 
 /** Reads the saved choices, falling back to the defaults for anything missing or odd. */
@@ -34,6 +40,8 @@ export function readPrefs(store) {
     wakeLock: typeof o.wakeLock === 'boolean' ? o.wakeLock : PREF_DEFAULTS.wakeLock,
     controls: CONTROL_SCHEMES.includes(o.controls) ? o.controls : PREF_DEFAULTS.controls,
     stickSide: STICK_SIDES.includes(o.stickSide) ? o.stickSide : PREF_DEFAULTS.stickSide,
+    vibrate: typeof o.vibrate === 'boolean' ? o.vibrate : PREF_DEFAULTS.vibrate,
+    shake: SHAKE_CHOICES.includes(o.shake) ? o.shake : PREF_DEFAULTS.shake,
   };
 }
 
@@ -43,6 +51,8 @@ function allowed(key, v) {
   if (key === 'wakeLock') return typeof v === 'boolean';
   if (key === 'controls') return CONTROL_SCHEMES.includes(v);
   if (key === 'stickSide') return STICK_SIDES.includes(v);
+  if (key === 'vibrate') return typeof v === 'boolean';
+  if (key === 'shake') return SHAKE_CHOICES.includes(v);
   return false;
 }
 
@@ -85,6 +95,22 @@ export function controlScheme(choice, touchFirst) {
 /** True when the page's main input is a finger (a coarse pointer with no hover). */
 export function touchFirst() {
   try { return matchMedia('(pointer: coarse) and (hover: none)').matches; } catch { return false; }
+}
+
+/** Whether the camera shakes: the choice, or for 'auto' yes unless the system asks for reduced motion. */
+export function shakeOn(choice, reduced) {
+  if (choice === 'on' || choice === 'off') return choice === 'on';
+  return !reduced;
+}
+
+/** True when the system asks for reduced motion. */
+export function reducedMotion() {
+  try { return matchMedia('(prefers-reduced-motion: reduce)').matches; } catch { return false; }
+}
+
+/** True when this browser can vibrate (a phone's, mostly). */
+export function canVibrate() {
+  try { return typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function'; } catch { return false; }
 }
 
 function defaultStore() {
