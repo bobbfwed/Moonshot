@@ -200,7 +200,17 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
           fire('hitOther', HOOKS.OTHERS * SP.gain, SP.pan, SP.muffle);
           break;
         }
+        case 'respawn':
+          // Respawn: you are back in play (others coming back make no sound).
+          if (e.seat === me && me >= 0) fire('go', 0.6);
+          break;
+        case 'sudden':
+          // Respawn: the clock ran out on a tie; the next point wins.
+          fire('countBeep');
+          break;
         case 'eliminated': {
+          // In Respawn every hit takes a player out for a moment: the hit has already been heard.
+          if (e.back) break;
           if (e.seat === me && me >= 0) { fire('outMe'); break; }
           const pl = view.players[e.seat];
           if (pl) place(pl.u[0], pl.u[1], pl.u[2]); else { SP.gain = 0.6; SP.pan = 0; }

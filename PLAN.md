@@ -109,6 +109,23 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
 - Measured over twenty all-computer matches per world: rounds average 50 seconds (pebble) to
   98 seconds (twin), with 6 to 13 hits a minute. No world needed retuning on those numbers.
 
+### Match options (0.0.06), decided while building it
+- A hosted room starts on the standard world, Last One Standing, free-for-all, 4 seats, computer
+  players of normal strength filling the empty seats.
+- Respawn: back after 3 seconds at least 5 units from everyone where possible, 2 seconds safe,
+  carried rocks dropped where hit. A point for a hit, minus one for hitting yourself or a
+  team-mate. A clock (3, 5 or 8 minutes) or a score to reach (10, 15, 20); a tie plays on until
+  the next point.
+- Teams are told apart by a mark (a ring for A, a diamond for B) on the pawn, the chip and the
+  radar, not by colour, so player colours stay personal.
+- A random world is picked among those that suit the number of seats.
+- Computer players: three strengths. Over 200 one-against-one rounds hard beats normal 74% of
+  the time and normal beats easy 73.5%. Against a player who stands still, three easy ones take
+  about 130 seconds to land three hits, normal 85, hard 49. They give less weight to anyone who
+  has thrown nothing for 10 seconds, and more to whoever attacked them last. A first solo game
+  defaults to easy.
+- With more than 4 players the chips in the top bar turn compact; names are in the scoreboard.
+
 ## 3. Design of what is still to be built
 
 These are the maintainer's working designs for the owner's choices. Numbers are starting points
@@ -175,9 +192,9 @@ One release per push. Every commit message ends with the release it belongs to.
 | 0 | The single-device toy, published | 0.0.01 | done, pushed |
 | 1 | Multiplayer-ready core: host and client parts, 2-4 seats, rounds and matches, solo play through the same path with simulated lag | 0.0.02 | done, pushed |
 | 2 | Online play: connections, relay, room codes, menu, lobby, chat, lost-connection handling | 0.0.03 | done, pushed |
-| 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon (done, 0.0.05); the host choosing a world in the lobby (next) | 0.0.05 | mostly done |
-| 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | | planned |
-| 5 | Moves and rocks: jump, catch, the special rock kinds | | planned |
+| 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon; the host choosing a world in the lobby | 0.0.05, 0.0.06 | done, pushed |
+| 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | 0.0.06 | done, pushed |
+| 5 | Moves and rocks: jump, catch, the special rock kinds | 0.0.07 | in progress |
 | 6 | Sound effects, settings, install as an app (done, 0.0.04); a pass on real phones (open) | 0.0.04 | mostly done |
 | 7 | Rejoining, the host handing over when he leaves, tuning by many matches | | planned |
 

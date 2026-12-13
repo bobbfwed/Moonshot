@@ -1,19 +1,37 @@
 # Moonshot
 
-A multiplayer physics game for 2 to 4 players, online by room code: walk on a tiny planet and throw rocks under real orbital gravity. A slow throw drops nearby, a throw at ring speed circles the planet and comes back, and the fastest are lost to space.
+A multiplayer physics game for 2 to 8 players, online by room code: walk on a tiny planet and throw rocks under real orbital gravity. A slow throw drops nearby, a throw at ring speed circles the planet and comes back, and the fastest are lost to space.
 
 **Play it:** <https://bobbfwed.github.io/Moonshot/> (best on a PC, or on a phone held sideways)
 
 ## Status
 
-0.1.01: online play with friends by room code (up to 4 players, people or computer players), with a lobby, chat, and players who drop out getting their seat back when they return. Solo play against up to three computer players as before. Matches are rounds; the first to win the chosen number of rounds wins. Sound effects made in code, a settings panel, and installing as an app on a phone.
+0.0.06: online play with friends by room code (up to 8 players, people or computer players), with a lobby, chat, and players who drop out getting their seat back when they return. The host chooses the world (seven, or random), the mode (Last One Standing or Respawn), free-for-all or two teams, the number of seats, and how strong each computer player is. Solo play against up to seven computer players, with the same choices in a small panel before the match. Sound effects made in code, a settings panel, and installing as an app on a phone.
+
+Release history: [CHANGELOG.md](CHANGELOG.md).
 
 ## How it plays
 
 - Tap the planet to walk there.
 - Drag back and release to throw a rock. The longer the drag, the faster the throw; a dotted line shows where the rock will go.
 - Rocks are limited. Walk over one to pick it up; you can carry two.
-- Three hits and you are out. The last one standing wins the round; the first to win three rounds wins the match.
+- Two modes, the host's choice:
+  - **Last One Standing**: three hits and you are out until the next round. The last one standing wins the round; the first to win the chosen number of rounds wins the match.
+  - **Respawn**: nobody is out. A hit player vanishes and comes back 3 seconds later somewhere safe, unhittable for 2 seconds; his rocks drop where he was hit. A hit on someone else scores 1, a hit on yourself costs 1 (meteors score nothing). The match lasts 3, 5 or 8 minutes, or until someone reaches 10, 15 or 20; a tie when the clock runs out is decided by the next point.
+- **Teams** (either mode): two teams, A (a ring) and B (a diamond); the mark is on each player's pawn, chip and radar dot, so teams never depend on telling colours apart. Your own team's rocks still hurt: rings need care. In Last One Standing the last team with someone standing takes the round; in Respawn the team's points are added up, and a hit on a team-mate costs the team a point.
+- **Computer players** come in three strengths: easy, normal and hard. They spread their attention over everyone, answer whoever attacked them, never aim at a team-mate, and never single out people.
+
+## Worlds
+
+- **Standard**: the game as first built; gentle hills and a few boulders (2-4 players).
+- **Pebble**: a small, fast moon with craters and nowhere to hide (2-3).
+- **Giant**: a large, slow planet with mountain ranges and passes; room for a crowd (4-8).
+- **Rift**: deep trenches to shelter in and walls to hide behind (2-4).
+- **Cinder**: seas of lava that swallow rocks and shape where anyone can go (2-6).
+- **Frost**: ice plains to slide on and dust that slows you down (2-6).
+- **Twin**: a moon of its own that bends the long shots (2-4).
+
+Each world's layout varies with its seed; the host can roll a new one. `docs/WORLDS.md` describes them.
 - Sound: effects made in code (throws, rocks flying past and landing, hits, the meteor warning, the countdown), no music. The speaker button at the top mutes them (M on a PC); the gear on the menu, in the lobby, and in the game menu opens the settings: volumes, render scale, keeping the screen on.
 
 ## On a phone or tablet
@@ -32,14 +50,14 @@ The installed game always loads the newest version from the internet; it does no
 
 ## Play online with friends
 
-Up to four players, each on his own device, wherever they are. Nobody runs a server: one player hosts in his browser and the others connect to him directly over the internet.
+Up to eight players, each on his own device, wherever they are. Nobody runs a server: one player hosts in his browser and the others connect to him directly over the internet.
 
 1. Everyone opens <https://bobbfwed.github.io/Moonshot/>.
 2. The host enters a name and presses **Host a game**. The lobby opens with a five-letter room code at the top.
 3. The host presses **Copy link** (or **Share** on a phone) and sends it to his friends, or reads them the code. They open the link and press **Join**, or type the code under **Join by code**.
-4. In the lobby each player picks a colour and presses **READY**. The host sets the number of seats (2 to 4), the rounds to win (1, 3 or 5), the round length (2, 3 or 4 minutes) and whether computer players fill the empty seats; he can also put a computer player on a seat, take one off, or remove a player. **START** works once at least two seats are filled and everyone is ready. The chat is beside the seats.
+4. In the lobby each player picks a colour and presses **READY**. The host picks the world (a card per world, with its map and the number of players it suits, or **Random**), the mode and its numbers (rounds to win and round length, or match length and score to reach), free-for-all or **2 teams**, the number of seats (2 to 8) and whether computer players fill the empty seats; he can also put a computer player on a seat, take one off, set how strong each one is, move any seat to the other team, **even out** the teams, or remove a player. Guests see the chosen world larger, and may switch their own team before pressing Ready. **START** works once at least two seats are filled, each team has a player, and everyone is ready. The chat is beside the seats.
 5. In a match, the chat is the speech button at the top (Enter on a PC); the menu button there has **Leave**, and for the host **Back to lobby**. After a match everyone goes back to the lobby by themselves after a few seconds.
-6. Someone who joins during a match watches until the next round, then takes a computer player's seat. A player whose connection drops is replaced by a computer player at once, which keeps his lives and wins; his page reconnects by itself and he gets his seat back. If the host leaves, the room ends.
+6. Someone who joins during a match watches until the next round, then takes a computer player's seat (in Respawn, which has no rounds, at once, with that seat's score). A player whose connection drops is replaced by a computer player at once, which keeps his lives and wins; his page reconnects by itself and he gets his seat back. If the host leaves, the room ends.
 
 The first connection goes through the free public PeerJS service, which only introduces the browsers to each other; the game then travels directly between them, or through the game's relay server when two networks cannot reach each other directly (two players on the same wifi, strict routers, some mobile networks). A network that blocks all of this (some offices, hotels and schools, a strict firewall or VPN) shows "a network in between blocks the link"; <https://bobbfwed.github.io/Moonshot/tools/net-check.html> shows what a device's network allows.
 
@@ -61,7 +79,7 @@ Static files only: no build step and no game server.
 - `src/audio/`: sound effects made in code (`synth.js`), the master chain (`mix.js`), the volume settings (`groups.js`), the player (`sound.js`) and what is heard when (`hooks.js`)
 - `src/ui/`: menu, lobby, chat, HUD, radar, input, notices, overlays, the settings panel, screen preferences, keeping the screen on, installing; `src/main.js` wires it all together; `src/style.css`; `src/version.js`
 - `manifest.webmanifest`, `sw.js` (a service worker that does nothing, so browsers offer to install), `icons/`
-- `test/`: tests; `tools/`: local server (`serve.mjs`), screenshot script (`realshot.mjs`), two-browser check (`pair.mjs`), network check page (`net-check.html`)
+- `test/`: tests; `tools/`: local server (`serve.mjs`), screenshot script (`realshot.mjs`), two-browser checks (`pair.mjs`, and `match.mjs`: a whole Respawn team match between two pages), the interface check (`uicheck.mjs`: screenshots and every control pressed at desktop and phone sizes), network check page (`net-check.html`)
 - `vendor/`: third-party libraries, unmodified
 - `docs/DESIGN.md`: rules, architecture and network design
 
@@ -72,7 +90,7 @@ Page options:
 - `?online=host&code=ABCDE`, `?online=join&code=ABCDE`: host or join over the internet at once
 - `?local=host&code=ABCDE`, `?local=join&code=ABCDE`: the same between tabs of one browser, no internet
 - `?name=Ann`: the name to use; `?auto=1`: for automated checks, a guest readies at once and a host starts as soon as another person is in and everyone is ready; `?relay=only`: online connections only through a relay
-- Solo play at once: `?solo=1`, `?demo=1` (computer players on every seat; you watch), `?players=2`, `3` or `4` (seats; default 4), `?lag=<ms>` (pretend slow link: one-way delay with 20% jitter and 3% of snapshots lost; shows the round trip); `?seed=N` sets the match's random seed
+- Solo play at once (without the solo panel): `?solo=1`, `?demo=1` (computer players on every seat; you watch), `?players=2` to `8` (seats; default 4), `?lag=<ms>` (pretend slow link: one-way delay with 20% jitter and 3% of snapshots lost; shows the round trip); `?seed=N` sets the match's random seed; with them `?world=<id>` (`standard`, `pebble`, `giant`, `rift`, `cinder`, `frost`, `twin` or `random`; `&wseed=N` its layout), `?mode=lms` or `respawn`, `?level=easy`, `normal` or `hard`, `?teams=1` (two teams)
 - `?sound=0`: start muted (this page only; the saved setting is not changed)
 
 The page exposes `window.__moonshot` for automated checks.

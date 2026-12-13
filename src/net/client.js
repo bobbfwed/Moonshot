@@ -27,14 +27,16 @@
 //   client.hostAway                       the host's page is hidden
 //   client.drainFx()                      the host's events since the last call
 //   client.setReady(on) / setColor(c) / chat(text)            lobby and chat
-//   client.setCfg({...}) / setSeat(i, kind) / kick(i) / start() / toLobby()   the owner only
+//   client.setTeam(i, v)                  a seat's team (the owner any; a guest his own, not ready)
+//   client.setCfg({...}) / setSeat(i, kind) / setLevel(i, v) / evenTeams() / kick(i) / start() /
+//   toLobby()                             the owner only
 //   client.on('welcome' | 'refused' | 'lobby' | 'start' | 'ended' | 'fx' | 'chat' | 'nope' |
 //             'away' | 'closed', fn)
 //     'ended'   the match is over and everyone is back in the lobby
 //     'closed'  {why: 'host' (the room closed) | 'kicked' | 'lost' (the connection dropped)}
 import {
-  C, R0, createView, applySnapshot, advanceRock, advanceRocks, walkToward, tangentInto, P_FIELDS, PF, SEQ_MOD,
-  PHASE_CODES, makeRules, worldOfRules, handRadius, makeWalker, walkerFrom, walkBetween, setWalkTarget, stopWalk,
+  C, R0, createView, applySnapshot, advanceRock, advanceRocks, walkToward, tangentInto, P_FIELDS, PF, SEQ_MOD, S_FIELDS,
+  PHASE_CODES, makeRules, worldOfRules, handRadius, makeWalker, walkerFrom, walkBetween, setWalkTarget, stopWalk, modeOf,
 } from '../sim/index.js';
 import { checkFromHost, hello, cmdMsg, ping, bye } from './protocol.js';
 import { cleanChatText, CHAT_KEEP } from './chat.js';
@@ -263,6 +265,12 @@ export class ClientSession extends Emitter {
   setSeat(i, kind) { return this._req({ t: 'seat', i, kind }); }
   /** The owner only: removes the person on seat i. */
   kick(i) { return this._req({ t: 'kick', i }); }
+  /** Seat i's team (0 or 1): the owner any seat; a guest only his own, while not ready. */
+  setTeam(i, v) { return this._req({ t: 'team', i, v }); }
+  /** The owner only: how strong seat i's computer player is ('easy' | 'normal' | 'hard'). */
+  setLevel(i, v) { return this._req({ t: 'level', i, v }); }
+  /** The owner only: balances the teams. */
+  evenTeams() { return this._req({ t: 'even' }); }
   /** The owner only: starts the match (when allowed). */
   start() { return this._req({ t: 'start' }); }
   /** The owner only: ends the match, everyone back to the lobby. */
@@ -483,11 +491,12 @@ export class ClientSession extends Emitter {
   _updateMatch(H) {
     const b = this._base, v = this.view;
     v.tick = b.tick; v.t = H; v.phase = b.phase; v.phaseEndTick = b.phaseEndTick; v.round = b.round;
-    v.playStartTick = b.playStartTick; v.endReason = b.endReason; v.ready = true;
+    v.playStartTick = b.playStartTick; v.endReason = b.endReason; v.ready = true; v.sudden = b.sudden;
     v.winners.length = 0; for (const s of b.winners) v.winners.push(s);
     v.matchWinners.length = 0; for (const s of b.matchWinners) v.matchWinners.push(s);
     v.phaseLeft = b.phaseEndTick >= 0 ? Math.max(0, b.phaseEndTick * C.DT - H) : 0;
-    v.roundLeft = b.phase === 'play' ? v.phaseLeft : b.phase === 'countdown' ? this.rules.roundTime : 0;
+    const period = modeOf(this.rules).rounds ? this.rules.roundTime : this.rules.matchTime;
+    v.roundLeft = b.phase === 'play' ? v.phaseLeft : b.phase === 'countdown' ? period : 0;
   }
 
   /** Players: the others interpolated in the past, yourself predicted, corrections fading. */
@@ -497,7 +506,7 @@ export class ClientSession extends Emitter {
     while (v.players.length < b.players.length) {
       v.players.push({ seat: v.players.length, kind: 'human', u: [0, 0, 1], facing: [1, 0, 0], target: null, moveDir: null,
         aiming: false, aimPower: 0, lives: 0, carried: 0, wins: 0, hits: 0, place: 0, invuln: 0, alive: true,
-        _target: [0, 0, 1], _moveDir: [1, 0, 0], _raw: [0, 0, 1] });
+        team: -1, score: 0, respawnT: 0, _target: [0, 0, 1], _moveDir: [1, 0, 0], _raw: [0, 0, 1] });
     }
     while (this._pErr.length < b.players.length) this._pErr.push([0, 0, 0]);
     v.players.length = b.players.length;
@@ -507,6 +516,8 @@ export class ClientSession extends Emitter {
       pl.kind = src.kind; pl.lives = src.lives; pl.carried = src.carried; pl.wins = src.wins; pl.hits = src.hits;
       pl.place = src.place; pl.alive = src.alive; pl.aiming = src.aiming; pl.aimPower = src.aimPower;
       pl.invuln = Math.max(0, src.invuln - Math.max(0, H - b.t));
+      pl.team = src.team; pl.score = src.score;
+      pl.respawnT = src.respawnT > 0 ? Math.max(0, src.respawnT - Math.max(0, H - b.t)) : 0;
       const local = i === this.seat && src.alive;
       if (local) this._predictLocal(pl, src, H);
       else this._interpolate(pl, i, H - NET.INTERP);
@@ -539,13 +550,13 @@ export class ClientSession extends Emitter {
     let j = list.length - 1;
     while (j > 0 && list[j].t > t) j--;
     const s0 = list[j], s1 = list[j + 1];
-    const e0 = s0.s[9][seat];
+    const e0 = s0.s[S_FIELDS.PLAYERS][seat];
     const raw = pl._raw;
     if (!e0) { copy3(raw, pl.u); return; }
     const U = P_FIELDS.U, F = P_FIELDS.F;
-    pl._extrap = !(s1 && s1.s[9][seat] && t >= s0.t);
+    pl._extrap = !(s1 && s1.s[S_FIELDS.PLAYERS][seat] && t >= s0.t);
     if (!pl._extrap) {
-      const e1 = s1.s[9][seat];
+      const e1 = s1.s[S_FIELDS.PLAYERS][seat];
       const a = Math.max(0, Math.min(1, (t - s0.t) / (s1.t - s0.t)));
       for (let k = 0; k < 3; k++) {
         raw[k] = e0[U + k] + (e1[U + k] - e0[U + k]) * a;
@@ -596,7 +607,7 @@ export class ClientSession extends Emitter {
     const W = worldOfRules(this.rules);
     const wk = this._walker || (this._walker = makeWalker());
     const prev = this._snaps.length > 1 ? this._snaps[this._snaps.length - 2] : null;
-    const pe = prev && prev.s[9][this.seat];
+    const pe = prev && prev.s[S_FIELDS.PLAYERS][this.seat];
     if (pe) { tmpB[0] = pe[P_FIELDS.U]; tmpB[1] = pe[P_FIELDS.U + 1]; tmpB[2] = pe[P_FIELDS.U + 2]; }
     walkerFrom(W, wk, src.u, src.target, src.aiming, pe ? tmpB : null, pe ? b.t - prev.t : 0);
     copy3(wk.facing, src.facing);
@@ -623,8 +634,9 @@ export class ClientSession extends Emitter {
     copy3(pl.facing, wk.facing);
     if (pl.moveDir) copy3(pl.facing, pl.moveDir);
     else if (this._aimDir) copy3(pl.facing, this._aimDir);
-    // Rocks you have thrown that the host has not seen yet are not in your hand any more.
-    let throwing = 0;
+    // Rocks you have thrown that the host has not seen yet are not in your hand any more, and
+    // neither is one it has seen but holds back for the throw cooldown (the snapshot says so).
+    let throwing = src.queued ? 1 : 0;
     for (const c of this._pending) if (c.type === 'throw') throwing++;
     pl.carried = Math.max(0, src.carried - throwing);
   }
@@ -681,10 +693,14 @@ export class ClientSession extends Emitter {
       copy3(rk.v, src.v);
     }
     // Provisional rocks the host has answered without a matching rock in the air (refused, or
-    // already down) go, and so do any it never answers.
+    // already down) go, and so do any it never answers. The newest one stays while the host holds
+    // that throw back for the cooldown (it is thrown a moment later).
+    const mine = this.seat >= 0 ? this._base.players[this.seat] : null;
+    let held = -1;
+    if (mine && mine.queued) for (const q of this._prov) if (q.seq <= this._baseAck && q.seq > held) held = q.seq;
     for (let i = this._prov.length - 1; i >= 0; i--) {
       const q = this._prov[i];
-      if (q.seq <= this._baseAck || H - q.born > NET.PROV_TIMEOUT + this.rtt / 1000) this._prov.splice(i, 1);
+      if ((q.seq <= this._baseAck && q.seq !== held) || H - q.born > NET.PROV_TIMEOUT + this.rtt / 1000) this._prov.splice(i, 1);
     }
     for (let s = 0; s < NET.PROV_SLOTS; s++) v.rocks[n + s].mode = 'none';
     for (const q of this._prov) {

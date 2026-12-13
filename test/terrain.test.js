@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   C, registerWorld, getWorld, height, zoneAt, blockedAt, lineClear, freePoint, findPath, icosphere, ZONE, slide, norm,
-  createMatch, step, makeWalker, walkerFrom, walkBetween, snapshot, P_FIELDS, ticksFor, surfaceDist,
+  createMatch, step, makeWalker, walkerFrom, walkBetween, snapshot, P_FIELDS, S_FIELDS, ticksFor, surfaceDist,
 } from '../src/sim/index.js';
 
 const Z = [0, 0, 1];
@@ -150,9 +150,9 @@ test("a client's prediction of its own walk matches the host (round a boulder, a
     for (let i = 0; i < 90 || st.tick % C.REPLAN_EVERY !== 0; i++) step(st, null);
     // The client knows two snapshots 8 steps apart (the host sends them on every 8th step), then
     // replays 60 steps.
-    const before = snapshot(st)[9][0];
+    const before = snapshot(st)[S_FIELDS.PLAYERS][0];
     for (let i = 0; i < 8; i++) step(st, null);
-    const snap = snapshot(st)[9][0];
+    const snap = snapshot(st)[S_FIELDS.PLAYERS][0];
     const U = P_FIELDS.U, T = P_FIELDS.T;
     const wk = makeWalker();
     walkerFrom(W, wk, snap.slice(U, U + 3), pl.target ? snap.slice(T, T + 3) : null, false, before.slice(U, U + 3), 8 * C.DT);

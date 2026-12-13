@@ -47,10 +47,18 @@ export const C = Object.freeze({
   PREDICT_TIME: 12,         // predicted-path length (s)
   MOON_MU_SHARE: 0.04,      // a moon pulls with this share of its planet's gravitational parameter
   MIN_SEATS: 2,
-  MAX_SEATS: 4,             // seats the network and the screen offer today
-  SIM_MAX_SEATS: 8,         // seats the simulation itself accepts
+  MAX_SEATS: 8,             // seats a room, its messages and the screen offer
+  SIM_MAX_SEATS: 8,         // seats the simulation itself accepts (the same)
   BOT_PLANS_PER_TICK: 1,    // bot throw searches (the costly part of a bot) allowed per step
+  RESPAWN_DELAY: 3,         // Respawn mode: s a hit player is gone before he comes back...
+  RESPAWN_INVULN: 2,        // ...and s he cannot be hit after coming back
+  RESPAWN_FAR: 5,           // ...at a spot at least this far (units) from every other player, when there is one
+  RESPAWN_ROCK_CLEAR: 4,    // ...and preferably this far from where any flying rock is over the ground
 });
+
+/** Teams: -1 for free-for-all, else 0 (team A, the ring) or 1 (team B, the diamond). */
+export const TEAM_NONE = -1;
+export const TEAM_COUNT = 2;
 
 /**
  * The rules of a match. A host may change any of these (within RULE_LIMITS) when it creates a
@@ -67,6 +75,10 @@ export const DEFAULT_RULES = Object.freeze({
   startCarried: 1,   // rocks each player holds at the start of a round
   world: 'standard', // the world played on
   worldSeed: 1,      // varies the world's details
+  mode: 'lms',       // the game mode (src/sim/modes.js): 'lms' Last One Standing, 'respawn'
+  teams: false,      // two teams (each seat's team comes with the seats) or free-for-all
+  matchTime: 300,    // Respawn: s in the match's one period
+  scoreTarget: 15,   // Respawn: the score that wins at once; 0 for none
 });
 
 /** Allowed range of each numeric rule, [lowest, highest]. Out-of-range values are clamped. */
@@ -79,6 +91,8 @@ export const RULE_LIMITS = Object.freeze({
   rocksPerSeat: [1, 12],
   startCarried: [0, 2],
   worldSeed: [0, 4294967295],
+  matchTime: [1, 1e9],
+  scoreTarget: [0, 999],
 });
 
 // The standard world's numbers (radius 10, gravity 6), for code that has no world at hand. Real

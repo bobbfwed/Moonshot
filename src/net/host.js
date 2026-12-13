@@ -7,9 +7,11 @@
 // The host has no seat of its own: the person at the host's screen plays through a
 // ClientSession joined over a memory link, exactly like everyone else. That connection is the
 // room's owner (accept(conn, { owner: true })): it sits on seat 1 (index 0), is always ready, and
-// only it may change the settings, seat or remove players, start, and end a match.
+// only it may change the settings (world, mode, teams, seats, ...), seat or remove players, set a
+// computer player's level, even out the teams, start, and end a match. A guest may switch his own
+// team while he is not ready.
 //
-//   const host = new HostSession({ clock, seats: 4, seed, rules, botsFill: true, lobbyAfterMs })
+//   const host = new HostSession({ clock, seats: 4, seed, rules, botsFill: true, lobbyAfterMs, level })
 //   host.accept(conn, { owner })   a player's connection (the player sends 'hello' next)
 //   host.start()                   the match begins now (the 'start' message checks canStart first)
 //   host.update()                  run any steps that are due (call often: every frame)
@@ -25,7 +27,8 @@
 // back to it. Mid-match, a person who leaves is replaced by a computer player at once, which keeps
 // his lives and round wins; if he comes back with the same token (a random id his browser keeps)
 // he takes the seat back at once. Someone who joins mid-match watches until the next round's
-// countdown, then takes over a computer player's seat (one not kept for someone who dropped out);
+// countdown (in Respawn, which has no rounds: at once), then takes over a computer player's seat
+// (one not kept for someone who dropped out), with its lives, wins and score;
 // a hello with spectate: true only ever watches. A removed ('kicked') player's token is refused
 // for the rest of the room's life.
 //
@@ -34,9 +37,9 @@
 // drops the missed time instead of racing through it, and counts the dropped ms in `dropped`,
 // which every snapshot and pong carries so players can keep their clocks right. Nothing here reads
 // the wall clock or sets a timer: lobby timeouts are checked in update() against `clock`.
-import { C, createMatch, step, setSeatKind, snapshot, makeRules } from '../sim/index.js';
+import { C, createMatch, step, setSeatKind, snapshot, makeRules, modeOf, WORLD_INFO, isWorldId, DEFAULT_LEVEL, isLevel } from '../sim/index.js';
 import {
-  PROTOCOL, PALETTE_SIZE, checkFromClient, welcome, refuse, lobbyMsg, startMsg, snapMsg, evMsg, pong, bye, chatMsg, nope,
+  PROTOCOL, PALETTE_SIZE, RANDOM_WORLD, checkFromClient, welcome, refuse, lobbyMsg, startMsg, snapMsg, evMsg, pong, bye, chatMsg, nope,
   awayMsg,
 } from './protocol.js';
 import { cleanName, cleanChatText, defaultName, ChatRateLimit, CHAT_KEEP } from './chat.js';
@@ -63,31 +66,46 @@ export const LOBBY = Object.freeze({
   STALE_MS: 3000,
 });
 
-/** A seat with nobody on it. */
-const openSeat = () => ({ kind: 'open', peer: null, name: '', color: -1, ready: false, token: '', auto: false, owner: false, dropAt: -1 });
+/** A seat with nobody on it. A seat keeps its team and its computer player's level whoever sits there. */
+const openSeat = (team = 0, level = DEFAULT_LEVEL) => ({ kind: 'open', peer: null, name: '', color: -1, ready: false, token: '', auto: false, owner: false, dropAt: -1, team, level });
+
+/**
+ * The world a "random" choice becomes when a match starts: one of the presets that suits this
+ * many players (any preset if none does), picked from the room's seed so the host alone decides.
+ */
+export function pickRandomWorld(seed, players) {
+  const fit = WORLD_INFO.filter((w) => players >= w.players[0] && players <= w.players[1]);
+  const list = fit.length ? fit : WORLD_INFO;
+  const h = Math.imul((seed >>> 0) ^ 0x9E3779B9, 2654435761) >>> 0;
+  return list[h % list.length].id;
+}
 
 export class HostSession extends Emitter {
   /**
    * @param {Object} o
    * @param {() => number} o.clock   the current time in ms (the game's clock, or a test's)
-   * @param {number} [o.seats=4]     2 to 4
+   * @param {number} [o.seats=4]     2 to 8
    * @param {number} [o.seed=1]
    * @param {Object} [o.rules]       overrides of DEFAULT_RULES (src/sim/constants.js)
    * @param {boolean} [o.botsFill=true] computer players take the seats nobody has at the start
    * @param {number} [o.lobbyAfterMs=0] after a match ends, everyone goes back to the lobby this
    *   long later (0: never by itself; solo play offers "again" instead)
+   * @param {string} [o.level]       every seat's computer player level to start with (default normal)
    */
-  constructor({ clock, seats = 4, seed = 1, rules = null, botsFill = true, lobbyAfterMs = 0 }) {
+  constructor({ clock, seats = 4, seed = 1, rules = null, botsFill = true, lobbyAfterMs = 0, level = DEFAULT_LEVEL }) {
     super();
     this.clock = clock;
     this.seed = seed >>> 0;
     this.rules = makeRules(rules);
+    /** The world chosen in the lobby: a world id, or RANDOM_WORLD (picked at the start). */
+    this.worldChoice = rules && rules.world === RANDOM_WORLD ? RANDOM_WORLD : this.rules.world;
+    this._level = isLevel(level) ? level : DEFAULT_LEVEL;
     this.botsFill = !!botsFill;
     this.lobbyAfterMs = Math.max(0, lobbyAfterMs || 0);
     /** Seats wanted in the lobby (a match without computer fill may have fewer). */
     this.seatCount = Math.max(C.MIN_SEATS, Math.min(C.MAX_SEATS, seats | 0));
     /** Seats: { kind: 'open' | 'human' | 'bot', peer, name, color, ready, token, auto, owner, dropAt } */
-    this.seats = Array.from({ length: this.seatCount }, openSeat);
+    this.seats = Array.from({ length: this.seatCount }, (_, i) => openSeat(i % 2, this._level));
     /** @type {Map<Object, Object>} connection -> peer (see accept) */
     this.peers = new Map();
     this.state = null;
@@ -132,17 +150,30 @@ export class HostSession extends Emitter {
 
   /** One seat as players see it (see protocol.js). */
   _seatView(s, i) {
-    if (s.kind === 'open') return { kind: 'open', name: '' };
-    if (s.kind === 'bot') return { kind: 'bot', name: s.token ? s.name || defaultName(i) : '', color: s.color, hold: !!s.token };
-    return { kind: 'human', name: s.name || defaultName(i), color: s.color, ready: s.owner || s.ready, conn: !!s.peer, host: s.owner };
+    const team = s.team === 1 ? 1 : 0, level = s.level;
+    if (s.kind === 'open') return { kind: 'open', name: '', team, level };
+    if (s.kind === 'bot') return { kind: 'bot', name: s.token ? s.name || defaultName(i) : '', color: s.color, hold: !!s.token, team, level };
+    return { kind: 'human', name: s.name || defaultName(i), color: s.color, ready: s.owner || s.ready, conn: !!s.peer, host: s.owner, team, level };
   }
 
-  /** Why the match cannot start now ('' when it can): 'started', 'players' or 'ready'. */
+  /** Seat i becomes a new record (fields), keeping the seat's team and level. */
+  _reseat(i, fields) {
+    const old = this.seats[i];
+    this.seats[i] = { ...openSeat(old ? old.team : i % 2, old ? old.level : this._level), ...fields };
+    return this.seats[i];
+  }
+
+  /** The seats that will play if the match starts now (people and computer players; open ones with fill on). */
+  _playing() {
+    return this.seats.filter((s) => s.kind !== 'open' || this.botsFill);
+  }
+
+  /** Why the match cannot start now ('' when it can): 'started', 'players', 'teams' or 'ready'. */
   startWhy() {
     if (this.started) return 'started';
-    let filled = 0;
-    for (const s of this.seats) if (s.kind !== 'open' || this.botsFill) filled++;
-    if (filled < C.MIN_SEATS) return 'players';
+    const playing = this._playing();
+    if (playing.length < C.MIN_SEATS) return 'players';
+    if (this.rules.teams && (!playing.some((s) => s.team === 0) || !playing.some((s) => s.team === 1))) return 'teams';
     for (const s of this.seats) if (s.kind === 'human' && s.peer && !s.owner && !s.ready) return 'ready';
     return '';
   }
@@ -154,7 +185,11 @@ export class HostSession extends Emitter {
     for (const p of this.peers.values()) if (p.helloed && p.seat < 0) watchers++;
     return {
       seats: this.seats.map((s, i) => this._seatView(s, i)),
-      cfg: { seats: this.seatCount, roundWins: this.rules.roundWins, roundTime: this.rules.roundTime, botsFill: this.botsFill },
+      cfg: {
+        seats: this.seatCount, roundWins: this.rules.roundWins, roundTime: this.rules.roundTime, botsFill: this.botsFill,
+        world: this.worldChoice, worldSeed: this.rules.worldSeed, mode: this.rules.mode, teams: this.rules.teams,
+        matchTime: this.rules.matchTime, scoreTarget: this.rules.scoreTarget,
+      },
       botsFill: this.botsFill,
       started: this.started,
       can: !why,
@@ -223,7 +258,7 @@ export class HostSession extends Emitter {
 
   /** The lobby requests and chat. Host-only ones from anyone but the owner change nothing. */
   _request(peer, m) {
-    const ownerOnly = m.t === 'cfg' || m.t === 'seat' || m.t === 'kick' || m.t === 'start' || m.t === 'toLobby';
+    const ownerOnly = m.t === 'cfg' || m.t === 'seat' || m.t === 'kick' || m.t === 'start' || m.t === 'toLobby' || m.t === 'level' || m.t === 'even';
     if (ownerOnly && !peer.owner) { this.stats.refused++; peer.conn.send(nope('owner')); return; }
     switch (m.t) {
       case 'chat': this._chat(peer, m.text); break;
@@ -231,6 +266,9 @@ export class HostSession extends Emitter {
       case 'color': this._color(peer, m.c); break;
       case 'cfg': if (!this._cfg(m)) peer.conn.send(nope('cfg')); break;
       case 'seat': if (!this.setSeat(m.i, m.kind)) peer.conn.send(nope('seat')); break;
+      case 'team': if (!this.setTeam(peer, m.i, m.v)) peer.conn.send(nope('team')); break;
+      case 'level': if (!this.setLevel(m.i, m.v)) peer.conn.send(nope('level')); break;
+      case 'even': if (!this.evenTeams()) peer.conn.send(nope('even')); break;
       case 'kick': if (!this.kick(m.i)) peer.conn.send(nope('kick')); break;
       case 'start':
         if (this.startWhy() || !this.start()) peer.conn.send(nope('start'));
@@ -269,6 +307,11 @@ export class HostSession extends Emitter {
       let seat = peer.owner && this.seats[0] && this.seats[0].kind === 'open' ? 0 : this.seats.findIndex((s) => s.kind === 'open');
       if (seat < 0) { this._turnAway(peer, 'full'); return; }
       this._seatPeer(peer, seat);
+    } else if (!m.spectate && this.started && !modeOf(this.rules).rounds) {
+      // Respawn has no rounds to wait for: a computer player's seat (not one kept for someone who
+      // dropped out) is taken over at once, with its score.
+      const seat = this.seats.findIndex((s) => s.kind === 'bot' && !s.token);
+      if (seat >= 0) this._seatPeer(peer, seat);
     }
     peer.helloed = true;
     peer.conn.send(welcome({ you: peer.seat, lobby: this.lobby(), rules: this.rules, started: this.started, chat: this.chat, away: this.away, owner: peer.owner }));
@@ -282,7 +325,7 @@ export class HostSession extends Emitter {
     const s = this.seats[i];
     if (this.started && this.state && s.kind === 'bot') setSeatKind(this.state, i, 'human');
     const color = s.kind === 'open' ? this._freeColor(i) : s.color;
-    this.seats[i] = { ...openSeat(), kind: 'human', peer, name: peer.name || s.name, color, token: peer.token, owner: peer.owner };
+    this._reseat(i, { kind: 'human', peer, name: peer.name || s.name, color, token: peer.token, owner: peer.owner });
     peer.seat = i;
     peer.ack = peer.lastSeq;
   }
@@ -338,14 +381,14 @@ export class HostSession extends Emitter {
     if (s && s.peer === peer) {
       if (this.started) {
         setSeatKind(this.state, seat, 'bot');
-        this.seats[seat] = { ...openSeat(), kind: 'bot', name: s.name, color: s.color, token: why === 'kicked' ? '' : s.token };
+        this._reseat(seat, { kind: 'bot', name: s.name, color: s.color, token: why === 'kicked' ? '' : s.token });
         if (why !== 'kicked') this._system(`${name} ${why === 'left' ? 'left' : 'lost connection'} · computer plays`);
       } else if (why === 'lost' && s.token) {
         s.peer = null;
         s.dropAt = this.clock();
         this._system(`${name} lost connection`);
       } else {
-        this.seats[seat] = openSeat();
+        this._reseat(seat, {});
         if (why !== 'kicked') this._system(`${name} left`);
       }
     } else if (why !== 'kicked') this._system(`${name} left`);
@@ -380,15 +423,71 @@ export class HostSession extends Emitter {
     this._lobbyChanged();
   }
 
-  /** Settings (owner only, lobby only). False if refused; nothing changes then. */
+  /**
+   * Settings (owner only, lobby only; each already checked against the lobby's choices by the
+   * protocol). False if refused; nothing changes then. A world id is checked again here.
+   */
   _cfg(m) {
     if (this.started) return false;
+    if (m.world !== undefined && m.world !== RANDOM_WORLD && !isWorldId(m.world)) return false;
     if (m.seats !== undefined && !this._resize(Math.max(C.MIN_SEATS, Math.min(C.MAX_SEATS, m.seats)))) return false;
-    if (m.roundWins !== undefined || m.roundTime !== undefined) {
-      this.rules = makeRules({ ...this.rules, ...(m.roundWins !== undefined ? { roundWins: m.roundWins } : {}), ...(m.roundTime !== undefined ? { roundTime: m.roundTime } : {}) });
+    const over = {};
+    for (const k of ['roundWins', 'roundTime', 'matchTime', 'scoreTarget', 'mode', 'teams', 'worldSeed']) if (m[k] !== undefined) over[k] = m[k];
+    if (m.world !== undefined) {
+      this.worldChoice = m.world;
+      if (m.world !== RANDOM_WORLD) over.world = m.world;
     }
+    this.rules = makeRules({ ...this.rules, ...over });
     if (m.botsFill !== undefined) this.botsFill = m.botsFill;
     this._lobbyChanged();
+    return true;
+  }
+
+  /**
+   * A seat's team (team play, lobby only): the owner moves any seat; a guest only his own, and not
+   * while he is marked ready. False if refused.
+   */
+  setTeam(peer, i, team) {
+    const s = this.seats[i];
+    if (this.started || !s || !this.rules.teams || (team !== 0 && team !== 1)) return false;
+    if (!peer.owner && (peer.seat !== i || s.peer !== peer || s.ready)) return false;
+    if (s.team !== team) { s.team = team; this._lobbyChanged(); }
+    return true;
+  }
+
+  /** How strong a seat's computer player is (a computer player's seat, or an open one it would fill). Lobby only. */
+  setLevel(i, level) {
+    const s = this.seats[i];
+    if (this.started || !s || s.kind === 'human' || !isLevel(level)) return false;
+    if (s.level !== level) { s.level = level; this._lobbyChanged(); }
+    return true;
+  }
+
+  /**
+   * Balances the teams (team play, lobby only): seats that will play move from the larger team to
+   * the smaller until they differ by at most one, computer players first, then open seats, then
+   * people (the owner last). False if teams are off or a match is on.
+   */
+  evenTeams() {
+    if (this.started || !this.rules.teams) return false;
+    const rank = (s) => (s.kind === 'bot' && !s.token ? 0 : s.kind === 'open' ? 1 : s.owner ? 3 : 2);
+    let moved = false;
+    for (let guard = 0; guard < C.MAX_SEATS; guard++) {
+      const playing = this._playing();
+      const a = playing.filter((s) => s.team === 0).length, b = playing.length - a;
+      if (Math.abs(a - b) <= 1) break;
+      const from = a > b ? 0 : 1;
+      let pick = null;
+      for (let k = this.seats.length - 1; k >= 0; k--) {
+        const s = this.seats[k];
+        if (!playing.includes(s) || s.team !== from) continue;
+        if (!pick || rank(s) < rank(pick)) pick = s;
+      }
+      if (!pick) break;
+      pick.team = 1 - from;
+      moved = true;
+    }
+    if (moved) this._lobbyChanged();
     return true;
   }
 
@@ -398,7 +497,7 @@ export class HostSession extends Emitter {
    */
   _resize(n) {
     const seats = this.seats.slice();
-    while (seats.length < n) seats.push(openSeat());
+    while (seats.length < n) seats.push(openSeat(seats.length % 2, this._level));
     while (seats.length > n) {
       let i = -1;
       for (let k = seats.length - 1; k >= 0 && i < 0; k--) if (seats[k].kind === 'open') i = k;
@@ -422,7 +521,7 @@ export class HostSession extends Emitter {
   setSeat(i, kind) {
     const s = this.seats[i];
     if (this.started || !s || s.kind === 'human' || s.kind === kind) return false;
-    this.seats[i] = kind === 'bot' ? { ...openSeat(), kind: 'bot', color: this._freeColor(i) } : openSeat();
+    this._reseat(i, kind === 'bot' ? { kind: 'bot', color: this._freeColor(i) } : {});
     this._lobbyChanged();
     return true;
   }
@@ -443,7 +542,7 @@ export class HostSession extends Emitter {
       this._onClose(peer, 'kicked');
     } else {
       // Dropped out of the lobby, his seat kept: it opens.
-      this.seats[i] = openSeat();
+      this._reseat(i, {});
       this._lobbyChanged();
     }
     return true;
@@ -508,10 +607,12 @@ export class HostSession extends Emitter {
     } else {
       for (let i = 0; i < this.seats.length; i++) {
         const s = this.seats[i];
-        if (s.kind === 'open') this.seats[i] = { ...openSeat(), kind: 'bot', auto: true, color: this._freeColor(i) };
+        if (s.kind === 'open') this._reseat(i, { kind: 'bot', auto: true, color: this._freeColor(i) });
       }
     }
     if (this.seats.length > C.MAX_SEATS) return false;
+    // A random world is picked now, by the host alone; everyone is told in the 'start' message.
+    if (this.worldChoice === RANDOM_WORLD) this.rules = makeRules({ ...this.rules, world: pickRandomWorld(this.seed, this.seats.length) });
     this.started = true;
     this._newMatch(this.seed);
     return true;
@@ -541,10 +642,10 @@ export class HostSession extends Emitter {
     this.seed = (this.seed + 1) >>> 0;
     for (let i = 0; i < this.seats.length; i++) {
       const s = this.seats[i];
-      if (s.kind === 'bot' && (s.auto || s.token)) this.seats[i] = openSeat();
+      if (s.kind === 'bot' && (s.auto || s.token)) this._reseat(i, {});
       else if (s.kind === 'human') s.ready = false;
     }
-    while (this.seats.length < this.seatCount) this.seats.push(openSeat());
+    while (this.seats.length < this.seatCount) this.seats.push(openSeat(this.seats.length % 2, this._level));
     this._reindex();
     for (const p of this.peers.values()) {
       if (!p.helloed || p.seat >= 0 || p.spectate) continue;
@@ -558,7 +659,7 @@ export class HostSession extends Emitter {
 
   /** Creates the match, resets the clock to its tick 0 and tells everyone. */
   _newMatch(seed) {
-    this.state = createMatch({ seed, seats: this.seats.map((s) => ({ kind: s.kind === 'human' ? 'human' : 'bot' })), rules: this.rules });
+    this.state = createMatch({ seed, seats: this.seats.map((s) => ({ kind: s.kind === 'human' ? 'human' : 'bot', team: s.team, level: s.level })), rules: this.rules });
     this._zero = this.clock();
     this.dropped = 0;
     this._matchEndAt = -1;
@@ -595,7 +696,7 @@ export class HostSession extends Emitter {
     for (let i = 0; i < this.seats.length; i++) {
       const s = this.seats[i];
       if (s.kind === 'human' && !s.peer && s.dropAt >= 0 && now - s.dropAt >= LOBBY.GRACE_MS) {
-        this.seats[i] = openSeat();
+        this._reseat(i, {});
         changed = true;
       }
     }

@@ -5,14 +5,16 @@
 //
 // A snapshot is a plain array of numbers (rounded) so it stays small as JSON:
 //   [SNAP_VERSION, tick, phase, phaseEndTick, round, playStartTick, winnersMask, reason,
-//    matchWinnersMask, players, rocks]
-//   phase: 0 countdown, 1 play, 2 roundEnd, 3 matchEnd. reason: 0 none, 1 last, 2 time.
-//   winnersMask / matchWinnersMask: bit s set for seat s.
+//    matchWinnersMask, matchFlags, players, rocks]
+//   phase: 0 countdown, 1 play, 2 roundEnd, 3 matchEnd.
+//   reason: 0 none, 1 last, 2 time, 3 target (Respawn's score target), 4 sudden (sudden death).
+//   winnersMask / matchWinnersMask: bit s set for seat s. matchFlags: 1 sudden death.
 //   players[i] = [flags, lives, carried, wins, hits, place, invuln, ux, uy, uz, fx, fy, fz,
-//                 (tx, ty, tz if flags & TARGET), (aimPower if flags & POWER)]
-//     flags: 1 alive, 2 aiming, 4 bot seat, 8 has a walk target, 16 aim power follows.
-//     u (feet), f (facing) and t (walk target) are unit vectors to 4 decimals; invuln and
-//     aimPower to 2 decimals.
+//                 score, respawnT, (tx, ty, tz if flags & TARGET), (aimPower if flags & POWER)]
+//     flags: 1 alive, 2 aiming, 4 bot seat, 8 has a walk target, 16 aim power follows,
+//            32 on a team (64: team B, else team A), 128 a throw is waiting for the cooldown.
+//     u (feet), f (facing) and t (walk target) are unit vectors to 4 decimals; invuln, respawnT
+//     (Respawn: s until a hit player is back) and aimPower to 2 decimals; score a whole number.
 //   rocks[k] (k is the rock's id):
 //     [0, x, y, z]                           on the ground
 //     [1, holder]                            held (drawn at the holder's hand)
@@ -25,14 +27,18 @@ import { rockStep, rockContact, groundBelow, handRadius, CONTACT } from './physi
 import { worldOf } from './worlds.js';
 import { tangentInto } from './vec.js';
 
-export const SNAP_VERSION = 1;
+export const SNAP_VERSION = 2;
 /** Rocks carry their thrower's command number modulo this (it keeps snapshots small). */
 export const SEQ_MOD = 65536;
 export const PHASE_CODES = Object.freeze(['countdown', 'play', 'roundEnd', 'matchEnd']);
-export const REASON_CODES = Object.freeze(['', 'last', 'time']);
-export const PF = Object.freeze({ ALIVE: 1, AIMING: 2, BOT: 4, TARGET: 8, POWER: 16 });
+export const REASON_CODES = Object.freeze(['', 'last', 'time', 'target', 'sudden']);
+export const PF = Object.freeze({ ALIVE: 1, AIMING: 2, BOT: 4, TARGET: 8, POWER: 16, TEAM: 32, TEAM_B: 64, QUEUED: 128 });
 /** Where things are in a player's entry. */
-export const P_FIELDS = Object.freeze({ FLAGS: 0, LIVES: 1, CARRIED: 2, WINS: 3, HITS: 4, PLACE: 5, INVULN: 6, U: 7, F: 10, T: 13 });
+export const P_FIELDS = Object.freeze({ FLAGS: 0, LIVES: 1, CARRIED: 2, WINS: 3, HITS: 4, PLACE: 5, INVULN: 6, U: 7, F: 10, SCORE: 13, RESPAWN: 14, T: 15 });
+/** Where the player and rock lists are in a snapshot. */
+export const S_FIELDS = Object.freeze({ FLAGS: 9, PLAYERS: 10, ROCKS: 11, LENGTH: 12 });
+/** Matchwide flags (the header's matchFlags). */
+export const MF = Object.freeze({ SUDDEN: 1 });
 /** Rock entry kinds. */
 export const RK = Object.freeze({ GROUND: 0, HELD: 1, FLYING: 2, INCOMING: 3, METEOR: 4 });
 
@@ -59,8 +65,11 @@ export function snapshot(state) {
     if (pl.target) flags |= PF.TARGET;
     const power = pl.aiming && pl.kind === 'bot' && pl.aimPower > 0;
     if (power) flags |= PF.POWER;
+    if (pl.team >= 0) flags |= pl.team === 1 ? PF.TEAM | PF.TEAM_B : PF.TEAM;
+    if (pl.pendingThrow) flags |= PF.QUEUED;
     const e = [flags, pl.lives, pl.carried, pl.wins, pl.hits, pl.place, r2(pl.invuln),
-      r4(pl.u[0]), r4(pl.u[1]), r4(pl.u[2]), r4(pl.facing[0]), r4(pl.facing[1]), r4(pl.facing[2])];
+      r4(pl.u[0]), r4(pl.u[1]), r4(pl.u[2]), r4(pl.facing[0]), r4(pl.facing[1]), r4(pl.facing[2]),
+      pl.score || 0, r2(pl.respawnT || 0)];
     if (pl.target) e.push(r4(pl.target[0]), r4(pl.target[1]), r4(pl.target[2]));
     if (power) e.push(r2(pl.aimPower));
     return e;
@@ -79,7 +88,7 @@ export function snapshot(state) {
   });
   return [SNAP_VERSION, state.tick, PHASE_CODES.indexOf(state.phase), state.phaseEndTick, state.round,
     state.playStartTick, maskOf(state.winners), Math.max(0, REASON_CODES.indexOf(state.endReason)),
-    maskOf(state.matchWinners), players, rocks];
+    maskOf(state.matchWinners), state.sudden ? MF.SUDDEN : 0, players, rocks];
 }
 
 /** A view player (the fields drawing needs, with arrays made once). */
@@ -87,6 +96,7 @@ function newViewPlayer(seat) {
   return {
     seat, kind: 'human', u: [0, 0, 1], facing: [1, 0, 0], target: null, moveDir: null,
     aiming: false, aimPower: 0, lives: 0, carried: 0, wins: 0, hits: 0, place: 0, invuln: 0, alive: true,
+    team: -1, score: 0, respawnT: 0, queued: false,
     _target: [0, 0, 1], _moveDir: [1, 0, 0],
   };
 }
@@ -100,7 +110,7 @@ function newViewRock(id) {
 /** An empty view, ready for applySnapshot(). */
 export function createView() {
   return { tick: 0, t: 0, rockT: 0, phase: 'countdown', phaseEndTick: 0, round: 0, playStartTick: 0, winners: [],
-    endReason: '', matchWinners: [], players: [], rocks: [] };
+    endReason: '', matchWinners: [], sudden: false, players: [], rocks: [] };
 }
 
 /**
@@ -118,7 +128,8 @@ export function applySnapshot(view, snap, W = worldOf(view)) {
   seatsOf(snap[6], view.winners);
   view.endReason = REASON_CODES[snap[7]];
   seatsOf(snap[8], view.matchWinners);
-  const ps = snap[9], rs = snap[10];
+  view.sudden = !!(snap[9] & MF.SUDDEN);
+  const ps = snap[10], rs = snap[11];
   while (view.players.length < ps.length) view.players.push(newViewPlayer(view.players.length));
   view.players.length = ps.length;
   for (let i = 0; i < ps.length; i++) applyPlayer(view, view.players[i], ps[i]);
@@ -137,7 +148,10 @@ function applyPlayer(view, pl, e) {
   pl.lives = e[1]; pl.carried = e[2]; pl.wins = e[3]; pl.hits = e[4]; pl.place = e[5]; pl.invuln = e[6];
   pl.u[0] = e[7]; pl.u[1] = e[8]; pl.u[2] = e[9];
   pl.facing[0] = e[10]; pl.facing[1] = e[11]; pl.facing[2] = e[12];
-  let i = 13;
+  pl.team = f & PF.TEAM ? (f & PF.TEAM_B ? 1 : 0) : -1;
+  pl.queued = !!(f & PF.QUEUED);
+  pl.score = e[13]; pl.respawnT = e[14];
+  let i = 15;
   if (f & PF.TARGET) {
     pl._target[0] = e[i]; pl._target[1] = e[i + 1]; pl._target[2] = e[i + 2];
     pl.target = pl._target;

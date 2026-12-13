@@ -58,14 +58,22 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
 - Online play end to end: `node tools/pair.mjs --local` (two headless Edge pages through
   BroadcastChannel) or `--online` (the real PeerJS broker; add `--relay` to force the relay). It
   starts its own server on a spare localhost port unless given `--base=<url>`, prints PASS or FAIL
-  per step and exits non-zero on a failure. `tools/net-check.html` shows which STUN and relay
-  servers answer from a device.
+  per step and exits non-zero on a failure. `node tools/match.mjs` plays a whole Respawn match on
+  cinder in two teams between two pages and checks they agree (world, mode, teams, scores, the final
+  table). `node tools/uicheck.mjs --out=<folder>` takes screenshots of the lobby, the solo panel and a
+  match at desktop and phone sizes, checks nothing sticks out sideways at narrow widths, and presses
+  every control with trusted input (`--only=lobby,solo,controls,match`). Both start their own server
+  unless given `--base=<url>`. `tools/net-check.html` shows which STUN and relay servers answer from
+  a device.
 - Page options: `?join=CODE` (menu with the code filled in), `?online=host|join&code=ABCDE`,
   `?local=host|join&code=ABCDE` (tabs of one browser), `?name=`, `?auto=1` (checks: a guest
-  readies, a host starts when allowed), `?relay=only`; solo at once with `?solo=1`, `?demo=1`
-  (computer players on every seat), `?players=2|3|4`, `?lag=<ms>` (a simulated slow link);
-  `?seed=N`; `?sound=0` (start muted, this page only). The page exposes `window.__moonshot` for
-  checks (`.audio`: the sound's state and per-effect counters against their rate caps).
+  readies, a host starts when allowed), `?relay=only`; solo at once (skipping the solo panel) with
+  `?solo=1`, `?demo=1` (computer players on every seat), `?players=2` to `8`, `?lag=<ms>` (a
+  simulated slow link); with them `?world=<id>|random` (`&wseed=N`), `?mode=lms|respawn`,
+  `?level=easy|normal|hard`, `?teams=1`; `?seed=N`; `?sound=0` (start muted, this page only). The
+  page exposes `window.__moonshot` for checks (`.audio`: the sound's state and per-effect counters
+  against their rate caps; `.prof`: frame costs in ms, `own` being the game's code without the
+  drawing; `.render.measure(view, seat)`: where a player and the horizon are on screen).
 - Lint/format: none.
 
 ## Git
@@ -83,8 +91,9 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
 ## Versioning
 - The version lives in `src/version.js`: `VERSION` (for example '0.0') and `RELEASE` (a counter
   shown with two digits: 0.0.07). `RELEASE` starts again at 0 when `VERSION` changes. `VERSION`
-  changes only when the owner says so; he has approved 0.1.00 for the first version with working
-  online play, lobby and chat.
+  changes only when the owner says so; he has decided that everything in the build order of
+  `PLAN.md` is the initial work and stays below 0.1.00, and that the version in which all of it is
+  complete is 0.1.00.
 - `RELEASE` goes up by one at most once per push, and only when the game's code changed since the
   last push (anything under `src/` or `vendor/`, `index.html`). Before a commit that changes game
   code, compare with the pushed copy (`git show origin/main:src/version.js`): if `RELEASE` here is

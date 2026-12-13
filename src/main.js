@@ -13,13 +13,16 @@
 //   ?auto=1               for automated checks: a guest readies at once, and a host starts as soon
 //                         as another person has joined and the match is allowed to start
 //   ?relay=only           online connections go through a relay or not at all (a check of the relay)
-//   ?solo=1               solo play at once, as do the next three:
+//   ?solo=1               solo play at once (skipping the solo panel), as do the next three:
 //   ?seed=N               the match's random seed
 //   ?demo=1               computer players on every seat; you watch
-//   ?players=2|3|4        seats in a solo match (default 4)
+//   ?players=2-8          seats in a solo match (default 4)
 //   ?lag=<ms>             a pretend slow link in solo play: one-way delay, 20% jitter, 3% lost
 //   ?sound=0              start muted (this page only; the saved mute is not changed)
-//   ?world=<id>&wseed=N   the world of a solo match (default standard; its seed defaults to ?seed)
+//   ?world=<id>&wseed=N   the world of a solo match (an id, or random; default standard; its seed defaults to ?seed)
+//   ?mode=lms|respawn     the mode of a solo match (default Last One Standing)
+//   ?level=easy|normal|hard   the computer players' strength in a solo match (default normal)
+//   ?teams=1              a solo match in two teams
 // In solo play the game clock stops while paused, and everything (host, link, client) reads it,
 // so a pause freezes the whole pretend network too. A room's clock never stops: it is everyone's.
 // Sound: src/audio/sound.js plays, src/audio/hooks.js decides what (from the client's events and
@@ -28,7 +31,7 @@
 // whether the screen is kept awake during a match (src/ui/wakelock.js).
 // window.__moonshot exposes the sessions for checks (and .audio: the sound's state and counters).
 import './ui/errors.js';
-import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED } from './sim/index.js';
+import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, isModeId, isLevel, isWorldId } from './sim/index.js';
 import { HostSession } from './net/host.js';
 import { ClientSession } from './net/client.js';
 import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport } from './net/transports.js';
@@ -41,6 +44,7 @@ import { createInput } from './ui/input.js';
 import { createRadar } from './ui/radar.js';
 import { createMenu } from './ui/menu.js';
 import { createLobby } from './ui/lobby.js';
+import { createSoloPanel, loadSoloChoice, markPlayed } from './ui/solo.js';
 import { createChat } from './ui/chat.js';
 import { createToasts } from './ui/toasts.js';
 import { createOverlay } from './ui/overlays.js';
@@ -97,10 +101,17 @@ const seedParam = parseInt(params.get('seed'), 10);
 let seed = Number.isFinite(seedParam) ? (seedParam >>> 0) : (DEMO ? 7 : (Date.now() % 1000000));
 const playersParam = parseInt(params.get('players'), 10);
 const SEATS = playersParam >= C.MIN_SEATS && playersParam <= C.MAX_SEATS ? playersParam : 4;
+const worldParam = params.get('world');
+const WORLD_PARAM = worldParam === 'random' || isWorldId(worldParam) ? worldParam : 'standard';
+const MODE_PARAM = isModeId(params.get('mode')) ? params.get('mode') : 'lms';
+const LEVEL_PARAM = isLevel(params.get('level')) ? params.get('level') : 'normal';
+const TEAMS_PARAM = params.get('teams') === '1';
 const lagParam = parseFloat(params.get('lag'));
 const LAG = Number.isFinite(lagParam) && lagParam > 0 ? Math.min(2000, lagParam) : 0;
 const wseedParam = parseInt(params.get('wseed'), 10);
-const soloRules = () => ({ world: params.get('world') || 'standard', worldSeed: Number.isFinite(wseedParam) ? wseedParam >>> 0 : seed });
+/** The solo match to play: from the page options (a check), or the solo panel's choice. */
+let soloSetup = { world: WORLD_PARAM, worldSeed: Number.isFinite(wseedParam) ? wseedParam >>> 0 : null, seats: SEATS, level: LEVEL_PARAM, mode: MODE_PARAM, teams: TEAMS_PARAM };
+const soloRules = () => ({ world: soloSetup.world, worldSeed: soloSetup.worldSeed != null ? soloSetup.worldSeed : seed, mode: soloSetup.mode, teams: soloSetup.teams });
 const SOLO_NOW = DEMO || params.get('solo') === '1' || params.has('lag') || params.has('players');
 const AUTO = params.get('auto') === '1';
 const NAME_PARAM = params.get('name');
@@ -225,6 +236,9 @@ function toggleHelp(force) {
   if (helpOpen) input.cancelAim();
   setPaused(helpOpen);
 }
+
+/** This client has seen a match of its own to the end (the solo panel's strength then starts at normal). */
+let playedMarked = false;
 
 /** Solo: a new match with the next seed, over the same connection. */
 function restart() {
@@ -368,7 +382,7 @@ function showMenu(error = '') {
     code: JOIN_CODE,
     onHost: (name) => { remember(name); hostRoom('online'); },
     onJoin: (name, code) => { remember(name); joinRoom('online', code); },
-    onSolo: (name) => { remember(name); startSolo(); },
+    onSolo: (name) => { remember(name); showSoloPanel(); },
     onSettings: () => openSettings(),
     onInstall: () => { if (installFn) installFn(); },
     canInstall: !!installFn,
@@ -385,6 +399,19 @@ function remember(name) {
 }
 
 // ---- Solo ------------------------------------------------------------------------------------------
+/** The solo panel: world, computer players, strength, mode; Start plays. */
+function showSoloPanel() {
+  createSoloPanel(menuRoot, {
+    choice: loadSoloChoice(),
+    onStart: (c) => {
+      soloSetup = { world: c.world, worldSeed: c.worldSeed, seats: c.bots + 1, level: c.level, mode: c.mode, teams: false };
+      startSolo();
+    },
+    onBack: () => showMenu(),
+  });
+  setScreen('menu');
+}
+
 /** A fresh solo host and client: the match starts as soon as you have a seat (at once in the demo). */
 function startSolo() {
   if (client) client.close();
@@ -393,7 +420,7 @@ function startSolo() {
   setSeatColors(null);
   render.recolorPlayers();
   colorsKey++;
-  host = new HostSession({ clock: sched.now, seats: SEATS, seed, botsFill: true, rules: soloRules() });
+  host = new HostSession({ clock: sched.now, seats: soloSetup.seats, seed, botsFill: true, rules: soloRules(), level: soloSetup.level });
   const [a, b] = link.pair();
   host.accept(a, { owner: true });
   client = new ClientSession(b, { clock: sched.now, spectate: DEMO, name: myName });
@@ -465,6 +492,7 @@ function bindClient(c) {
       if (why === 'chat-fast') { if (chat) chat.showNote('Too fast. Wait a moment.'); }
       else if (why === 'color') toasts.notice('That colour is taken', 'warn');
       else if (why === 'cfg') toasts.notice('Too many players for that', 'warn');
+      else if (why === 'team') toasts.notice('Not now: un-ready first', 'warn');
       else if (why === 'start') toasts.notice('Not everyone is ready', 'warn');
     }),
     c.on('away', ({ on }) => setAway(on)),
@@ -544,6 +572,10 @@ function enterRoom() {
       kick: (i) => client && client.kick(i),
       start: () => client && client.start(),
       settings: () => openSettings(),
+      team: (i, v) => client && client.setTeam(i, v),
+      level: (i, v) => client && client.setLevel(i, v),
+      even: () => client && client.evenTeams(),
+      newSeed: () => client && client.setCfg({ worldSeed: 1 + Math.floor(Math.random() * 99999) }),
     },
   });
   if (!chat) {
@@ -730,7 +762,8 @@ function stopBackgroundTicker() {
 function followSeat() {
   const v = view();
   const mine = me();
-  if (mine && (mine.alive || v.phase !== 'play')) return mySeat();
+  // While you wait to come back (Respawn) the camera stays with you: it swings to where you return.
+  if (mine && (mine.alive || v.phase !== 'play' || mine.respawnT > 0)) return mySeat();
   const pick = v.players[follow];
   if (pick && pick.alive) return follow;
   for (const p of v.players) if (p.alive) { follow = p.seat; return follow; }
@@ -828,9 +861,12 @@ function fillSoundCtx(seat) {
 let lastDraw = -1;
 // Options for the renderer and the HUD, filled in each frame (no new objects per frame).
 const drawOpts = { dt: 0, clock: 0, followSeat: 0, turn: 0, aim: null, mySeat: -1, showMarker: false, frozen: false };
-const hudOpts = { mySeat: -1, followSeat: 0, paused: false, helpOpen: false, demo: DEMO, showRtt: LAG > 0, input: null, aim: null, outcome: 'land', hurt: false,
-  online: false, owner: false, names: null, namesKey: '', colorsKey: 0, seatFree: false };
-const prof = { sim: 0, draw: 0 };
+const hudOpts = { mySeat: -1, followSeat: 0, paused: false, helpOpen: false, settingsOpen: false, demo: DEMO, showRtt: LAG > 0, input: null, aim: null, outcome: 'land', hurt: false,
+  online: false, owner: false, names: null, namesKey: '', colorsKey: 0, seatFree: false, clock: 0 };
+// Frame costs (ms, smoothed): sim = the sessions (host, client, input); draw = everything drawn;
+// view = updating the 3D scene from the view; gl = three.js drawing it; hud = the HUD and radar;
+// own = the game's own code each frame (sim + view + hud), without the drawing itself.
+const prof = { sim: 0, draw: 0, view: 0, gl: 0, hud: 0, own: 0 };
 debug.prof = prof;
 const profAdd = (key, ms) => { prof[key] = +(prof[key] * 0.95 + ms * 0.05).toFixed(3); };
 
@@ -845,11 +881,13 @@ function draw(now) {
   if (!client) return;
   const v = view();
   if (!v.ready) return;
+  const tTop = performance.now();
   const seat = followSeat();
   render.follow(seat);
   fillSoundCtx(seat);
   onEvents(client.drainFx(), v, seat);
   hooks.frame(v, soundCtx);
+  if (!playedMarked && !DEMO && v.phase === 'matchEnd' && mySeat() >= 0) { playedMarked = true; markPlayed(); }
   if (DEMO && v.phase === 'matchEnd') {
     if (demoEndAt < 0) demoEndAt = clock + LOOP.DEMO_RESTART;
     else if (clock >= demoEndAt) restart();
@@ -865,7 +903,9 @@ function draw(now) {
   drawOpts.dt = dt; drawOpts.clock = clock; drawOpts.followSeat = seat; drawOpts.turn = input.turn(); drawOpts.aim = aim;
   drawOpts.mySeat = mySeat(); drawOpts.showMarker = input.showMarker; drawOpts.frozen = paused;
   render.draw(v, drawOpts);
+  const tHud = performance.now();
   hudOpts.mySeat = mySeat(); hudOpts.followSeat = seat; hudOpts.paused = paused; hudOpts.helpOpen = helpOpen;
+  hudOpts.settingsOpen = settingsUi.isOpen; hudOpts.clock = clock;
   hudOpts.input = input; hudOpts.aim = aim; hudOpts.outcome = render.aimOutcome; hudOpts.hurt = clock < hurtUntil;
   hudOpts.online = !!net; hudOpts.owner = !!net && client.owner; hudOpts.showRtt = LAG > 0 || (!!net && !net.owner);
   hudOpts.names = names; hudOpts.namesKey = namesKey; hudOpts.colorsKey = colorsKey; hudOpts.seatFree = seatFree;
@@ -875,7 +915,13 @@ function draw(now) {
     radarTimer = LOOP.RADAR_EVERY;
     radar.draw(v, seat, render.cam, threats, render.path, render.aimOutcome, render.trail, clock);
   }
-  profAdd('draw', performance.now() - t0);
+  const tEnd = performance.now();
+  profAdd('draw', tEnd - t0);
+  profAdd('view', render.timing.update);
+  profAdd('gl', render.timing.gl);
+  profAdd('hud', tEnd - tHud);
+  // Everything this frame but three.js's drawing: the sessions, threats, sounds, scene update, HUD, radar.
+  profAdd('own', lastSimMs + (tEnd - tTop) - render.timing.gl);
   debug.frames++;
   debug.drawCalls = render.drawCalls;
   debug.renderScale = render.renderScale;
@@ -890,7 +936,7 @@ function tick(now) {
   if (chat) chat.tick(now);
 }
 
-let lastRaf = -1;
+let lastRaf = -1, lastSimMs = 0;
 /** One animation frame. */
 function frame() {
   requestAnimationFrame(frame);
@@ -900,7 +946,8 @@ function frame() {
     lastRaf = now;
     const t0 = performance.now();
     advance();
-    profAdd('sim', performance.now() - t0);
+    lastSimMs = performance.now() - t0;
+    profAdd('sim', lastSimMs);
     if (screen === 'game') draw(now);
     else lastDraw = now;
     toasts.tick(now);

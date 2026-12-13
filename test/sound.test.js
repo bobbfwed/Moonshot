@@ -447,3 +447,22 @@ test('hooks: watching (no seat): every throw is someone else\'s, heard from the 
   assert.ok(audio.played[0].gain <= HOOKS.OTHERS);
   assert.ok(R0 > C.R);
 });
+
+test('hooks: Respawn (0.0.06): a hit that takes you out for a moment is heard once; your return and sudden death are heard', () => {
+  const { audio, clock, hooks } = rig();
+  const v = viewWith([around(0), around(0.5)]);
+  const ctx = ctxFor(0);
+  const cases = [
+    [[{ type: 'hit', seat: 0, by: 1, at: [0, 0, C.R] }, { type: 'eliminated', seat: 0, place: 0, back: 3 }], ['hurt']],
+    [[{ type: 'eliminated', seat: 1, place: 0, back: 3 }], []],
+    [[{ type: 'respawn', seat: 0, at: [0, 0, 1] }], ['go']],
+    [[{ type: 'respawn', seat: 1, at: [0, 0, 1] }], []],
+    [[{ type: 'sudden' }], ['countBeep']],
+  ];
+  for (const [evs, names] of cases) {
+    audio.clear();
+    clock.t += 5000;
+    hooks.events(evs, v, ctx);
+    assert.deepEqual(audio.names(), names, evs.map((e) => e.type).join('+'));
+  }
+});

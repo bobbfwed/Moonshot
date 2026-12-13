@@ -147,7 +147,8 @@ test('settings: rounds, round time, computer fill; the seat count never drops a 
   r.run();
   r.owner.setCfg({ roundWins: 5, roundTime: 240, botsFill: true });
   r.run();
-  assert.deepEqual(a.lobby.cfg, { seats: 4, roundWins: 5, roundTime: 240, botsFill: true });
+  const { seats, roundWins, roundTime, botsFill } = a.lobby.cfg;
+  assert.deepEqual({ seats, roundWins, roundTime, botsFill }, { seats: 4, roundWins: 5, roundTime: 240, botsFill: true });
   assert.equal(r.host.rules.roundWins, 5);
   assert.equal(r.host.rules.roundTime, 240);
   // Four people on four seats: three seats would drop one, so it is refused.

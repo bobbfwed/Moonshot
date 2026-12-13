@@ -1,13 +1,17 @@
-// The HUD: everything drawn in HTML over the 3D view. Player chips (name, lives, rocks held, round
-// wins), the round clock, the round-trip readout, the power gauge, the countdown, the round-end
-// and match-end panels, help, the game menu (leave; back to the lobby for the host), a place for
-// the chat button, the mute button (always one tap away during a match; it shows its state), and
-// the "rotate your phone" cover. It reads the client's view and the input
-// state each frame and writes to the page only what changed. Text goes in with textContent
-// (player names included); the only markup set directly is this file's own icons.
+// The HUD: everything drawn in HTML over the 3D view. Player chips (name, lives or score, rocks held,
+// round wins, the team mark), the clock (a round's, or Respawn's match), the round-trip readout,
+// the power gauge, the countdown, Respawn's scoreboard, the round-end and match-end panels, help,
+// the game menu (leave; back to the lobby for the host), a place for the chat button, the mute
+// button (always one tap away during a match; it shows its state), and the "rotate your phone"
+// cover. It reads the client's view and the input state each frame and writes to the page only what
+// changed. Text goes in with textContent (player names included); the only markup set directly is
+// this file's own icons.
+// With more than four players the chips turn compact (colour, team mark, the mode's number; your
+// own also shows your rocks): names are in the scoreboard and on a tap of a chip. Team-mates' chips
+// sit together, team A (the ring) first.
 import { h, setText, setClass, setStyle } from './dom.js';
 import { SEAT_CSS, OUTCOME_CSS } from '../render/render.js';
-import { C, LAND_LIMIT_SPEED, LOST_SPEED, CIRCULAR_SPEED } from '../sim/index.js';
+import { C, LAND_LIMIT_SPEED, LOST_SPEED, CIRCULAR_SPEED, modeOf } from '../sim/index.js';
 import { versionText } from '../version.js';
 import { SETTINGS_ICONS } from './settings.js';
 
@@ -37,6 +41,16 @@ const shortName = (name, max) => {
   const chars = Array.from(String(name || ''));
   return chars.length > max ? `${chars.slice(0, max - 1).join('')}.` : chars.join('');
 };
+
+/** Respawn's 'back in n' texts, made once (the status is compared every frame). */
+const BACK_IN = Array.from({ length: 10 }, (_, n) => `BACK IN ${n}`);
+/** Chips turn compact above this many players. */
+const COMPACT_OVER = 4;
+/** s a chip's name shows after a tap on a compact chip. */
+const NAME_SHOW = 1.8;
+
+/** A team's mark: a ring for team A, a diamond for team B (shapes, not only colours). */
+const teamMark = (team) => h('span', { class: `tm ${team === 1 ? 'b' : 'a'}`, title: team === 1 ? 'team B' : 'team A', 'aria-label': team === 1 ? 'team B' : 'team A' });
 
 /** Round trip readout colours: good, fair, poor (ms). */
 const RTT_GOOD = 100, RTT_FAIR = 220;
@@ -118,6 +132,8 @@ export function createHud(root, on) {
   const turn = h('div', { id: 'turn' }, el.left, el.right);
 
   el.status = h('div', { id: 'status', class: 'chip hidden' });
+  // Respawn's scoreboard: team totals (team play), then everyone by score, yours marked.
+  el.board = h('div', { id: 'board', class: 'panel hidden', 'aria-label': 'scores' });
   el.countLabel = h('div', { class: 'count-label' });
   el.countN = h('div', { class: 'count-n' });
   el.count = h('div', { id: 'count', class: 'hidden' }, el.countLabel, el.countN);
@@ -151,7 +167,7 @@ export function createHud(root, on) {
   el.matchPanel = h('div', { id: 'match-end', class: 'panel modal hidden' }, el.matchTitle, el.matchSub, el.matchTally,
     h('div', { class: 'end-buttons' }, el.again, el.lobbyBtn), el.matchNote);
 
-  el.hud = h('div', { id: 'hud' }, topbar, radar, el.gauge, turn, el.status, el.count, el.helpPanel, el.roundPanel, el.matchPanel, el.menuPanel);
+  el.hud = h('div', { id: 'hud' }, topbar, el.board, radar, el.gauge, turn, el.status, el.count, el.helpPanel, el.roundPanel, el.matchPanel, el.menuPanel);
   el.rotate = h('div', { id: 'rotate', html: ICONS.rotate }, h('div', null, 'ROTATE'));
   root.append(el.dragLayer, el.hud, el.rotate);
   el.drag = el.dragLayer.querySelector('#drag');
@@ -164,34 +180,116 @@ export function createHud(root, on) {
   // ---- Player chips ------------------------------------------------------------------------------
   const chips = [];
   let chipKey = null;
+  /** The name to show for a seat: the lobby's, or in solo play YOU and CPU n. */
+  const nameOf = (names, i, mySeat) => (names && names[i] ? names[i] : i === mySeat ? 'YOU' : `CPU ${i + 1}`);
+  /** Seats in the order chips and tables show them: team A, then team B (free-for-all: by seat). */
+  const seatOrder = (view) => {
+    const order = view.players.map((p) => p.seat);
+    return view.rules.teams ? order.sort((a, b) => (view.players[a].team - view.players[b].team) || a - b) : order;
+  };
   /**
-   * (Re)builds the chips when the number of seats, your seat, the rules, the names or the colours
-   * change. `names` is the lobby's seat names (or null in solo play: no names shown).
+   * (Re)builds the chips when the number of seats, your seat, the rules, the names, the colours or
+   * the teams change. `names` is the lobby's seat names (or null in solo play: no names shown).
    */
   function buildChips(view, mySeat, names, namesKey, colorsKey) {
     // Compared field by field, so nothing is made on the frames where nothing changed.
     const k = chipKey;
+    let teamsKey = 0;
+    for (let i = 0; i < view.players.length; i++) teamsKey = teamsKey * 3 + view.players[i].team + 1;
     if (k && k.n === view.players.length && k.me === mySeat && k.lives === view.rules.lives && k.wins === view.rules.roundWins
-      && k.names === namesKey && k.colors === colorsKey) return;
-    chipKey = { n: view.players.length, me: mySeat, lives: view.rules.lives, wins: view.rules.roundWins, names: namesKey, colors: colorsKey };
+      && k.names === namesKey && k.colors === colorsKey && k.mode === view.rules.mode && k.teams === teamsKey) return;
+    chipKey = { n: view.players.length, me: mySeat, lives: view.rules.lives, wins: view.rules.roundWins, names: namesKey, colors: colorsKey, mode: view.rules.mode, teams: teamsKey };
     el.players.textContent = '';
     chips.length = 0;
-    const maxName = view.players.length > 3 ? 7 : 10;
-    for (let i = 0; i < view.players.length; i++) {
+    const n = view.players.length;
+    const compact = n > COMPACT_OVER;
+    const lifeMode = modeOf(view.rules).lives;
+    const maxName = n > 3 ? 7 : 10;
+    setClass(el.players, 'compact', compact);
+    let lastTeam = null;
+    for (const i of seatOrder(view)) {
+      const pl = view.players[i];
       const lives = [], ammo = [], wins = [];
-      for (let k = 0; k < view.rules.lives; k++) lives.push(h('span', { class: 'pip on' }));
-      for (let k = 0; k < C.MAX_CARRY; k++) ammo.push(h('i'));
-      for (let k = 0; k < view.rules.roundWins; k++) wins.push(h('b'));
-      const name = names && names[i] ? names[i] : '';
+      if (!compact && lifeMode) for (let k = 0; k < view.rules.lives; k++) lives.push(h('span', { class: 'pip on' }));
+      if (!compact || i === mySeat) for (let k = 0; k < C.MAX_CARRY; k++) ammo.push(h('i'));
+      if (lifeMode) for (let k = 0; k < view.rules.roundWins; k++) wins.push(h('b'));
+      const name = !compact && names && names[i] ? names[i] : '';
+      const num = compact || !lifeMode ? h('span', { class: 'pnum' }, '0') : null;
+      const bubble = compact ? h('span', { class: 'pbubble' }, nameOf(names, i, mySeat)) : null;
       // The name sits beside the marks on a wide screen and above them on a small one (style.css).
-      const chip = h('div', { class: `chip pchip${i === mySeat ? ' me' : ''}${name ? ' named' : ''}`, onclick: () => on.chip(i), title: name || null },
+      const chip = h('div', { class: `chip pchip${compact ? ' compact' : ''}${i === mySeat ? ' me' : ''}${name ? ' named' : ''}`, onclick: () => { on.chip(i); showName(i); }, title: nameOf(names, i, mySeat) },
+        pl.team >= 0 ? teamMark(pl.team) : null,
         name ? h('span', { class: 'pname' }, shortName(name, maxName)) : null,
-        h('div', { class: 'prow' }, h('div', { class: 'pips' }, lives), h('div', { class: 'ammo' }, ammo), h('div', { class: 'wins', title: 'rounds won' }, wins)),
-        i === mySeat && !name ? h('span', { class: 'tag' }, 'YOU') : null);
+        h('div', { class: 'prow' },
+          num,
+          lives.length ? h('div', { class: 'pips' }, lives) : null,
+          ammo.length ? h('div', { class: 'ammo' }, ammo) : null,
+          wins.length ? h('div', { class: 'wins', title: 'rounds won' }, wins) : null),
+        !compact && i === mySeat && !name ? h('span', { class: 'tag' }, 'YOU') : null,
+        bubble);
       chip.style.setProperty('--c', SEAT_CSS[i]);
+      if (view.rules.teams && lastTeam !== null && pl.team !== lastTeam) el.players.append(h('span', { class: 'team-gap' }));
+      lastTeam = pl.team;
       el.players.append(chip);
-      chips.push({ chip, lives, ammo, wins, l: -1, a: -1, w: -1, alive: null, watch: null });
+      chips[i] = { chip, num, lives, ammo, wins, bubble, l: -1, a: -1, w: -1, sc: null, alive: null, watch: null, named: false };
     }
+    measureTop();
+  }
+
+  /** How tall the top bar is now (the chips may take two rows): the scoreboard sits under it. */
+  function measureTop() {
+    const hgt = topbar.offsetHeight;
+    if (hgt > 0) el.hud.style.setProperty('--top-h', `${hgt}px`);
+  }
+
+  // A compact chip's name, shown for a moment after a tap (timed by the frame clock: no timers).
+  let nameSeat = -1, nameUntil = 0, hudClock = 0;
+  function showName(i) { nameSeat = i; nameUntil = hudClock + NAME_SHOW; }
+
+  // ---- Respawn's scoreboard -------------------------------------------------------------------------
+  let boardKey = null;
+  /** Side totals for team play: [team A, team B]. */
+  const teamTotals = (view, out) => { out[0] = 0; out[1] = 0; for (const p of view.players) if (p.team >= 0) out[p.team] += p.score; return out; };
+  const totals = [0, 0];
+  /** Rebuilds the scoreboard when a score, a name, a colour or your seat changed. */
+  function updateBoard(view, ui) {
+    const show = !modeOf(view.rules).lives && view.players.length > 0;
+    setClass(el.board, 'hidden', !show);
+    if (!show) { boardKey = null; return; }
+    let key = view.players.length * 7919 + ui.mySeat * 31;
+    for (const p of view.players) key = (Math.imul(key, 31) + p.score * 13 + p.team + 2) | 0;
+    if (boardKey && boardKey.k === key && boardKey.names === ui.namesKey && boardKey.colors === ui.colorsKey) return;
+    boardKey = { k: key, names: ui.namesKey, colors: ui.colorsKey };
+    fillScores(el.board, view, ui.names, ui.mySeat, true);
+  }
+
+  /**
+   * A table of scores: team totals first in team play, then each player by score (ties by seat):
+   * place, colour, team mark, name, score. `small`: the in-match scoreboard (short names).
+   */
+  function fillScores(node, view, names, mySeat, small) {
+    node.textContent = '';
+    if (view.rules.teams) {
+      teamTotals(view, totals);
+      const lead = totals[0] === totals[1] ? -1 : totals[0] > totals[1] ? 0 : 1;
+      for (const t of [0, 1]) {
+        node.append(h('div', { class: `sb-row sb-team${lead === t ? ' lead' : ''}` }, teamMark(t), h('span', { class: 'sb-name' }, t ? 'TEAM B' : 'TEAM A'), h('span', { class: 'sb-n' }, String(totals[t]))));
+      }
+    }
+    const order = view.players.slice().sort((a, b) => b.score - a.score || a.seat - b.seat);
+    let place = 0, prev = null;
+    order.forEach((pl, k) => {
+      if (prev === null || pl.score !== prev) place = k + 1;
+      prev = pl.score;
+      const row = h('div', { class: `sb-row${pl.seat === mySeat ? ' me' : ''}` },
+        h('span', { class: 'sb-place' }, String(place)),
+        h('span', { class: 'swatch' }),
+        pl.team >= 0 ? teamMark(pl.team) : null,
+        h('span', { class: 'sb-name' }, shortName(nameOf(names, pl.seat, mySeat), small ? 9 : 14)),
+        h('span', { class: 'sb-n' }, String(pl.score)));
+      row.style.setProperty('--c', SEAT_CSS[pl.seat]);
+      node.append(row);
+    });
   }
 
   /** Lights `n` of a row of marks. */
@@ -204,14 +302,15 @@ export function createHud(root, on) {
     node.classList.add(name);
   }
 
-  /** A tally of round wins: one line per seat, its colour and its wins. */
+  /** A tally of round wins: one line per seat (team-mates together), its colour, team mark and wins. */
   function fillTally(node, view, highlight) {
     node.textContent = '';
-    for (const pl of view.players) {
+    for (const seat of seatOrder(view)) {
+      const pl = view.players[seat];
       const marks = [];
       for (let k = 0; k < Math.max(view.rules.roundWins, pl.wins); k++) marks.push(h('b', { class: k < pl.wins ? 'on' : '' }));
       const line = h('div', { class: `t-row${highlight.includes(pl.seat) ? ' win' : ''}` },
-        h('span', { class: 'swatch' }), h('span', { class: 'wins' }, marks), h('span', { class: 't-n' }, String(pl.wins)));
+        h('span', { class: 'swatch' }), pl.team >= 0 ? teamMark(pl.team) : null, h('span', { class: 'wins' }, marks), h('span', { class: 't-n' }, String(pl.wins)));
       line.style.setProperty('--c', SEAT_CSS[pl.seat]);
       node.append(line);
     }
@@ -228,7 +327,10 @@ export function createHud(root, on) {
    */
   function update(view, ui) {
     if (!view.ready) return;
+    hudClock = ui.clock || 0;
     buildChips(view, ui.mySeat, ui.names, ui.namesKey, ui.colorsKey);
+    updateBoard(view, ui);
+    const lifeMode = modeOf(view.rules).lives;
     if (cache.online !== ui.online) {
       cache.online = ui.online;
       // A room's clock is everyone's: nobody can pause or restart it.
@@ -237,25 +339,33 @@ export function createHud(root, on) {
     }
     for (let i = 0; i < chips.length; i++) {
       const cv = chips[i], pl = view.players[i];
-      if (!pl) continue;
+      if (!pl || !cv) continue;
       if (cv.l !== pl.lives) { cv.l = pl.lives; light(cv.lives, pl.lives); }
       if (cv.a !== pl.carried) { cv.a = pl.carried; light(cv.ammo, pl.carried); }
       if (cv.w !== pl.wins) { cv.w = pl.wins; light(cv.wins, pl.wins); }
+      // The number a chip shows: lives in Last One Standing, the score in Respawn.
+      const sc = lifeMode ? pl.lives : pl.score;
+      if (cv.num && cv.sc !== sc) { cv.sc = sc; setText(cv.num, sc); }
       if (cv.alive !== pl.alive) { cv.alive = pl.alive; setClass(cv.chip, 'out', !pl.alive); }
       const watch = i === ui.followSeat && i !== ui.mySeat;
       if (cv.watch !== watch) { cv.watch = watch; setClass(cv.chip, 'watch', watch); }
+      const named = i === nameSeat && hudClock < nameUntil;
+      if (cv.bubble && cv.named !== named) { cv.named = named; setClass(cv.chip, 'show-name', named); }
     }
     let flying = 0;
     for (const r of view.rocks) if (r.mode === 'flying') flying++;
     if (cache.flying !== flying) { cache.flying = flying; setText(el.flyingN, flying); }
+    // The clock: a round's in Last One Standing, the match's in Respawn ("SD" in sudden death).
     const remain = view.roundLeft;
-    const secs = Math.ceil(remain);
+    const secs = view.sudden ? -1 : Math.ceil(remain);
     if (cache.secs !== secs) {
       cache.secs = secs;
-      setText(el.timerN, fmtTime(remain));
-      el.timerArc.style.strokeDashoffset = String(94.25 * (1 - remain / view.rules.roundTime));
+      const period = lifeMode ? view.rules.roundTime : view.rules.matchTime;
+      setText(el.timerN, view.sudden ? 'SD' : fmtTime(remain));
+      el.timerArc.style.strokeDashoffset = String(view.sudden ? 94.25 : 94.25 * (1 - remain / period));
+      el.timer.title = view.sudden ? 'sudden death: the next point wins' : lifeMode ? 'round time' : 'match time';
     }
-    const low = remain < 20 && view.phase === 'play';
+    const low = (remain < 20 || view.sudden) && view.phase === 'play';
     if (cache.low !== low) { cache.low = low; setClass(el.timer, 'low', low); }
     // Round trip readout.
     setClass(el.rtt, 'hidden', !ui.showRtt);
@@ -311,10 +421,14 @@ export function createHud(root, on) {
     // Status chip.
     const me = view.players[ui.mySeat];
     let status = '';
-    if (ui.paused || (ui.helpOpen && !ui.online)) status = 'PAUSED';
-    else if (ui.demo) status = 'DEMO';
-    else if (ui.mySeat < 0) status = ui.online && ui.seatFree ? 'WATCHING · YOU PLAY NEXT ROUND' : 'WATCHING';
+    // Help and settings cover the middle of the screen: no label peeks out from behind them.
+    if (ui.helpOpen || ui.settingsOpen) status = '';
+    else if (ui.paused) status = 'PAUSED';
+    else if (ui.demo) status = view.sudden ? 'DEMO · SUDDEN DEATH' : 'DEMO';
+    else if (ui.mySeat < 0) status = ui.online && ui.seatFree ? (lifeMode ? 'WATCHING · YOU PLAY NEXT ROUND' : 'WATCHING · YOU PLAY IN A MOMENT') : 'WATCHING';
+    else if (me && !me.alive && me.respawnT > 0 && view.phase === 'play') status = BACK_IN[Math.min(BACK_IN.length - 1, Math.max(1, Math.ceil(me.respawnT)))];
     else if (me && !me.alive && view.phase === 'play') status = 'OUT · WATCHING';
+    else if (view.sudden && view.phase === 'play') status = 'SUDDEN DEATH · NEXT POINT WINS';
     if (cache.status !== status) {
       cache.status = status;
       setText(el.status, status);
@@ -329,7 +443,7 @@ export function createHud(root, on) {
       cache.count = count;
       setClass(el.count, 'hidden', !count);
       setText(el.countN, count);
-      setText(el.countLabel, `ROUND ${view.round}`);
+      setText(el.countLabel, lifeMode ? `ROUND ${view.round}` : view.rules.teams ? 'RESPAWN · TEAMS' : 'RESPAWN');
     }
 
     // Round end panel.
@@ -361,12 +475,13 @@ export function createHud(root, on) {
           setText(el.matchTitle, won ? 'MATCH WON' : 'MATCH LOST');
           el.matchTitle.classList.add(won ? 'win' : 'lose');
           const pl = view.players[ui.mySeat];
-          setText(el.matchSub, `${ordinal(pl.place || 1)} in round ${view.round}  ·  ${pl.hits} HITS`);
+          setText(el.matchSub, lifeMode ? `${ordinal(pl.place || 1)} in round ${view.round}  ·  ${pl.hits} HITS`
+            : `${ordinal(pl.place || 1)}  ·  ${pl.score} POINTS  ·  ${pl.hits} HITS`);
         } else {
           setText(el.matchTitle, 'MATCH');
-          setText(el.matchSub, `${view.round} ROUNDS`);
+          setText(el.matchSub, lifeMode ? `${view.round} ROUNDS` : view.endReason === 'target' ? 'SCORE REACHED' : view.endReason === 'sudden' ? 'SUDDEN DEATH' : 'TIME');
         }
-        fillTally(el.matchTally, view, view.matchWinners);
+        if (lifeMode) { el.matchTally.className = 'tally'; fillTally(el.matchTally, view, view.matchWinners); } else { el.matchTally.className = 'tally scores'; fillScores(el.matchTally, view, ui.names, ui.mySeat, false); }
         setClass(el.again, 'hidden', !!ui.demo || !on.canAgain());
         // In a room: the host may take everyone back now; it happens by itself a moment later.
         setClass(el.lobbyBtn, 'hidden', !ui.online || !ui.owner);
@@ -383,6 +498,7 @@ export function createHud(root, on) {
 
   /** Places the gauge's zones and labels from the orbital speeds (call on resize). */
   function layoutGauge(gaugeFrac, sp = STD_SPEEDS) {
+    measureTop();
     const pct = (v) => 100 * gaugeFrac(v / sp.scale);
     const pLand = pct(sp.landLimit), pLost = pct(sp.lost);
     el.zDrop.style.cssText = `bottom:0;height:${pLand}%`;

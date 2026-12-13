@@ -27,7 +27,11 @@ export const VIEW = Object.freeze({
   // Wide, short screens (phone landscape) get a closer camera.
   SHORT_H: 480,             // CSS px height at or below which the short framing applies fully
   TALL_H: 700,              // ...and at or above which the desktop framing applies
-  CAM_SHORT: { height: 7.2, back: 7.6, ahead: 4.2, up: 1.1, fov: 50 },
+  // Phone landscape (0.0.06): higher and closer, looking at the player, so he is about 30% larger
+  // and stands mid-screen between the top bar and the bottom controls, with a little more ground
+  // visible ahead than before (0.0.05: height 7.2, back 7.6, ahead 4.2, up 1.1, fov 50 left the
+  // planet low and the player small).
+  CAM_SHORT: { height: 5.5, back: 4, ahead: 0.25, up: 0.4, fov: 50 },
   CAM_CLEAR: 1.6,           // the camera (and its line to the player) stays this far above the ground
   CAM_GROUND_FOLLOW: 4,     // 1/s smoothing of the ground height the camera follows
   DIG_SEGMENTS: 32,         // pieces of the dig-out progress ring
@@ -158,6 +162,10 @@ export function createRenderer(canvas) {
   const pawnBaseGeo = new THREE.CylinderGeometry(0.44, 0.48, 0.12, 20);
   const pawnBodyGeo = new THREE.CapsuleGeometry(0.3, 0.68, 4, 12);   // 0.68 + 2 x 0.3 = 1.28 tall
   const bandGeo = new THREE.TorusGeometry(0.305, 0.03, 4, 20).rotateX(Math.PI / 2);
+  // Team marks on the band (shapes, so teams never depend on colour alone): team A a thick round
+  // ring, team B a square ring turned to a diamond (a torus of four segments).
+  const ringMarkGeo = new THREE.TorusGeometry(0.37, 0.055, 6, 24).rotateX(Math.PI / 2);
+  const diamondMarkGeo = new THREE.TorusGeometry(0.46, 0.06, 4, 4).rotateX(Math.PI / 2);
   const xBarGeo = new THREE.BoxGeometry(1.0, 0.06, 0.14);
 
   /** One seat's pawn. */
@@ -176,6 +184,11 @@ export function createRenderer(canvas) {
     const band = new THREE.Mesh(bandGeo, light);
     band.position.y = 1.08;
     g.add(band);
+    const markA = new THREE.Mesh(ringMarkGeo, light);
+    const markB = new THREE.Mesh(diamondMarkGeo, light);
+    markA.position.y = 1.08; markB.position.y = 1.08;
+    markA.visible = false; markB.visible = false;
+    g.add(markA, markB);
     // Ammo rings: bright when holding a rock, dark when empty.
     const ammoOff = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(0.35) });
     const ammo = [];
@@ -208,7 +221,7 @@ export function createRenderer(canvas) {
     g.add(xg);
     g.visible = false;
     scene.add(g);
-    return { group: g, base, body, band, ammo, ammoOn: -1, ammoLit: light, ammoOff, marker, ring, out: xg, mat, baseMat, hex: color };
+    return { group: g, base, body, band, markA, markB, ammo, ammoOn: -1, ammoLit: light, ammoOff, marker, ring, out: xg, mat, baseMat, hex: color };
   }
   const playerViews = SEAT_HEX.map((_, i) => makePlayerView(i));
 
@@ -410,7 +423,8 @@ export function createRenderer(canvas) {
     for (let i = 0; i < playerViews.length; i++) {
       const v = playerViews[i];
       const pl = view.players[i];
-      if (!pl) { v.group.visible = false; continue; }
+      // Respawn: a hit player is gone until he comes back.
+      if (!pl || (!pl.alive && pl.respawnT > 0)) { v.group.visible = false; continue; }
       v.group.visible = true;
       tA.fromArray(pl.u);
       tB.fromArray(pl.facing);
@@ -419,7 +433,10 @@ export function createRenderer(canvas) {
       const blink = pl.invuln > 0 && Math.floor(clock * 14) % 2 === 0;
       v.body.visible = pl.alive && !blink;
       v.base.visible = pl.alive;
-      v.band.visible = pl.alive && !blink;
+      const team = pl.team >= 0 ? pl.team : -1;
+      v.band.visible = pl.alive && !blink && team < 0;
+      v.markA.visible = pl.alive && !blink && team === 0;
+      v.markB.visible = pl.alive && !blink && team === 1;
       v.marker.visible = pl.alive;
       v.out.visible = !pl.alive;
       v.ring.material.opacity = pl.alive ? 0.65 : 0.2;
@@ -748,6 +765,7 @@ export function createRenderer(canvas) {
     }
   }
 
+  const timing = { update: 0, gl: 0 };
   const api = {
     camera,
     cam,
@@ -772,6 +790,27 @@ export function createRenderer(canvas) {
     /** The world being drawn (null before the first frame), and its triangle count. */
     get world() { return W; },
     get triangles() { return ws ? ws.triangles : 0; },
+    /**
+     * For checks: where a player's feet and head, and the horizon straight ahead of the camera, are
+     * on the screen now (CSS px from the top), and the screen's height.
+     */
+    measure(view, seat) {
+      const pl = view.players[seat];
+      if (!pl || !W) return null;
+      const o = { x: 0, y: 0 };
+      tA.fromArray(pl.u);
+      const g = W.radius + heightXYZ(W, tA.x, tA.y, tA.z);
+      const feet = toScreen(tB.copy(tA).multiplyScalar(g), o).y;
+      const head = toScreen(tB.copy(tA).multiplyScalar(g + C.PLAYER_HEIGHT), o).y;
+      let horizon = null;
+      for (let a = 0.02; a < Math.PI / 2; a += 0.005) {
+        tC.copy(tA).multiplyScalar(Math.cos(a)).addScaledVector(cam.fwd, Math.sin(a)).normalize().multiplyScalar(W.radius);
+        tD.copy(tC).sub(camera.position);
+        if (tD.dot(tC) >= 0) break; // past the edge of the world as seen from the camera
+        horizon = toScreen(tC, o).y;
+      }
+      return { feet, head, size: feet - head, horizon, height: viewH, width: viewW };
+    },
     /** Starts following another player: the camera starts from their facing. */
     follow(seat) { if (seat !== cam.seat) { cam.seat = seat; cam.init = false; } },
     /**
@@ -779,6 +818,7 @@ export function createRenderer(canvas) {
      * mySeat, showMarker, frozen }
      */
     draw(view, opts) {
+      const t0 = performance.now();
       setWorld(view);
       const time = view.time != null ? view.time : view.t;
       if (ws.moon) {
@@ -795,8 +835,13 @@ export function createRenderer(canvas) {
       updateDig(view, view.players[opts.followSeat], opts.frozen ? 0 : opts.dt);
       updateFx(opts.dt, view.players[opts.mySeat], opts.showMarker);
       if (opts.mySeat >= 0 && walkMarker.material.color.getHex() !== SEAT_HEX[opts.mySeat]) walkMarker.material.color.setHex(SEAT_HEX[opts.mySeat]);
+      const t1 = performance.now();
       renderer.render(scene, camera);
+      timing.update = t1 - t0;
+      timing.gl = performance.now() - t1;
     },
+    /** The last frame's cost (ms): updating the scene from the view, and three.js drawing it. */
+    timing,
   };
   return api;
 }

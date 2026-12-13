@@ -10,9 +10,15 @@
 //                    color {c}                            your colour, 0..PALETTE_SIZE-1 (lobby)
 //                    chat {text}                          a chat line (the host cleans it)
 //                    leave {} / bye {}                    leaving (reliable)
+//                    team {i, v: 0|1}                     a seat's team (lobby, team play): the owner
+//                                                         moves any seat; a guest only his own, while
+//                                                         not ready
 //                  the room's owner (the host's own player) only; from anyone else they are refused:
-//                    cfg {seats?, roundWins?, roundTime?, botsFill?}   settings (lobby)
+//                    cfg {seats?, roundWins?, roundTime?, botsFill?, world?, worldSeed?, mode?,
+//                         teams?, matchTime?, scoreTarget?}   settings (lobby)
 //                    seat {i, kind: 'bot'|'open'}         a computer player on a seat, or none
+//                    level {i, v: 'easy'|'normal'|'hard'} how strong seat i's computer player is
+//                    even {}                              balances the teams
 //                    kick {i}                             removes the person on seat i
 //                    start {}                             starts the match (when allowed)
 //                    toLobby {}                           ends the match: everyone back to the lobby
@@ -32,27 +38,45 @@
 //                    away {on}                            the host's page is hidden (on) or back
 //                    bye {why?}                           the room is closing ('closed'), or you were
 //                                                         removed ('kicked')
-// `you` is a seat number, or -1 for a spectator. Lobby seats:
+// `you` is a seat number, or -1 for a spectator. Lobby seats (each also has team: 0 | 1 and
+// level, the strength its computer player has or would have):
 //   { kind: 'open' }
 //   { kind: 'human', name, color, ready, conn, host }   conn: connected now; host: the room's owner
 //   { kind: 'bot', name, color, hold }   hold: playing for a person who dropped out (name is theirs)
-import { C, COMMAND_TYPES, SNAP_VERSION, SEQ_MOD, PHASE_CODES, REASON_CODES, RK, PF, makeRules } from '../sim/index.js';
+import {
+  C, COMMAND_TYPES, SNAP_VERSION, SEQ_MOD, PHASE_CODES, REASON_CODES, RK, PF, S_FIELDS, makeRules, WORLD_IDS, MODE_IDS,
+  LEVEL_IDS, DEFAULT_LEVEL, DEFAULT_RULES,
+} from '../sim/index.js';
 import { CHAT_RAW_MAX } from './chat.js';
 
-/** Bumped whenever a message changes shape; host and client must match. 2: lobby, chat, tokens. */
-export const PROTOCOL = 2;
+/**
+ * Bumped whenever a message changes shape; host and client must match. 2: lobby, chat, tokens.
+ * 3: worlds, modes, teams, levels, 8 seats; snapshot version 2.
+ */
+export const PROTOCOL = 3;
 /** Longest player name in a message (names are cleaned to 14 characters; see src/net/chat.js). */
 export const NAME_MAX = 16;
 /** Player colours to choose from (src/render/render.js PALETTE_CSS). */
 export const PALETTE_SIZE = 8;
-/** Most seats a lobby message may list. The match itself has at most C.MAX_SEATS this round. */
-export const LOBBY_SEATS_MAX = 8;
-/** Choices the lobby offers (the host's settings). */
-export const CFG_CHOICES = Object.freeze({ roundWins: [1, 3, 5], roundTime: [120, 180, 240] });
+/** Most seats a lobby message may list (the most a match may have). */
+export const LOBBY_SEATS_MAX = C.MAX_SEATS;
+/** The world choice meaning "the host picks one when the match starts". */
+export const RANDOM_WORLD = 'random';
+/** Choices the lobby offers (the host's settings). scoreTarget 0: no target. */
+export const CFG_CHOICES = Object.freeze({
+  roundWins: [1, 3, 5],
+  roundTime: [120, 180, 240],
+  matchTime: [180, 300, 480],
+  scoreTarget: [0, 10, 15, 20],
+  mode: MODE_IDS.slice(),
+  world: [...WORLD_IDS, RANDOM_WORLD],
+});
+/** Highest world seed. */
+export const SEED_MAX = 4294967295;
 /** Reasons a lobby gives for not being able to start. */
-export const START_WHY = Object.freeze(['', 'started', 'players', 'ready']);
+export const START_WHY = Object.freeze(['', 'started', 'players', 'ready', 'teams']);
 /** Reasons for 'nope'. */
-export const NOPE_WHY = Object.freeze(['chat-fast', 'color', 'start', 'seat', 'cfg', 'kick', 'owner']);
+export const NOPE_WHY = Object.freeze(['chat-fast', 'color', 'start', 'seat', 'cfg', 'kick', 'owner', 'team', 'level', 'even']);
 /** Longest token. */
 const TOKEN_MAX = 64;
 /** Most chat lines in a welcome. */
@@ -63,7 +87,7 @@ export const UNIT_TOL = 0.02;
 export const MAX_SEQ = 2 ** 31 - 1;
 /** Most events in one message, most rocks in a snapshot. */
 const MAX_EVENTS = 256, MAX_ROCKS = C.MAX_SEATS * 12;
-const EVENT_TYPES = ['thrown', 'landed', 'hit', 'pickup', 'eliminated', 'meteorWarn', 'meteorLand', 'phase'];
+const EVENT_TYPES = ['thrown', 'landed', 'hit', 'pickup', 'eliminated', 'respawn', 'sudden', 'meteorWarn', 'meteorLand', 'phase'];
 const SEAT_STATES = ['open', 'human', 'bot'];
 
 // ---- Constructors --------------------------------------------------------------------------
@@ -153,6 +177,9 @@ function fromClient(m) {
     case 'seat':
       return isInt(m.i, 0, LOBBY_SEATS_MAX - 1) && (m.kind === 'bot' || m.kind === 'open') ? { t: 'seat', i: m.i, kind: m.kind } : null;
     case 'kick': return isInt(m.i, 0, LOBBY_SEATS_MAX - 1) ? { t: 'kick', i: m.i } : null;
+    case 'team': return isInt(m.i, 0, LOBBY_SEATS_MAX - 1) && (m.v === 0 || m.v === 1) ? { t: 'team', i: m.i, v: m.v } : null;
+    case 'level': return isInt(m.i, 0, LOBBY_SEATS_MAX - 1) && LEVEL_IDS.includes(m.v) ? { t: 'level', i: m.i, v: m.v } : null;
+    case 'even': return { t: 'even' };
     case 'start': return { t: 'start' };
     case 'toLobby': return { t: 'toLobby' };
     default: return null;
@@ -168,12 +195,17 @@ function checkCfg(m) {
   const c = { t: 'cfg' };
   let any = false;
   if (m.seats !== undefined) { if (!isInt(m.seats, C.MIN_SEATS, LOBBY_SEATS_MAX)) return null; c.seats = m.seats; any = true; }
-  for (const k of ['roundWins', 'roundTime']) {
+  for (const k of ['roundWins', 'roundTime', 'matchTime', 'scoreTarget', 'mode', 'world']) {
     if (m[k] === undefined) continue;
     if (!CFG_CHOICES[k].includes(m[k])) return null;
     c[k] = m[k]; any = true;
   }
-  if (m.botsFill !== undefined) { if (typeof m.botsFill !== 'boolean') return null; c.botsFill = m.botsFill; any = true; }
+  for (const k of ['botsFill', 'teams']) {
+    if (m[k] === undefined) continue;
+    if (typeof m[k] !== 'boolean') return null;
+    c[k] = m[k]; any = true;
+  }
+  if (m.worldSeed !== undefined) { if (!isInt(m.worldSeed, 0, SEED_MAX)) return null; c.worldSeed = m.worldSeed; any = true; }
   return any ? c : null;
 }
 
@@ -260,14 +292,23 @@ function checkLobby(l) {
     if (s.kind === 'human') {
       seat.ready = s.ready === true; seat.conn = s.conn !== false; seat.host = s.host === true;
     } else if (s.kind === 'bot') seat.hold = s.hold === true;
+    seat.team = s.team === 1 ? 1 : 0;
+    seat.level = LEVEL_IDS.includes(s.level) ? s.level : DEFAULT_LEVEL;
     seats.push(seat);
   }
   const c = isObj(l.cfg) ? l.cfg : {};
+  const pick = (k, dflt) => (CFG_CHOICES[k].includes(c[k]) ? c[k] : dflt);
   const cfg = {
-    seats: isInt(c.seats, C.MIN_SEATS, LOBBY_SEATS_MAX) ? c.seats : seats.length,
-    roundWins: CFG_CHOICES.roundWins.includes(c.roundWins) ? c.roundWins : 3,
-    roundTime: CFG_CHOICES.roundTime.includes(c.roundTime) ? c.roundTime : 180,
+    seats: isInt(c.seats, C.MIN_SEATS, LOBBY_SEATS_MAX) ? c.seats : Math.max(C.MIN_SEATS, seats.length),
+    roundWins: pick('roundWins', 3),
+    roundTime: pick('roundTime', 180),
     botsFill: c.botsFill !== undefined ? c.botsFill === true : l.botsFill === true,
+    world: pick('world', DEFAULT_RULES.world),
+    worldSeed: isInt(c.worldSeed, 0, SEED_MAX) ? c.worldSeed : 1,
+    mode: pick('mode', DEFAULT_RULES.mode),
+    teams: c.teams === true,
+    matchTime: pick('matchTime', DEFAULT_RULES.matchTime),
+    scoreTarget: pick('scoreTarget', DEFAULT_RULES.scoreTarget),
   };
   return {
     seats, cfg, botsFill: l.botsFill === true, started: l.started === true,
@@ -295,7 +336,8 @@ function checkEvent(ev) {
   const c = { type: ev.type, tick: ev.tick };
   for (const k of ['seat', 'by', 'owner']) if (ev[k] !== undefined) { if (!isInt(ev[k], -1, C.MAX_SEATS - 1)) return null; c[k] = ev[k]; }
   for (const k of ['rock', 'seq', 'round', 'place', 'lives']) if (ev[k] !== undefined) { if (!isInt(ev[k], 0, MAX_SEQ)) return null; c[k] = ev[k]; }
-  for (const k of ['speed', 'delay']) if (ev[k] !== undefined) { if (!isNum(ev[k], 0, 1e3)) return null; c[k] = ev[k]; }
+  if (ev.score !== undefined) { if (!isInt(ev.score, -1e6, 1e6)) return null; c.score = ev.score; }
+  for (const k of ['speed', 'delay', 'back']) if (ev[k] !== undefined) { if (!isNum(ev[k], 0, 1e3)) return null; c[k] = ev[k]; }
   if (ev.at !== undefined) { c.at = vec3(ev.at, -1e3, 1e3); if (!c.at) return null; }
   if (ev.meteor !== undefined) c.meteor = ev.meteor === true;
   if (ev.phase !== undefined) { if (!PHASE_CODES.includes(ev.phase)) return null; c.phase = ev.phase; }
@@ -314,11 +356,15 @@ function checkEvent(ev) {
  */
 export const decodeSnapshot = (s) => safely(checkSnapshot, s);
 
+/** The largest seat mask (every seat a match may have). */
+const SEAT_MASK_MAX = (1 << C.MAX_SEATS) - 1;
+
 function checkSnapshot(s) {
-  if (!Array.isArray(s) || s.length !== 11 || s[0] !== SNAP_VERSION) return null;
+  if (!Array.isArray(s) || s.length !== S_FIELDS.LENGTH || s[0] !== SNAP_VERSION) return null;
   if (!isInt(s[1], 0, 2 ** 40) || !isInt(s[2], 0, PHASE_CODES.length - 1) || !isInt(s[3], -1, 2 ** 40)) return null;
-  if (!isInt(s[4], 0, 1e6) || !isInt(s[5], 0, 2 ** 40) || !isInt(s[6], 0, 15) || !isInt(s[7], 0, REASON_CODES.length - 1) || !isInt(s[8], 0, 15)) return null;
-  const ps = s[9], rs = s[10];
+  if (!isInt(s[4], 0, 1e6) || !isInt(s[5], 0, 2 ** 40) || !isInt(s[6], 0, SEAT_MASK_MAX) || !isInt(s[7], 0, REASON_CODES.length - 1) || !isInt(s[8], 0, SEAT_MASK_MAX)) return null;
+  if (!isInt(s[S_FIELDS.FLAGS], 0, 1)) return null;
+  const ps = s[S_FIELDS.PLAYERS], rs = s[S_FIELDS.ROCKS];
   if (!Array.isArray(ps) || ps.length > C.MAX_SEATS || !Array.isArray(rs) || rs.length > MAX_ROCKS) return null;
   for (const e of ps) if (!checkPlayerEntry(e)) return null;
   for (const e of rs) if (!checkRockEntry(e, ps.length)) return null;
@@ -327,14 +373,16 @@ function checkSnapshot(s) {
 
 /** One player entry of a snapshot. */
 function checkPlayerEntry(e) {
-  if (!Array.isArray(e) || !isInt(e[0], 0, 31)) return false;
+  if (!Array.isArray(e) || !isInt(e[0], 0, 255)) return false;
   const f = e[0];
-  const n = 13 + (f & PF.TARGET ? 3 : 0) + (f & PF.POWER ? 1 : 0);
+  if ((f & PF.TEAM_B) && !(f & PF.TEAM)) return false;
+  const n = 15 + (f & PF.TARGET ? 3 : 0) + (f & PF.POWER ? 1 : 0);
   if (e.length !== n) return false;
   if (!isInt(e[1], 0, 9) || !isInt(e[2], 0, C.MAX_CARRY) || !isInt(e[3], 0, 1e4) || !isInt(e[4], 0, 1e6) || !isInt(e[5], 0, C.MAX_SEATS)) return false;
   if (!isNum(e[6], 0, 10)) return false;
   if (!unit3(e.slice(7, 10), 0.01) || !unit3(e.slice(10, 13), 0.01)) return false;
-  let i = 13;
+  if (!isInt(e[13], -1e6, 1e6) || !isNum(e[14], 0, 60)) return false;
+  let i = 15;
   if (f & PF.TARGET) { if (!unit3(e.slice(i, i + 3), 0.01)) return false; i += 3; }
   if (f & PF.POWER && !isNum(e[i], 0, C.MAX_THROW_SPEED)) return false;
   return true;

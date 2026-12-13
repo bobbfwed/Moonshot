@@ -32,7 +32,7 @@ test('malformed and illegal client messages are refused without throwing', () =>
     { ...goodThrow, dir: [1, 1, 0] }, { ...goodThrow, dir: [0.5, 0, 0] }, { ...goodThrow, dir: [0, 0, 0] },
     { ...goodThrow, dir: [NaN, 0, 1] }, { ...goodThrow, dir: [1, 0] }, { ...goodThrow, dir: [1, 0, 0, 0] },
     { ...goodThrow, dir: huge }, { ...goodThrow, dir: '1,0,0' }, { ...goodThrow, dir: { 0: 1, 1: 0, 2: 0, length: 3 } },
-    { ...goodThrow, seat: 4 }, { ...goodThrow, seat: -1 }, { ...goodThrow, seat: 1.5 }, { ...goodThrow, seat: '1' },
+    { ...goodThrow, seat: 8 }, { ...goodThrow, seat: -1 }, { ...goodThrow, seat: 1.5 }, { ...goodThrow, seat: '1' },
     { ...goodThrow, seq: 0 }, { ...goodThrow, seq: -1 }, { ...goodThrow, seq: 2 ** 40 }, { ...goodThrow, seq: 1.5 },
     { ...goodThrow, type: 'teleport' }, { ...goodThrow, type: 'constructor' }, { ...goodThrow, type: 'toString' },
     { t: 'cmd', seq: 1, seat: 0, type: 'walk' }, { t: 'cmd', seq: 1, seat: 0, type: 'walk', target: huge },
@@ -56,14 +56,14 @@ test('host messages are checked too: bad snapshots and events are refused', () =
   const bad = [
     mutate((c) => { c.s[0] = 99; }),
     mutate((c) => { c.k = c.k + 1; }),
-    mutate((c) => { c.s[9][0][7] = NaN; }),
-    mutate((c) => { c.s[9][0][7] = 5; }),            // not a unit vector
-    mutate((c) => { c.s[9].push(c.s[9][0], c.s[9][0], c.s[9][0]); }), // 5 players
-    mutate((c) => { c.s[10] = new Array(1000).fill([0, 1, 0, 0]); }),
-    mutate((c) => { c.s[10][0] = [2, 1, 2, 3]; }),   // flying rock, too short
-    mutate((c) => { c.s[10][0] = [1, 7]; }),         // held by nobody
-    mutate((c) => { c.s[10][0] = [9, 0, 0, 0]; }),   // unknown rock kind
-    mutate((c) => { c.s[9][0][0] ^= 16; }),          // says an aim power follows when none does (or the reverse)
+    mutate((c) => { c.s[10][0][7] = NaN; }),
+    mutate((c) => { c.s[10][0][7] = 5; }),            // not a unit vector
+    mutate((c) => { for (let k = 0; k < 7; k++) c.s[10].push(c.s[10][0]); }), // 9 players
+    mutate((c) => { c.s[11] = new Array(1000).fill([0, 1, 0, 0]); }),
+    mutate((c) => { c.s[11][0] = [2, 1, 2, 3]; }),   // flying rock, too short
+    mutate((c) => { c.s[11][0] = [1, 7]; }),         // held by nobody
+    mutate((c) => { c.s[11][0] = [9, 0, 0, 0]; }),   // unknown rock kind
+    mutate((c) => { c.s[10][0][0] ^= 16; }),          // says an aim power follows when none does (or the reverse)
     mutate((c) => { c.s = 'snapshot'; }),
     mutate((c) => { c.z = -5; }),
   ];

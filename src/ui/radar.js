@@ -201,15 +201,28 @@ export function createRadar(canvas) {
         ctx.beginPath(); ctx.arc(rp.x, rp.y, 6, 0, Math.PI * 2); ctx.stroke();
       }
     }
-    // Players.
+    // Players: a dot in the seat's colour; in team play team A's has a ring round it and team B's
+    // is a diamond with a diamond outline, so teams read without telling colours apart. A player
+    // waiting to come back (Respawn) is not shown.
     for (const pl of view.players) {
+      if (!pl.alive && pl.respawnT > 0) continue;
       xy(pl.u[0], pl.u[1], pl.u[2]);
       ctx.globalAlpha = pl.alive ? 1 : 0.35;
       ctx.fillStyle = SEAT_CSS[pl.seat];
-      ctx.beginPath(); ctx.arc(rp.x, rp.y, pl.seat === vs.seat ? 4.5 : 4, 0, Math.PI * 2); ctx.fill();
+      const r = pl.seat === vs.seat ? 4.5 : 4;
+      ctx.beginPath();
+      if (pl.team === 1) { ctx.moveTo(rp.x, rp.y - r - 1); ctx.lineTo(rp.x + r + 1, rp.y); ctx.lineTo(rp.x, rp.y + r + 1); ctx.lineTo(rp.x - r - 1, rp.y); ctx.closePath(); } else ctx.arc(rp.x, rp.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      if (pl.team >= 0) {
+        ctx.strokeStyle = '#F4F1EA'; ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        const o = r + 3;
+        if (pl.team === 1) { ctx.moveTo(rp.x, rp.y - o - 1); ctx.lineTo(rp.x + o + 1, rp.y); ctx.lineTo(rp.x, rp.y + o + 1); ctx.lineTo(rp.x - o - 1, rp.y); ctx.closePath(); } else ctx.arc(rp.x, rp.y, o, 0, Math.PI * 2);
+        ctx.stroke();
+      }
       if (pl.seat === vs.seat) {
         ctx.strokeStyle = '#F4F1EA'; ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.arc(rp.x, rp.y, 7, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.arc(rp.x, rp.y, pl.team >= 0 ? 10 : 7, 0, Math.PI * 2); ctx.stroke();
       }
     }
     ctx.globalAlpha = 1;

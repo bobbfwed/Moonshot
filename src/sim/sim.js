@@ -1,10 +1,12 @@
-// The rules of Moonshot: a match of rounds for 2 to 8 seats on a world with terrain.
+// The rules of Moonshot: a match for 2 to 8 seats on a world with terrain, in one of the game modes
+// (src/sim/modes.js), free-for-all or in two teams.
 // Deterministic: the same seed, rules and commands give the same state, step for step. Nothing
 // here reads a clock, sets a timer or calls Math.random, and the state is plain JSON-safe data,
 // so the host can hash it, copy it and send parts of it. The world (rules.world, rules.worldSeed)
 // is built from its id and seed (src/sim/worlds.js) and kept outside the state.
 //
-//   createMatch({ seed, seats, rules })   a new match; seats: [{ kind: 'human' | 'bot' }, ...]
+//   createMatch({ seed, seats, rules })   a new match; seats: [{ kind: 'human' | 'bot', team, level }, ...]
+//                                         (team 0 or 1 when rules.teams; level 'easy' | 'normal' | 'hard' for bots)
 //   step(state, commands)                 one fixed step (C.DT); returns that step's events
 //   setSeatKind(state, seat, kind)        a person leaves (bot takes over) or takes a bot's seat
 //
@@ -18,18 +20,24 @@
 // Commands are only obeyed during play, from living people in human seats.
 //
 // Events (plain data, each with `type` and `tick`): thrown, landed, hit, pickup, eliminated,
-// meteorWarn, meteorLand, phase (countdown / play / roundEnd / matchEnd).
+// respawn, sudden, meteorWarn, meteorLand, phase (countdown / play / roundEnd / matchEnd).
 //
-// A round: countdown (rules.countdown s), play until one player is left or rules.roundTime s
-// pass (most lives wins; ties share the round), then roundEnd (rules.roundEndPause s) and the
-// next round. The first to rules.roundWins round wins, alone at the top, takes the match.
-import { C, DEFAULT_RULES, RULE_LIMITS, ticksFor } from './constants.js';
+// Last One Standing: a round is a countdown (rules.countdown s), play until one player (or, in
+// team play, one team) is left or rules.roundTime s pass (most lives wins; ties share the round),
+// then roundEnd (rules.roundEndPause s) and the next round. The first to rules.roundWins round
+// wins, alone at the top, takes the match.
+// Respawn: a countdown, then one period of rules.matchTime s. A hit player is gone for
+// C.RESPAWN_DELAY s and comes back far from everyone; hits score (src/sim/modes.js POINTS). The
+// first to rules.scoreTarget (if set), or the leader when the clock runs out, wins; a tie at the
+// clock plays on until someone (or one team) leads alone ("sudden death").
+import { C, DEFAULT_RULES, RULE_LIMITS, TEAM_NONE, ticksFor } from './constants.js';
 import { rand, randUnit, norm, len, cross, finite3, anyPerp, tangentOf, tangentToward, slide } from './vec.js';
 import { rockStep, rockContact, CONTACT, handRadius } from './physics.js';
-import { createBot, botInput } from './bots.js';
+import { createBot, botInput, botRespawned, botWasHit, isLevel, DEFAULT_LEVEL } from './bots.js';
 import { worldOfRules, isWorldId, ringClear, spherePoints } from './worlds.js';
 import { height, zoneAt, blockedAt, freePoint, onMainRegion, ZONE } from './terrain.js';
 import { walkStep, setWalkTarget, stopWalk } from './walk.js';
+import { isModeId, modeOf, hitPoints } from './modes.js';
 
 export const PHASES = Object.freeze(['countdown', 'play', 'roundEnd', 'matchEnd']);
 export const SEAT_KINDS = Object.freeze(['human', 'bot']);
@@ -68,8 +76,10 @@ export function makeRules(over) {
       r[k] = Math.min(hi, Math.max(lo, v));
     }
     if (isWorldId(over.world)) r.world = over.world;
+    if (isModeId(over.mode)) r.mode = over.mode;
+    if (typeof over.teams === 'boolean') r.teams = over.teams;
   }
-  for (const k of ['roundWins', 'lives', 'rocksPerSeat', 'startCarried']) r[k] = Math.round(r[k]);
+  for (const k of ['roundWins', 'lives', 'rocksPerSeat', 'startCarried', 'scoreTarget']) r[k] = Math.round(r[k]);
   r.worldSeed = Math.round(r.worldSeed) >>> 0;
   return r;
 }
@@ -78,10 +88,14 @@ export function makeRules(over) {
 const worldOfState = (state) => worldOfRules(state.rules);
 
 /** A player record for a seat. Positions are set when a round starts. */
-function newPlayer(seat, kind) {
+function newPlayer(seat, kind, team = TEAM_NONE, level = DEFAULT_LEVEL) {
   return {
     seat,
     kind,
+    team,                  // TEAM_NONE (free-for-all), 0 or 1
+    level,                 // how strong the seat's computer player is (when it has one)
+    score: 0,              // Respawn: points, whole match
+    respawnT: 0,           // Respawn: s until a hit player comes back (0 while in play)
     u: [0, 0, 1],          // unit vector to the player's feet
     gh: 0,                 // ground height under the feet
     facing: [1, 0, 0],     // unit tangent (direction marker)
@@ -134,10 +148,15 @@ export function createMatch({ seed = 1, seats = [], rules = null } = {}) {
     phaseEndTick: 0,       // when the phase ends (in play: the time limit); -1 for never
     round: 0,
     playStartTick: 0,
-    winners: [],           // seats that won the round just ended
-    endReason: '',         // 'last' (one left) or 'time'
+    winners: [],           // seats that won the round just ended (Respawn: the match)
+    endReason: '',         // 'last' (one left), 'time', 'target' (Respawn: the score target), 'sudden'
     matchWinners: [],
-    players: seats.map((s, i) => newPlayer(i, s && s.kind === 'bot' ? 'bot' : 'human')),
+    sudden: false,         // Respawn: tied when the clock ran out; the next lead alone wins
+    scoreVer: 0,           // Respawn: counts score changes, so the end is only looked for after one...
+    scoreSeen: 0,          // ...and this is the count it was last looked at
+    players: seats.map((s, i) => newPlayer(i, s && s.kind === 'bot' ? 'bot' : 'human',
+      r.teams ? (s && (s.team === 0 || s.team === 1) ? s.team : i % 2) : TEAM_NONE,
+      s && isLevel(s.level) ? s.level : DEFAULT_LEVEL)),
     rocks: [],
   };
   for (let i = 0; i < seats.length * r.rocksPerSeat; i++) state.rocks.push(newRock(i));
@@ -267,9 +286,9 @@ function startRound(state) {
     placePlayer(W, pl, spawns[pl.seat]);
     stopWalk(pl);
     pl.moveDir = null; pl.aiming = false; pl.aimPower = 0;
-    pl.lives = r.lives; pl.invuln = 0; pl.carried = 0; pl.alive = true;
+    pl.lives = r.lives; pl.invuln = 0; pl.carried = 0; pl.alive = true; pl.respawnT = 0;
     pl.lastThrowT = -99; pl.pendingThrow = null; pl.outAt = -1; pl.place = 0; pl.digRock = -1; pl.digT = 0;
-    pl.bot = pl.kind === 'bot' ? createBot(pl.seat, (state.seed + state.round * 7919) >>> 0, state.t) : null;
+    pl.bot = pl.kind === 'bot' ? createBot(pl.seat, (state.seed + state.round * 7919) >>> 0, state.t, { level: pl.level }) : null;
   }
   // Each player starts holding startCarried rocks, with a couple on the ground nearby and the
   // rest scattered at random, all on free ground.
@@ -301,11 +320,11 @@ function startRound(state) {
   }
 }
 
-/** The countdown is over: play starts and the round clock runs. */
+/** The countdown is over: play starts and the clock runs (a round's, or Respawn's one period). */
 function beginPlay(state) {
   state.phase = 'play';
   state.playStartTick = state.tick;
-  state.phaseEndTick = state.tick + ticksFor(state.rules.roundTime);
+  state.phaseEndTick = state.tick + ticksFor(modeOf(state.rules).rounds ? state.rules.roundTime : state.rules.matchTime);
   emit(state, { type: 'phase', phase: 'play', round: state.round });
 }
 
@@ -338,16 +357,14 @@ function loseRock(state, W, rock) {
   emit(state, { type: 'meteorWarn', rock: rock.id, at: rock.mp.slice(), delay: C.METEOR_DELAY });
 }
 
-/** A player loses their last life: out until the next round, rocks dropped around them. */
-function knockOut(state, W, pl) {
+/** A player leaves play (out of lives, or gone until he respawns): still, rocks dropped around him. */
+function takeOut(state, W, pl) {
   pl.alive = false;
   stopWalk(pl);
   pl.aiming = false; pl.moveDir = null; pl.pendingThrow = null; pl.aimPower = 0;
   pl.vel[0] = 0; pl.vel[1] = 0; pl.vel[2] = 0;
+  pl.digRock = -1; pl.digT = 0;
   pl.outAt = state.t;
-  let alive = 0;
-  for (const o of state.players) if (o.alive) alive++;
-  pl.place = alive + 1;
   // Drop carried rocks around the body so the supply stays conserved.
   for (const rock of state.rocks) {
     if (rock.mode === 'held' && rock.holder === pl.seat) {
@@ -355,7 +372,82 @@ function knockOut(state, W, pl) {
     }
   }
   pl.carried = 0;
+}
+
+/** A player loses their last life: out until the next round. */
+function knockOut(state, W, pl) {
+  takeOut(state, W, pl);
+  let alive = 0;
+  for (const o of state.players) if (o.alive) alive++;
+  pl.place = alive + 1;
   emit(state, { type: 'eliminated', seat: pl.seat, place: pl.place });
+}
+
+/** Respawn: a hit player vanishes and comes back after C.RESPAWN_DELAY s. */
+function vanish(state, W, pl) {
+  takeOut(state, W, pl);
+  pl.respawnT = C.RESPAWN_DELAY;
+  emit(state, { type: 'eliminated', seat: pl.seat, place: 0, back: C.RESPAWN_DELAY });
+}
+
+/** Good ground to come back on (free, on the main region, level enough, no hazard): grid point indexes, once per world. */
+function respawnNodes(W) {
+  if (!W.respawnNodes) {
+    const nav = W.nav, out = [], u = [0, 0, 0];
+    for (let i = 0; i < nav.n; i++) {
+      if (!nav.free[i] || nav.comp[i] !== nav.mainComp) continue;
+      u[0] = nav.pos[i * 3]; u[1] = nav.pos[i * 3 + 1]; u[2] = nav.pos[i * 3 + 2];
+      const h = nav.height[i];
+      if (h < SPAWN.H_MIN || h > SPAWN.H_MAX || zoneAt(W, u) !== ZONE.NONE || blockedAt(W, u, SPAWN.CLEAR)) continue;
+      out.push(i);
+    }
+    W.respawnNodes = out;
+  }
+  return W.respawnNodes;
+}
+
+/**
+ * Where a player comes back: of the good ground (respawnNodes), the point farthest from every
+ * other player in play, less a penalty for being under a flying rock or a meteor's target.
+ * Deterministic (no random numbers): the same state gives the same point.
+ */
+function respawnPoint(state, W, pl) {
+  const nodes = respawnNodes(W);
+  const pos = W.nav.pos, R = W.radius;
+  let best = -1, bestScore = -Infinity;
+  for (let n = 0; n < nodes.length; n++) {
+    const i = nodes[n];
+    const x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
+    let near = Math.PI * R;
+    for (const o of state.players) {
+      if (o === pl || !o.alive) continue;
+      const d = R * Math.acos(Math.max(-1, Math.min(1, x * o.u[0] + y * o.u[1] + z * o.u[2])));
+      if (d < near) near = d;
+    }
+    let penalty = 0;
+    for (const rk of state.rocks) {
+      let px, py, pz;
+      if (rk.mode === 'flying') { px = rk.p[0]; py = rk.p[1]; pz = rk.p[2]; } else if (rk.mode === 'incoming' && rk.mp) { px = rk.mp[0]; py = rk.mp[1]; pz = rk.mp[2]; } else continue;
+      const l = Math.sqrt(px * px + py * py + pz * pz) || 1;
+      const d = R * Math.acos(Math.max(-1, Math.min(1, (x * px + y * py + z * pz) / l)));
+      if (d < C.RESPAWN_ROCK_CLEAR) penalty += C.RESPAWN_ROCK_CLEAR - d;
+    }
+    // Far enough from everyone comes first; then away from rocks; then farther still.
+    const score = (near >= C.RESPAWN_FAR ? 1000 : 0) + Math.min(near, C.RESPAWN_FAR * 2) - 2 * penalty;
+    if (score > bestScore) { bestScore = score; best = i; }
+  }
+  if (best < 0) return randomGround(state, W);
+  return [pos[best * 3], pos[best * 3 + 1], pos[best * 3 + 2]];
+}
+
+/** Respawn: the player is back in play at a safe spot, briefly unhittable, empty-handed. */
+function respawn(state, W, pl) {
+  placePlayer(W, pl, respawnPoint(state, W, pl));
+  stopWalk(pl);
+  pl.moveDir = null; pl.aiming = false; pl.aimPower = 0; pl.pendingThrow = null;
+  pl.alive = true; pl.respawnT = 0; pl.invuln = C.RESPAWN_INVULN; pl.outAt = -1;
+  if (pl.bot) botRespawned(pl.bot, state.t);
+  emit(state, { type: 'respawn', seat: pl.seat, at: pl.u.slice() });
 }
 
 /**
@@ -443,8 +535,11 @@ function applyBotInput(state, W, pl, inp) {
   if (finite3(inp.throwDir) && Number.isFinite(inp.throwSpeed)) tryThrow(state, W, pl, inp.throwDir, inp.throwSpeed, 0);
 }
 
-/** A rock hits a player: a life lost, a short invulnerability, the rock dropped. */
-function hitPlayer(state, W, pl, rock) {
+/** A seat's team (TEAM_NONE in free-for-all), for hitPoints. */
+const teamOfSeat = (state) => (s) => (state.players[s] ? state.players[s].team : TEAM_NONE);
+
+/** Last One Standing: a life lost, a short invulnerability, the rock dropped; out at no lives. */
+function hitLms(state, W, pl, rock) {
   pl.lives--;
   pl.invuln = C.INVULN_TIME;
   const owner = rock.owner;
@@ -452,6 +547,37 @@ function hitPlayer(state, W, pl, rock) {
   emit(state, { type: 'hit', seat: pl.seat, by: owner, rock: rock.id, meteor: rock.meteor, at: rock.p.slice(), lives: Math.max(0, pl.lives) });
   dropRockAt(W, rock, rock.p);
   if (pl.lives <= 0) { pl.lives = 0; knockOut(state, W, pl); }
+}
+
+/** Respawn: the thrower scores (src/sim/modes.js POINTS), the rock drops, the player vanishes for a moment. */
+function hitRespawn(state, W, pl, rock) {
+  const owner = rock.owner;
+  const thrower = owner >= 0 ? state.players[owner] : null;
+  if (thrower) {
+    thrower.score += hitPoints(owner, pl.seat, rock.meteor, teamOfSeat(state));
+    if (owner !== pl.seat) thrower.hits++;
+    state.scoreVer++;
+  }
+  emit(state, { type: 'hit', seat: pl.seat, by: owner, rock: rock.id, meteor: rock.meteor, at: rock.p.slice(), lives: pl.lives, score: thrower ? thrower.score : 0 });
+  dropRockAt(W, rock, rock.p);
+  vanish(state, W, pl);
+}
+
+/**
+ * What differs between the modes (src/sim/modes.js), one entry per mode id:
+ *   hit(state, W, player, rock)   a rock has hit a player in play
+ *   checkEnd(state)               after each step of play: has the round or match ended?
+ */
+const MODE_RULES = {
+  lms: { hit: hitLms, checkEnd: checkRoundEnd },
+  respawn: { hit: hitRespawn, checkEnd: checkMatchEndRespawn },
+};
+const modeRules = (state) => MODE_RULES[modeOf(state.rules).id];
+
+/** A rock hits a player: the mode decides what that costs; a computer player remembers who threw it. */
+function hitPlayer(state, W, pl, rock) {
+  if (pl.bot && rock.owner >= 0 && rock.owner !== pl.seat) botWasHit(pl.bot, rock.owner, state.t);
+  modeRules(state).hit(state, W, pl, rock);
 }
 
 /** What step() returns when nothing happened (shared, so a quiet step makes no new list). */
@@ -490,7 +616,14 @@ function stepInner(state, commands) {
     }
     for (let i = 0; i < players.length; i++) {
       const pl = players[i];
-      if (!pl.alive) continue;
+      if (!pl.alive) {
+        // Respawn: a hit player comes back when his time is up.
+        if (pl.respawnT > 0) {
+          pl.respawnT = Math.max(0, pl.respawnT - dt);
+          if (pl.respawnT <= 1e-9) respawn(state, W, pl);
+        }
+        continue;
+      }
       const q = pl.pendingThrow;
       if (q) {
         if (state.t > q.until || pl.carried <= 0 || pl.kind !== 'human') pl.pendingThrow = null;
@@ -589,47 +722,81 @@ function stepInner(state, commands) {
 
   state.tick++;
   state.t = state.tick * dt;
-  if (play) checkRoundEnd(state);
+  if (play) modeRules(state).checkEnd(state);
   else if (state.phase === 'countdown' && state.tick >= state.phaseEndTick) beginPlay(state);
   else if (state.phase === 'roundEnd' && state.tick >= state.phaseEndTick) startRound(state);
 }
 
-/** Ends the round if one player (or nobody) is left or time is up, and scores it. */
+/**
+ * The sides of a match: each player alone in free-for-all, or the teams. A side is the key that
+ * players on it share: their seat, or their team. Returns the side keys present, in order.
+ */
+const sideOf = (state, pl) => (state.rules.teams ? pl.team : pl.seat);
+function sidesPresent(state) {
+  const out = [];
+  for (const pl of state.players) { const k = sideOf(state, pl); if (!out.includes(k)) out.push(k); }
+  return out;
+}
+/** Every seat on any of the given sides. */
+const seatsOfSides = (state, sides) => state.players.filter((p) => sides.includes(sideOf(state, p))).map((p) => p.seat);
+
+/**
+ * Last One Standing: ends the round if one side (a player, or a team) or nobody is left, or time
+ * is up, and scores it. Every member of a winning team gets the round win.
+ */
 function checkRoundEnd(state) {
   const players = state.players;
-  let aliveN = 0;
-  for (let i = 0; i < players.length; i++) if (players[i].alive) aliveN++;
+  const teams = state.rules.teams;
+  let aliveN = 0, aliveSides = 0, sideMask = 0;
+  for (let i = 0; i < players.length; i++) {
+    const pl = players[i];
+    if (!pl.alive) continue;
+    aliveN++;
+    const bit = 1 << (teams ? pl.team : pl.seat);
+    if (!(sideMask & bit)) { sideMask |= bit; aliveSides++; }
+  }
   const timeUp = state.tick >= state.phaseEndTick;
-  if (!(players.length > 1 && aliveN <= 1) && !timeUp) return; // the usual case: nothing to do
+  // The usual case: nothing to do (and nothing made).
+  const contest = teams ? aliveSides <= 1 : players.length > 1 && aliveN <= 1;
+  if (!contest && !timeUp) return;
+  const sides = sidesPresent(state);
+  if (!timeUp && sides.length < 2) return; // one side alone (a test): only the clock ends it
   const alive = players.filter((p) => p.alive);
-  let winners = null;
-  if (players.length > 1 && alive.length <= 1) {
+  let winSides = null;
+  if (contest && sides.length > 1) {
     state.endReason = 'last';
-    if (alive.length === 1) winners = [alive[0].seat];
+    if (alive.length >= 1) winSides = [sideOf(state, alive[0])];
     else {
-      // Everyone left went out in the same step: they share the round.
+      // Everyone left went out in the same step: their sides share the round.
       const lastT = Math.max(...players.map((p) => p.outAt));
-      winners = players.filter((p) => p.outAt === lastT).map((p) => p.seat);
+      winSides = [];
+      for (const p of players) if (p.outAt === lastT && !winSides.includes(sideOf(state, p))) winSides.push(sideOf(state, p));
     }
   } else if (timeUp) {
     state.endReason = 'time';
-    const best = Math.max(...alive.map((p) => p.lives));
-    winners = alive.filter((p) => p.lives === best).map((p) => p.seat);
+    // Most lives left wins (a team's lives added up); ties share the round.
+    const livesOf = (k) => alive.reduce((a, p) => a + (sideOf(state, p) === k ? p.lives : 0), 0);
+    const aliveKeys = [];
+    for (const p of alive) if (!aliveKeys.includes(sideOf(state, p))) aliveKeys.push(sideOf(state, p));
+    const best = Math.max(...aliveKeys.map(livesOf));
+    winSides = aliveKeys.filter((k) => livesOf(k) === best);
   }
-  if (!winners) return;
+  if (!winSides) return;
+  const winners = seatsOfSides(state, winSides);
   state.winners = winners;
   for (const s of winners) players[s].wins++;
   placePlayers(state);
   for (const pl of players) { stopWalk(pl); pl.moveDir = null; pl.aiming = false; pl.aimPower = 0; pl.pendingThrow = null; }
-  // The match is won by the one player at the top with enough round wins. Several tied at the
-  // top with enough wins play another round.
+  // The match is won by the one side at the top with enough round wins (a team's wins are its
+  // members', who all win together). Several tied at the top with enough wins play another round.
+  const winsOf = (k) => players.reduce((a, p) => Math.max(a, sideOf(state, p) === k ? p.wins : -1), -1);
   let best = -1;
-  for (const p of players) best = Math.max(best, p.wins);
-  const leaders = players.filter((p) => p.wins === best);
+  for (const k of sides) best = Math.max(best, winsOf(k));
+  const leaders = sides.filter((k) => winsOf(k) === best);
   if (best >= state.rules.roundWins && leaders.length === 1) {
     state.phase = 'matchEnd';
     state.phaseEndTick = -1;
-    state.matchWinners = [leaders[0].seat];
+    state.matchWinners = seatsOfSides(state, leaders);
     emit(state, { type: 'phase', phase: 'matchEnd', round: state.round, winners: winners.slice(),
       reason: state.endReason, matchWinners: state.matchWinners.slice() });
   } else {
@@ -659,6 +826,76 @@ function placePlayers(state) {
   }
 }
 
+/** A side's score in Respawn: a player's own, or a team's members' added up. */
+function sideScore(state, k) {
+  let s = 0;
+  for (const p of state.players) if (sideOf(state, p) === k) s += p.score;
+  return s;
+}
+
+/**
+ * Respawn: ends the match when a side reaches the score target, or the clock runs out with one
+ * side ahead; a tie at the clock plays on ("sudden death") until one side leads alone.
+ */
+function checkMatchEndRespawn(state) {
+  const r = state.rules;
+  const timeUp = state.phaseEndTick >= 0 && state.tick >= state.phaseEndTick;
+  // Most steps change no score: look further only when the clock ran out, or a score changed and
+  // might decide it (and make nothing on the steps in between).
+  if (!timeUp && state.scoreSeen === state.scoreVer) return;
+  state.scoreSeen = state.scoreVer;
+  let top = -Infinity;
+  if (r.teams) {
+    let a = 0, b = 0;
+    for (const p of state.players) { if (p.team === 0) a += p.score; else if (p.team === 1) b += p.score; }
+    top = Math.max(a, b);
+  } else for (const p of state.players) if (p.score > top) top = p.score;
+  if (!timeUp && !state.sudden && !(r.scoreTarget > 0 && top >= r.scoreTarget)) return;
+  const sides = sidesPresent(state);
+  top = -Infinity;
+  for (const k of sides) top = Math.max(top, sideScore(state, k));
+  const leaders = sides.filter((k) => sideScore(state, k) === top);
+  let reason = '';
+  if (leaders.length === 1 && r.scoreTarget > 0 && top >= r.scoreTarget) reason = 'target';
+  else if (leaders.length === 1 && state.sudden) reason = 'sudden';
+  else if (timeUp && !state.sudden) {
+    if (leaders.length === 1) reason = 'time';
+    else {
+      state.sudden = true;
+      state.phaseEndTick = -1;
+      emit(state, { type: 'sudden' });
+      return;
+    }
+  }
+  if (!reason) return;
+  state.endReason = reason;
+  state.winners = seatsOfSides(state, leaders);
+  state.matchWinners = state.winners.slice();
+  placeByScore(state);
+  for (const pl of state.players) { stopWalk(pl); pl.moveDir = null; pl.aiming = false; pl.aimPower = 0; pl.pendingThrow = null; }
+  state.phase = 'matchEnd';
+  state.phaseEndTick = -1;
+  emit(state, { type: 'phase', phase: 'matchEnd', round: state.round, winners: state.winners.slice(),
+    reason, matchWinners: state.matchWinners.slice() });
+}
+
+/** Respawn's places: by side score (a team's total), then by the player's own score; equals share. */
+function placeByScore(state) {
+  const key = (p) => [sideScore(state, sideOf(state, p)), p.score];
+  const order = state.players.slice().sort((a, b) => {
+    const ka = key(a), kb = key(b);
+    return kb[0] - ka[0] || kb[1] - ka[1] || a.seat - b.seat;
+  });
+  let place = 1;
+  for (let i = 0; i < order.length; i++) {
+    if (i > 0) {
+      const ka = key(order[i - 1]), kb = key(order[i]);
+      if (ka[0] !== kb[0] || ka[1] !== kb[1]) place = i + 1;
+    }
+    order[i].place = place;
+  }
+}
+
 /**
  * Swaps a seat between a person and a bot, mid-match. A bot that takes over starts thinking at
  * once; a person who takes over starts standing still. Returns false for a bad seat or kind.
@@ -670,7 +907,7 @@ export function setSeatKind(state, seat, kind) {
   pl.kind = kind;
   pl.pendingThrow = null; pl.aiming = false; pl.aimPower = 0;
   if (kind === 'bot') {
-    pl.bot = createBot(seat, (state.seed ^ Math.imul(state.tick + 1, 2654435761)) >>> 0, state.t);
+    pl.bot = createBot(seat, (state.seed ^ Math.imul(state.tick + 1, 2654435761)) >>> 0, state.t, { level: pl.level });
     pl.bot.nextThink = state.t;
   } else {
     pl.bot = null;

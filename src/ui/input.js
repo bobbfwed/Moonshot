@@ -6,12 +6,17 @@
 // total distance moved, both while moving and again on release (a release with no move event in
 // between, from a busy frame, is still a drag); move/up/cancel are listened for on the window,
 // so they are never lost when the pointer crosses the HUD; and a second finger is ignored.
+// A quick press that never got as far as a throw can go (DRAG_CANCEL) is a tap too: a hurried
+// thumb often slides a few pixels, and that used to be taken as a cancelled throw, so the walk was
+// lost (and, holding a rock, the walk under way stopped). A drag starts aiming, and stops a walk,
+// only once it is long enough to throw.
 // The drag-to-power mapping is non-linear with a sticky detent at ring speed.
 import { C, CIRCULAR_SPEED } from '../sim/index.js';
 
 /** Input tuning (pixels are CSS pixels). */
 export const INPUT = Object.freeze({
-  TAP_SLOP: 8,              // px: more movement than this makes a drag
+  TAP_SLOP: 8,              // px: more movement than this makes a drag...
+  TAP_MAX_MS: 280,          // ...unless the press was this short and never reached DRAG_CANCEL: a tap
   DRAG_CANCEL: 26,          // px: shorter drags cancel the throw
   DRAG_FULL_FRAC: 0.5,      // drag length for full power, as a fraction of min(w, h)
   DRAG_FULL_MIN: 130,
@@ -62,7 +67,7 @@ function uFromSpeed(v) {
  * Returns the input state the HUD draws, and dispose() to remove every listener.
  */
 export function createInput({ canvas, render, actions }) {
-  const ptr = { id: null, x0: 0, y0: 0, x: 0, y: 0, dragging: false, cancelled: false };
+  const ptr = { id: null, x0: 0, y0: 0, x: 0, y: 0, dragging: false, cancelled: false, t0: 0, maxLen: 0, noRock: false, flashed: false };
   const aim = { active: false, dir: [0, 0, 1], speed: 0, len: 0, valid: false, detent: false };
   const power = { usable: 200, curve: 186, ringPx: 0, detent: INPUT.DETENT_PX };
   const keys = Object.create(null);
@@ -108,15 +113,25 @@ export function createInput({ canvas, render, actions }) {
     if (aim.valid) render.dragToDir(u, dx, dy, aim.dir);
   }
 
-  /** A drag has begun: aim if you hold a rock, else say why not. */
+  /**
+   * A drag has begun: aim if you hold a rock (the aim is sent, and stops any walk, once the drag is
+   * long enough to throw); with no rock, say why not once the drag is that long.
+   */
   function startAim() {
     if (!actions.canAct()) return;
-    if (actions.carried() <= 0) { actions.noRock(); return; }
+    if (actions.carried() <= 0) { ptr.noRock = true; noRockOnce(); return; }
     aim.active = true;
     state.showMarker = false;
     computeAim();
     if (aim.valid) actions.aim(aim.dir);
-    else actions.stop(); // aiming stops any walk at once
+  }
+
+  /** The 'no rock' signal, once per press, when the drag has got as long as a throw. */
+  function noRockOnce() {
+    if (ptr.noRock && !ptr.flashed && Math.hypot(ptr.x - ptr.x0, ptr.y - ptr.y0) >= INPUT.DRAG_CANCEL) {
+      ptr.flashed = true;
+      actions.noRock();
+    }
   }
 
   /** Drops the current aim (Esc, a lost pointer, pause). */
@@ -157,12 +172,14 @@ export function createInput({ canvas, render, actions }) {
     ptr.id = e.pointerId;
     ptr.x0 = ptr.x = e.clientX; ptr.y0 = ptr.y = e.clientY;
     ptr.dragging = false; ptr.cancelled = false;
+    ptr.t0 = e.timeStamp; ptr.maxLen = 0; ptr.noRock = false; ptr.flashed = false;
     try { canvas.setPointerCapture(e.pointerId); } catch { /* window listeners cover it */ }
     e.preventDefault();
   }
   /** Tracks the pointer; becomes a drag past TAP_SLOP. */
   function trackDrag(x, y) {
     ptr.x = x; ptr.y = y;
+    ptr.maxLen = Math.max(ptr.maxLen, Math.hypot(ptr.x - ptr.x0, ptr.y - ptr.y0));
     if (!ptr.dragging && Math.hypot(ptr.x - ptr.x0, ptr.y - ptr.y0) > INPUT.TAP_SLOP) {
       ptr.dragging = true;
       startAim();
@@ -172,13 +189,21 @@ export function createInput({ canvas, render, actions }) {
     if (e.pointerId !== ptr.id) return;
     trackDrag(e.clientX, e.clientY);
     if (aim.active) { computeAim(); if (aim.valid) actions.aim(aim.dir); }
+    else if (ptr.noRock) noRockOnce();
     if (e.cancelable) e.preventDefault();
   }
   function onPointerUp(e) {
     if (e.pointerId !== ptr.id) return;
     trackDrag(e.clientX, e.clientY);   // decides drag vs tap from the release point too
-    if (!ptr.dragging) tapWalk(ptr.x, ptr.y);
-    else if (aim.active && !ptr.cancelled) releaseThrow();
+    const quick = e.timeStamp - ptr.t0 < INPUT.TAP_MAX_MS && ptr.maxLen < INPUT.DRAG_CANCEL;
+    if (!ptr.dragging || (quick && !ptr.cancelled)) {
+      // A tap (or a quick slip that never reached a throw): an aim it began never went out, so
+      // there is nothing to take back; the walk replaces it.
+      if (aim.active && aim.valid) actions.cancelAim();
+      aim.active = false;
+      tapWalk(ptr.x0, ptr.y0);
+    } else if (aim.active && !ptr.cancelled) releaseThrow();
+    else if (ptr.noRock) noRockOnce();
     aim.active = false; aim.valid = false;
     endPointer(e);
   }

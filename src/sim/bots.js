@@ -4,35 +4,84 @@
 // (player.bot) and its random numbers come from its own seeded generator, so bots are
 // deterministic too. They aim with the shared integrator and contact test, so they know the
 // terrain and the moon, and prefer shots that actually arrive.
+// How strong a bot is comes from its level (LEVELS: easy, normal, hard), plain data: how fast it
+// reacts and how often it dodges, how often it throws, how well it aims, whether it tries ring
+// shots and runs for shelter, and how it picks whom to throw at. Every level spreads its attention
+// over its opponents, prefers whoever hit it last, never aims at a team-mate and drops a throw
+// whose path passes close to one. Nothing in the choice of target looks at whether a seat is a
+// person or a computer player: no level gangs up on people.
 import { C } from './constants.js';
 import { rand, randGauss, randUnit, norm, len, scale, add, cross, dot, tangentOf, tangentToward,
   slide, anyPerp, surfaceDist } from './vec.js';
 import { rockStep, rockContact, findThreats, CONTACT } from './physics.js';
 import { height, blockedAt, nearestNode } from './terrain.js';
+import { modeOf } from './modes.js';
 
-/** Bot tuning. Speeds are shares of the world's ring speed. */
+/**
+ * The levels. Times in seconds; distances in world units.
+ *   reaction   [min, max] delay before reacting to a threat it noticed
+ *   dodge      share of noticed threats it reacts to at all
+ *   think      [min, max] time between decisions
+ *   rest       [min, max] extra pause after each throw (how often it throws)
+ *   aim        [min, max] time spent visibly aiming before release
+ *   angleNoise sd of its aim direction error (radians)
+ *   speedNoise relative sd of its power error
+ *   acceptMiss it throws only if the best predicted pass is this close
+ *   lead       share of a target's movement it allows for
+ *   rings      tries ring shots the long way round (and near-circular shots)
+ *   shelter    share of threats overhead it meets by running for low ground (where there is some)
+ *   revenge    preference (units of distance) for whoever hit it last, for REVENGE_TIME
+ *   spread     penalty (units) for each recent throw at the same target
+ *   leader     preference (units) per life a target has above the fewest (Last One Standing)
+ *   gang       penalty (units) for each other computer player already aiming at the same target:
+ *              nobody is piled on, people or computer players alike
+ *   passive    penalty (units) for a target that has thrown nothing for PASSIVE_TIME: it deals first
+ *              with whoever is in the fight (by what a player does, never by who he is)
+ */
+export const LEVELS = Object.freeze({
+  easy: Object.freeze({
+    reaction: [0.5, 0.8], dodge: 0.6, think: [0.65, 0.95], rest: [1.3, 2.1], aim: [0.85, 1.2],
+    angleNoise: 0.085, speedNoise: 0.036, acceptMiss: 1.05, lead: 0.6, rings: false, shelter: 0,
+    revenge: 8, spread: 5, leader: 0, gang: 8, passive: 10,
+  }),
+  normal: Object.freeze({
+    reaction: [0.42, 0.7], dodge: 0.67, think: [0.55, 0.85], rest: [1.1, 1.8], aim: [0.75, 1.05],
+    angleNoise: 0.075, speedNoise: 0.032, acceptMiss: 1.15, lead: 0.8, rings: true, shelter: 0.3,
+    revenge: 8, spread: 5, leader: 1, gang: 8, passive: 6,
+  }),
+  hard: Object.freeze({
+    reaction: [0.38, 0.6], dodge: 0.74, think: [0.45, 0.7], rest: [0.9, 1.5], aim: [0.65, 0.95],
+    angleNoise: 0.066, speedNoise: 0.028, acceptMiss: 1.25, lead: 1, rings: true, shelter: 0.5,
+    revenge: 6, spread: 3, leader: 3, gang: 4, passive: 0,
+  }),
+});
+/** Level ids, weakest first. */
+export const LEVEL_IDS = Object.freeze(Object.keys(LEVELS));
+/** The level a computer seat gets unless told otherwise. */
+export const DEFAULT_LEVEL = 'normal';
+/** True if `id` names a level. */
+export const isLevel = (id) => typeof id === 'string' && Object.prototype.hasOwnProperty.call(LEVELS, id);
+const levelOf = (bot) => LEVELS[bot.level] || LEVELS[DEFAULT_LEVEL];
+
+/** Bot tuning shared by every level (LEVELS holds what differs). Speeds are shares of the world's ring speed. */
 export const BOT = Object.freeze({
-  REACTION_MIN: 0.3,          // s before a bot reacts to a threat it noticed
-  REACTION_MAX: 0.5,
-  THINK_MIN: 0.35,            // s between decisions
-  THINK_MAX: 0.55,
   THREAT_HORIZON: 1.5,        // look-ahead for dodging (s)
   THREAT_RADIUS: 1.0,
   THREAT_CHECK_EVERY: 0.1,
   DODGE_TIME: 0.9,            // s spent sidestepping
-  AIM_MIN: 0.55,              // s spent visibly aiming before release
-  AIM_MAX: 0.95,
   SEARCH_SPEEDS: 12,          // coarse power values searched along the direct line
   SEARCH_TOP: 1.05,           // ...up to this share of ring speed (drops and near-circular shots)
+  NO_RING_TOP: 0.97,          // ...or this share for a level that tries no ring shots
   REVERSE: [0.985, 1.0, 1.015, 1.03], // ring-ish speeds tried the long way round
   REFINE_ITERS: 6,
-  ACCEPT_MISS: 1.3,           // throw only if the best predicted pass is this close
-  SPEED_NOISE: 0.012,         // relative sd of power error
-  ANGLE_NOISE: 0.035,         // sd of aim direction error (rad, about 2 degrees)
   TARGET_LEAD_MAX: 1.5,       // s of target movement the bot extrapolates
   GRAB_SECOND_DIST: 3.5,      // fetch a 2nd rock first if one is this close
   APPROACH_STEP: 4,           // units to walk toward a target that is out of reach
-  LEADER_WEIGHT: 3,           // preference for targets with more lives
+  REVENGE_TIME: 12,           // s a bot remembers who last threw at it (or hit it)
+  PASSIVE_TIME: 10,           // s without a throw after which a player counts as passive
+  RECENT_DECAY: 0.6,          // each throw, earlier throws at each target count this much less
+  TARGET_JITTER: 3,           // units of random preference, so choices vary
+  FRIENDLY_CLEAR: 1.6,        // a throw whose path passes this close to a team-mate is dropped
   EVAL_STOP_MARGIN: 4,        // stop evaluating a candidate throw once it is this much past its best pass
   EVAL_TIME: 9,               // s of flight looked at per candidate
   FIRST_THINK_MIN: 0.6,
@@ -42,15 +91,23 @@ export const BOT = Object.freeze({
   IDLE_TIME: 3,               // nothing to do for this long: wander a little
   SHELTER_DEPTH: -1.3,        // ground this low hides from ring shots...
   SHELTER_RANGE: 4.5,         // ...and is worth running to if this close (units)
-  SHELTER_CHANCE: 0.5,        // share of threats met by running for shelter (when there is one)
 });
 
-/** A fresh bot brain for a seat, starting to think a moment after time t0. */
+/** A random number in [range[0], range[1]) from the bot's own generator. */
+const between = (bot, range) => range[0] + rand(bot) * (range[1] - range[0]);
+
+/** A fresh bot brain for a seat, starting to think a moment after time t0. opts: { level, skill }. */
 export function createBot(seat, seed, t0 = 0, opts = {}) {
   const bot = {
     seat,
     rng: ((seed >>> 0) * 2246822519 + (seat + 1) * 3266489917) >>> 0,
-    skill: opts.skill != null ? opts.skill : 1, // multiplies aim noise (1 = default)
+    level: isLevel(opts.level) ? opts.level : DEFAULT_LEVEL,
+    skill: opts.skill != null ? opts.skill : 1, // multiplies aim noise (1 = the level's own)
+    foe: -1,                // who hit it last, and when
+    foeT: -99,
+    recent: [0, 0, 0, 0, 0, 0, 0, 0], // recent throws at each seat (decaying)
+    ignored: -1,            // a threatening rock it did not notice (not looked at again)
+    shelter: null,          // low ground it is running to, or null
     nextThink: 0,
     nextThreatCheck: 0,
     plan: null,             // { dir, speed, miss, target } while aiming
@@ -69,17 +126,37 @@ export function createBot(seat, seed, t0 = 0, opts = {}) {
   return bot;
 }
 
+/** The bot's player was hit by `by` at time t: it will prefer that player as a target for a while. */
+export function botWasHit(bot, by, t) {
+  bot.foe = by;
+  bot.foeT = t;
+}
+
+/** The bot's player is back in play after a respawn: it forgets what it was doing, not who hit it. */
+export function botRespawned(bot, t) {
+  bot.plan = null;
+  bot.dodgeAt = -1;
+  bot.dodgeUntil = 0;
+  bot.shelter = null;
+  bot.goal = null;
+  bot.lastU = null;
+  bot.busyT = t;
+  bot.nextThreatCheck = t;
+  bot.nextThink = t + BOT.FIRST_THINK_MIN * 0.5 + rand(bot) * BOT.FIRST_THINK_MIN;
+}
+
 const ex = [0, 0, 0];
 
 /**
  * Where a player will likely be after `tau` seconds (unit vector, into `out`), from its current
- * movement only, extrapolated at most TARGET_LEAD_MAX seconds.
+ * movement only, extrapolated at most TARGET_LEAD_MAX seconds and scaled by `lead` (a level's
+ * share of the movement it allows for).
  */
-function extrapolateInto(W, pl, tau, out) {
+function extrapolateInto(W, pl, tau, out, lead = 1) {
   out[0] = pl.u[0]; out[1] = pl.u[1]; out[2] = pl.u[2];
   if (!pl.moveDir) return out;
   const sp = pl.vel ? Math.sqrt(pl.vel[0] * pl.vel[0] + pl.vel[1] * pl.vel[1] + pl.vel[2] * pl.vel[2]) : C.WALK_SPEED;
-  let d = sp * Math.min(tau, BOT.TARGET_LEAD_MAX);
+  let d = sp * Math.min(tau, BOT.TARGET_LEAD_MAX) * lead;
   if (pl.target) d = Math.min(d, surfaceDist(pl.u, pl.target, W.radius));
   const a = d / W.radius, c = Math.cos(a), s = Math.sin(a), m = pl.moveDir;
   const x = out[0] * c + m[0] * s, y = out[1] * c + m[1] * s, z = out[2] * c + m[2] * s;
@@ -89,20 +166,28 @@ function extrapolateInto(W, pl, tau, out) {
 }
 
 const ep = [0, 0, 0], ev = [0, 0, 0];
+/** Body centres of the planning bot's team-mates (flat xyz), and how many: set by planThrow. */
+const mates = new Float64Array(3 * 8);
+let mateN = 0;
 
-/** Closest predicted pass of a throw (dir, speed) from `me` to player `tg`, flight stopped by anything it hits. */
-function evalThrow(W, me, tg, dir, speed, t0) {
+/**
+ * Closest predicted pass of a throw (dir, speed) from `me` to player `tg`, flight stopped by
+ * anything it hits. A flight that passes within FRIENDLY_CLEAR of a team-mate first counts as a
+ * miss (Infinity). `lead`: the share of the target's movement allowed for.
+ */
+function evalThrow(W, me, tg, dir, speed, t0, lead) {
   const w = tangentOf(me.u, dir);
   const hr = W.radius + me.gh + C.HAND_HEIGHT;
   ep[0] = me.u[0] * hr; ep[1] = me.u[1] * hr; ep[2] = me.u[2] * hr;
   ev[0] = w[0] * speed; ev[1] = w[1] * speed; ev[2] = w[2] * speed;
   let best = Infinity, lastTau = -1, bx = 0, by = 0, bz = 0;
   const steps = Math.ceil(BOT.EVAL_TIME / C.DT);
+  const fc2 = BOT.FRIENDLY_CLEAR * BOT.FRIENDLY_CLEAR;
   for (let i = 1; i <= steps; i++) {
     rockStep(ep, ev, C.DT, W, t0 + (i - 1) * C.DT);
     const time = i * C.DT;
     if (time - lastTau > 0.05) {
-      extrapolateInto(W, tg, time, ex);
+      extrapolateInto(W, tg, time, ex, lead);
       const br = W.radius + height(W, ex) + C.BODY_CENTRE_HEIGHT;
       bx = ex[0] * br; by = ex[1] * br; bz = ex[2] * br;
       lastTau = time;
@@ -110,6 +195,10 @@ function evalThrow(W, me, tg, dir, speed, t0) {
     const dx = ep[0] - bx, dy = ep[1] - by, dz = ep[2] - bz;
     const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (d < best) best = d;
+    for (let m = 0; m < mateN; m++) {
+      const mx = ep[0] - mates[m * 3], my = ep[1] - mates[m * 3 + 1], mz = ep[2] - mates[m * 3 + 2];
+      if (mx * mx + my * my + mz * mz < fc2) return Infinity;
+    }
     // Past the closest approach and clearly receding: the rest of this flight cannot beat it.
     if (d > best + BOT.EVAL_STOP_MARGIN) break;
     if (rockContact(W, ep, t0 + time) !== CONTACT.NONE) break;
@@ -117,33 +206,48 @@ function evalThrow(W, me, tg, dir, speed, t0) {
   return best;
 }
 
-/** Searches throw powers along the direct line (and ring shots the long way); returns the best plan. */
-function planThrow(W, me, tg, t0) {
+/**
+ * Searches throw powers along the direct line (and, for a level that tries them, ring shots the
+ * long way); returns the best plan. Team-mates' bodies are kept clear of (evalThrow).
+ */
+function planThrow(W, state, me, tg, t0, L) {
+  mateN = 0;
+  if (me.team >= 0) {
+    for (const o of state.players) {
+      if (o === me || !o.alive || o.team !== me.team || mateN >= 8) continue;
+      const r = W.radius + (o.gh != null ? o.gh : height(W, o.u)) + C.BODY_CENTRE_HEIGHT;
+      mates[mateN * 3] = o.u[0] * r; mates[mateN * 3 + 1] = o.u[1] * r; mates[mateN * 3 + 2] = o.u[2] * r;
+      mateN++;
+    }
+  }
   let dir = tangentToward(me.u, tg.u);
-  const lo = W.minThrow, top = W.ring * BOT.SEARCH_TOP;
+  const lo = W.minThrow, top = W.ring * (L.rings ? BOT.SEARCH_TOP : BOT.NO_RING_TOP);
   let bestS = lo, bestD = Infinity, bestDir = dir;
   const n = BOT.SEARCH_SPEEDS;
   for (let k = 0; k < n; k++) {
     // sqrt spacing: denser near circular speed, where range is most sensitive
     const s = lo + (top - lo) * Math.sqrt(k / (n - 1));
-    const d = evalThrow(W, me, tg, dir, s, t0);
+    const d = evalThrow(W, me, tg, dir, s, t0, L.lead);
     if (d < bestD) { bestD = d; bestS = s; }
   }
-  const back = scale(dir, -1);
-  for (const f of BOT.REVERSE) {
-    const d = evalThrow(W, me, tg, back, W.ring * f, t0);
-    if (d < bestD) { bestD = d; bestS = W.ring * f; bestDir = back; }
+  if (L.rings) {
+    const back = scale(dir, -1);
+    for (const f of BOT.REVERSE) {
+      const d = evalThrow(W, me, tg, back, W.ring * f, t0, L.lead);
+      if (d < bestD) { bestD = d; bestS = W.ring * f; bestDir = back; }
+    }
   }
   dir = bestDir;
   // Local refinement around the best coarse value.
   let step = 0.035 * W.ring;
-  for (let it = 0; it < BOT.REFINE_ITERS; it++) {
-    const a = Math.max(W.minThrow, bestS - step), b = Math.min(W.maxThrow, bestS + step);
-    const da = evalThrow(W, me, tg, dir, a, t0), db = evalThrow(W, me, tg, dir, b, t0);
+  for (let it = 0; it < BOT.REFINE_ITERS && bestD < Infinity; it++) {
+    const a = Math.max(W.minThrow, bestS - step), b = Math.min(L.rings ? W.maxThrow : top, bestS + step);
+    const da = evalThrow(W, me, tg, dir, a, t0, L.lead), db = evalThrow(W, me, tg, dir, b, t0, L.lead);
     if (da < bestD) { bestD = da; bestS = a; }
     if (db < bestD) { bestD = db; bestS = b; }
     step *= 0.5;
   }
+  mateN = 0;
   return { dir, speed: bestS, miss: bestD, target: tg.seat };
 }
 
@@ -170,17 +274,37 @@ function nearMeteor(W, state, p) {
   return false;
 }
 
-/** Picks whom to throw at: near, and preferring players with more lives. */
-function chooseTarget(W, bot, state, me) {
+/** True if player `o` is someone the bot's player may throw at: in play, not itself, not a team-mate. */
+export const isOpponent = (me, o) => o.alive && o.seat !== me.seat && !(me.team >= 0 && o.team === me.team);
+
+/**
+ * Picks whom to throw at: near ones first, less so those it has thrown at lately (attention is
+ * spread), more so whoever hit it last, and (for some levels, in Last One Standing) those with
+ * more lives. Never a team-mate; never by whether a seat is a person.
+ */
+export function chooseTarget(W, bot, state, me) {
+  const L = levelOf(bot);
   let best = null, bestCost = Infinity;
   let minLives = state.rules.lives;
-  for (const o of state.players) if (o.alive && o.seat !== me.seat) minLives = Math.min(minLives, o.lives);
+  for (const o of state.players) if (isOpponent(me, o)) minLives = Math.min(minLives, o.lives);
+  const revengeOn = bot.foe >= 0 && state.t - bot.foeT < BOT.REVENGE_TIME;
+  const lives = modeOf(state.rules).lives;
   for (const o of state.players) {
-    if (!o.alive || o.seat === me.seat) continue;
-    const cost = surfaceDist(me.u, o.u, W.radius) - BOT.LEADER_WEIGHT * (o.lives - minLives) + rand(bot) * 3;
+    if (!isOpponent(me, o)) continue;
+    let cost = surfaceDist(me.u, o.u, W.radius) + L.spread * (bot.recent[o.seat] || 0) + rand(bot) * BOT.TARGET_JITTER;
+    if (revengeOn && o.seat === bot.foe) cost -= L.revenge;
+    if (state.t - o.lastThrowT > BOT.PASSIVE_TIME) cost += L.passive;
+    if (lives) cost -= L.leader * (o.lives - minLives);
+    for (const b of state.players) if (b !== me && b.bot && b.bot.plan && b.bot.plan.target === o.seat) cost += L.gang;
     if (cost < bestCost) { bestCost = cost; best = o; }
   }
   return best;
+}
+
+/** A throw at `seat` is planned: the bot will look elsewhere a little more next time. */
+function noteTarget(bot, seat) {
+  for (let k = 0; k < bot.recent.length; k++) bot.recent[k] *= BOT.RECENT_DECAY;
+  if (seat >= 0 && seat < bot.recent.length) bot.recent[seat] += 1;
 }
 
 /** Low ground that hides from ring shots, as grid point indexes (worked out once per world). */
@@ -236,9 +360,11 @@ export function botInput(bot, state, out = {}, W) {
   input.face = undefined; input.throwDir = undefined; input.throwSpeed = undefined;
   if (!me || !me.alive || state.phase !== 'play') return input;
   const t = state.t;
+  const L = levelOf(bot);
   if (!bot.lastU) { bot.lastU = me.u.slice(); bot.lastUT = t; }
 
-  // 1. Watch for incoming rocks; react after a human-like delay.
+  // 1. Watch for incoming rocks; react (to the share of them the level notices) after a
+  //    human-like delay.
   if (t >= bot.nextThreatCheck) {
     bot.nextThreatCheck = t + BOT.THREAT_CHECK_EVERY;
     if (bot.dodgeAt < 0 && t >= bot.dodgeUntil) {
@@ -246,17 +372,25 @@ export function botInput(bot, state, out = {}, W) {
       if (threats.length) {
         threats.sort((a, b) => a.time - b.time);
         const th = threats[0];
-        // Sidestep perpendicular to the rock's ground track, away from it.
-        const vt = tangentOf(me.u, th.vel);
-        let n = len(vt) > 0.5 ? norm(cross(me.u, vt)) : tangentToward(me.u, randUnit(bot));
-        const off = tangentOf(me.u, th.at);
-        if (dot(off, n) > 0) n = scale(n, -1);
-        if (th.meteor) n = len(off) > 0.5 ? scale(off, -1) : n; // meteors: just move away
-        bot.dodgeDir = n;
-        bot.dodgeAt = t + BOT.REACTION_MIN + rand(bot) * (BOT.REACTION_MAX - BOT.REACTION_MIN);
-        // Rocks overhead on a world with shelter: sometimes run for low ground instead.
-        bot.shelter = !th.meteor && rand(bot) < BOT.SHELTER_CHANCE ? nearShelter(W, me) : null;
-      }
+        // Whoever threw it is attacking: remembered as the one to answer.
+        const owner = state.rocks[th.rock] ? state.rocks[th.rock].owner : -1;
+        if (owner >= 0 && owner !== bot.seat && !th.meteor) { bot.foe = owner; bot.foeT = t; }
+        if (bot.ignored !== th.rock && rand(bot) >= L.dodge) {
+          // Not noticed: this rock is not looked at again (a fresh chance comes with the next one).
+          bot.ignored = th.rock;
+        } else if (bot.ignored !== th.rock) {
+          // Sidestep perpendicular to the rock's ground track, away from it.
+          const vt = tangentOf(me.u, th.vel);
+          let n = len(vt) > 0.5 ? norm(cross(me.u, vt)) : tangentToward(me.u, randUnit(bot));
+          const off = tangentOf(me.u, th.at);
+          if (dot(off, n) > 0) n = scale(n, -1);
+          if (th.meteor) n = len(off) > 0.5 ? scale(off, -1) : n; // meteors: just move away
+          bot.dodgeDir = n;
+          bot.dodgeAt = t + between(bot, L.reaction);
+          // Rocks overhead on a world with shelter: sometimes run for low ground instead.
+          bot.shelter = !th.meteor && L.shelter > 0 && rand(bot) < L.shelter ? nearShelter(W, me) : null;
+        }
+      } else bot.ignored = -1;
     }
   }
   if (bot.dodgeAt >= 0 && t >= bot.dodgeAt) {
@@ -279,7 +413,7 @@ export function botInput(bot, state, out = {}, W) {
   // 2. Aiming: hold still, then release.
   if (bot.plan) {
     const tg = state.players[bot.plan.target];
-    if (!tg || !tg.alive || me.carried === 0) { bot.plan = null; return input; }
+    if (!tg || !isOpponent(me, tg) || me.carried === 0) { bot.plan = null; return input; }
     input.aiming = true;
     input.face = bot.plan.dir;
     if (t >= bot.aimUntil) {
@@ -288,7 +422,7 @@ export function botInput(bot, state, out = {}, W) {
       input.aiming = false;
       bot.plan = null;
       bot.goal = null;
-      bot.nextThink = t + BOT.THINK_MIN + rand(bot) * (BOT.THINK_MAX - BOT.THINK_MIN);
+      bot.nextThink = t + between(bot, L.think) + between(bot, L.rest);
     }
     bot.busyT = t;
     bot.lastU = me.u.slice(); bot.lastUT = t;
@@ -297,7 +431,7 @@ export function botInput(bot, state, out = {}, W) {
 
   // 3. Decide.
   if (t < bot.nextThink) return input;
-  bot.nextThink = t + BOT.THINK_MIN + rand(bot) * (BOT.THINK_MAX - BOT.THINK_MIN);
+  bot.nextThink = t + between(bot, L.think);
 
   // Never stand still against an obstacle: walking but not getting anywhere means go elsewhere.
   if (t - bot.lastUT >= BOT.STUCK_TIME) {
@@ -328,17 +462,18 @@ export function botInput(bot, state, out = {}, W) {
   if (bot.mayPlan === false) { bot.nextThink = t; return input; }
   const tg = chooseTarget(W, bot, state, me);
   if (!tg) return input;
-  const plan = planThrow(W, me, tg, t);
+  const plan = planThrow(W, state, me, tg, t, L);
   bot.plannedAt = t;
   bot.busyT = t;
-  if (plan.miss <= BOT.ACCEPT_MISS) {
+  if (plan.miss <= L.acceptMiss) {
     // Imperfect aim: rotate the direction a little and misjudge the power a little.
-    const ang = randGauss(bot) * BOT.ANGLE_NOISE * bot.skill;
+    const ang = randGauss(bot) * L.angleNoise * bot.skill;
     const side = norm(cross(me.u, plan.dir));
     plan.dir = norm(add(scale(plan.dir, Math.cos(ang)), scale(side, Math.sin(ang))));
-    plan.speed = plan.speed * (1 + randGauss(bot) * BOT.SPEED_NOISE * bot.skill);
+    plan.speed = plan.speed * (1 + randGauss(bot) * L.speedNoise * bot.skill);
+    noteTarget(bot, tg.seat);
     bot.plan = plan;
-    bot.aimUntil = t + BOT.AIM_MIN + rand(bot) * (BOT.AIM_MAX - BOT.AIM_MIN);
+    bot.aimUntil = t + between(bot, L.aim);
     bot.goal = null;
     input.target = null;
     input.aiming = true;
