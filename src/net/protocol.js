@@ -3,12 +3,22 @@
 // holding only the fields it knows, with the right types and ranges, or null. Nothing here
 // throws.
 //
-//   client -> host   hello {v, name, spectate}            (reliable)
+//   client -> host   hello {v, name, token, spectate}     (reliable; token only when there is one)
 //                    cmd {seq, seat, type, target | dir, power}   one command (reliable)
 //                    ping {c}                             (fast lane)
-//                    bye {}                               leaving (reliable)
-//   host -> client   welcome {v, ok, you, lobby, rules, started} or {v, ok: false, why}
-//                    lobby {you, seats, botsFill, started}  seats or settings changed
+//                    ready {on}                           your ready mark (lobby)
+//                    color {c}                            your colour, 0..PALETTE_SIZE-1 (lobby)
+//                    chat {text}                          a chat line (the host cleans it)
+//                    leave {} / bye {}                    leaving (reliable)
+//                  the room's owner (the host's own player) only; from anyone else they are refused:
+//                    cfg {seats?, roundWins?, roundTime?, botsFill?}   settings (lobby)
+//                    seat {i, kind: 'bot'|'open'}         a computer player on a seat, or none
+//                    kick {i}                             removes the person on seat i
+//                    start {}                             starts the match (when allowed)
+//                    toLobby {}                           ends the match: everyone back to the lobby
+//   host -> client   welcome {v, ok, you, lobby, rules, started, chat, away, owner}
+//                      or {v, ok: false, why}  (why: 'full', 'version', 'kicked')
+//                    lobby {you, seats, cfg, botsFill, started, can, why, watchers, owner}
 //                    start {you, rules, seats}            the match begins (also: a restart)
 //                    snap {k, a, at, z, s}                snapshot (fast lane): host step k, the
 //                                                         last command number applied from you (a)
@@ -17,14 +27,36 @@
 //                                                         snapshot itself (s; see src/sim/snapshot.js)
 //                    ev {k, e}                            the events of step k (reliable)
 //                    pong {c, h, z}                       answer to ping: your time c, host time h ms
-//                    bye {}
-// `you` is a seat number, or -1 for a spectator.
+//                    chat {line}                          one chat line (a person's, or the room's own)
+//                    nope {why}                           your last request was refused
+//                    away {on}                            the host's page is hidden (on) or back
+//                    bye {why?}                           the room is closing ('closed'), or you were
+//                                                         removed ('kicked')
+// `you` is a seat number, or -1 for a spectator. Lobby seats:
+//   { kind: 'open' }
+//   { kind: 'human', name, color, ready, conn, host }   conn: connected now; host: the room's owner
+//   { kind: 'bot', name, color, hold }   hold: playing for a person who dropped out (name is theirs)
 import { C, COMMAND_TYPES, SNAP_VERSION, SEQ_MOD, PHASE_CODES, REASON_CODES, RK, PF, makeRules } from '../sim/index.js';
+import { CHAT_RAW_MAX } from './chat.js';
 
-/** Bumped whenever a message changes shape; host and client must match. */
-export const PROTOCOL = 1;
-/** Longest player name. */
+/** Bumped whenever a message changes shape; host and client must match. 2: lobby, chat, tokens. */
+export const PROTOCOL = 2;
+/** Longest player name in a message (names are cleaned to 14 characters; see src/net/chat.js). */
 export const NAME_MAX = 16;
+/** Player colours to choose from (src/render/render.js PALETTE_CSS). */
+export const PALETTE_SIZE = 8;
+/** Most seats a lobby message may list. The match itself has at most C.MAX_SEATS this round. */
+export const LOBBY_SEATS_MAX = 8;
+/** Choices the lobby offers (the host's settings). */
+export const CFG_CHOICES = Object.freeze({ roundWins: [1, 3, 5], roundTime: [120, 180, 240] });
+/** Reasons a lobby gives for not being able to start. */
+export const START_WHY = Object.freeze(['', 'started', 'players', 'ready']);
+/** Reasons for 'nope'. */
+export const NOPE_WHY = Object.freeze(['chat-fast', 'color', 'start', 'seat', 'cfg', 'kick', 'owner']);
+/** Longest token. */
+const TOKEN_MAX = 64;
+/** Most chat lines in a welcome. */
+const CHAT_LINES_MAX = 100;
 /** How far from length 1 a direction may be and still count as a unit vector. */
 export const UNIT_TOL = 0.02;
 /** Highest command number. */
@@ -36,16 +68,24 @@ const SEAT_STATES = ['open', 'human', 'bot'];
 
 // ---- Constructors --------------------------------------------------------------------------
 
-export const hello = ({ name = '', spectate = false } = {}) => ({ t: 'hello', v: PROTOCOL, name: String(name).slice(0, NAME_MAX), spectate: !!spectate });
-export const welcome = ({ you, lobby, rules, started }) => ({ t: 'welcome', v: PROTOCOL, ok: true, you, lobby, rules, started });
+/** A hello; the token is left out when there is none (a session with no identity). */
+export const hello = ({ name = '', spectate = false, token = '' } = {}) => {
+  const m = { t: 'hello', v: PROTOCOL, name: String(name).slice(0, NAME_MAX), spectate: !!spectate };
+  if (token) m.token = String(token).slice(0, TOKEN_MAX);
+  return m;
+};
+export const welcome = ({ you, lobby, rules, started, chat = [], away = false, owner = false }) => ({ t: 'welcome', v: PROTOCOL, ok: true, you, lobby, rules, started, chat, away, owner });
 export const refuse = (why) => ({ t: 'welcome', v: PROTOCOL, ok: false, why });
-export const lobbyMsg = (lobby, you) => ({ t: 'lobby', you, ...lobby });
+export const lobbyMsg = (lobby, you, owner = false) => ({ t: 'lobby', you, owner, ...lobby });
 export const startMsg = ({ you, rules, seats }) => ({ t: 'start', you, rules, seats });
 export const snapMsg = (k, a, at, z, s) => ({ t: 'snap', k, a, at, z, s });
 export const evMsg = (k, e) => ({ t: 'ev', k, e });
 export const ping = (c) => ({ t: 'ping', c });
 export const pong = (c, h, z) => ({ t: 'pong', c, h, z });
-export const bye = () => ({ t: 'bye' });
+export const bye = (why = '') => (why ? { t: 'bye', why } : { t: 'bye' });
+export const chatMsg = (line) => ({ t: 'chat', line });
+export const nope = (why) => ({ t: 'nope', why });
+export const awayMsg = (on) => ({ t: 'away', on: !!on });
 
 /** A command message: { t: 'cmd', seq, seat, type, ... } from a sim command. */
 export function cmdMsg(seq, seat, c) {
@@ -93,14 +133,48 @@ export const checkFromClient = (msg) => safely(fromClient, msg);
 function fromClient(m) {
   if (!isObj(m) || typeof m.t !== 'string') return null;
   switch (m.t) {
-    case 'hello':
+    case 'hello': {
       if (!isInt(m.v, 0, 1e6)) return null;
-      return { t: 'hello', v: m.v, name: typeof m.name === 'string' ? m.name.slice(0, NAME_MAX) : '', spectate: m.spectate === true };
+      const h = { t: 'hello', v: m.v, name: typeof m.name === 'string' ? m.name.slice(0, NAME_MAX) : '', spectate: m.spectate === true };
+      if (m.token !== undefined) {
+        if (typeof m.token !== 'string' || m.token.length > TOKEN_MAX || !/^[A-Za-z0-9_-]*$/.test(m.token)) return null;
+        if (m.token) h.token = m.token;
+      }
+      return h;
+    }
     case 'cmd': return checkCommand(m);
     case 'ping': return isNum(m.c, -1e15, 1e15) ? { t: 'ping', c: m.c } : null;
     case 'bye': return { t: 'bye' };
+    case 'leave': return { t: 'leave' };
+    case 'ready': return typeof m.on === 'boolean' ? { t: 'ready', on: m.on } : null;
+    case 'color': return isInt(m.c, 0, PALETTE_SIZE - 1) ? { t: 'color', c: m.c } : null;
+    case 'chat': return typeof m.text === 'string' && m.text.length <= CHAT_RAW_MAX ? { t: 'chat', text: m.text } : null;
+    case 'cfg': return checkCfg(m);
+    case 'seat':
+      return isInt(m.i, 0, LOBBY_SEATS_MAX - 1) && (m.kind === 'bot' || m.kind === 'open') ? { t: 'seat', i: m.i, kind: m.kind } : null;
+    case 'kick': return isInt(m.i, 0, LOBBY_SEATS_MAX - 1) ? { t: 'kick', i: m.i } : null;
+    case 'start': return { t: 'start' };
+    case 'toLobby': return { t: 'toLobby' };
     default: return null;
   }
+}
+
+/**
+ * Checks settings: every field optional, each must be one of the choices the lobby offers, and at
+ * least one must be there. The seat count is checked against the most a lobby message may hold;
+ * the host clamps it to what a match can have.
+ */
+function checkCfg(m) {
+  const c = { t: 'cfg' };
+  let any = false;
+  if (m.seats !== undefined) { if (!isInt(m.seats, C.MIN_SEATS, LOBBY_SEATS_MAX)) return null; c.seats = m.seats; any = true; }
+  for (const k of ['roundWins', 'roundTime']) {
+    if (m[k] === undefined) continue;
+    if (!CFG_CHOICES[k].includes(m[k])) return null;
+    c[k] = m[k]; any = true;
+  }
+  if (m.botsFill !== undefined) { if (typeof m.botsFill !== 'boolean') return null; c.botsFill = m.botsFill; any = true; }
+  return any ? c : null;
 }
 
 /** Checks a command message; returns { t: 'cmd', seq, seat, type, ... } or null. */
@@ -133,14 +207,22 @@ function fromHost(m) {
       if (!isInt(m.v, 0, 1e6)) return null;
       if (m.ok !== true) return { t: 'welcome', v: m.v, ok: false, why: typeof m.why === 'string' ? m.why.slice(0, 40) : 'refused' };
       const lobby = checkLobby(m.lobby);
-      if (!isInt(m.you, -1, C.MAX_SEATS - 1) || !lobby) return null;
-      return { t: 'welcome', v: m.v, ok: true, you: m.you, lobby, rules: makeRules(m.rules), started: m.started === true };
+      if (!isInt(m.you, -1, LOBBY_SEATS_MAX - 1) || !lobby) return null;
+      const chat = [];
+      if (Array.isArray(m.chat)) for (const l of m.chat.slice(-CHAT_LINES_MAX)) { const c = checkChatLine(l); if (c) chat.push(c); }
+      return { t: 'welcome', v: m.v, ok: true, you: m.you, lobby, rules: makeRules(m.rules), started: m.started === true, chat, away: m.away === true, owner: m.owner === true };
     }
     case 'lobby': {
       const lobby = checkLobby(m);
-      if (!lobby || !isInt(m.you, -1, C.MAX_SEATS - 1)) return null;
-      return { t: 'lobby', you: m.you, ...lobby };
+      if (!lobby || !isInt(m.you, -1, LOBBY_SEATS_MAX - 1)) return null;
+      return { t: 'lobby', you: m.you, owner: m.owner === true, ...lobby };
     }
+    case 'chat': {
+      const line = checkChatLine(m.line);
+      return line ? { t: 'chat', line } : null;
+    }
+    case 'nope': return NOPE_WHY.includes(m.why) ? { t: 'nope', why: m.why } : null;
+    case 'away': return { t: 'away', on: m.on === true };
     case 'start':
       if (!isInt(m.you, -1, C.MAX_SEATS - 1) || !isInt(m.seats, 0, C.MAX_SEATS)) return null;
       return { t: 'start', you: m.you, seats: m.seats, rules: makeRules(m.rules) };
@@ -159,20 +241,52 @@ function fromHost(m) {
     case 'pong':
       if (!isNum(m.c, -1e15, 1e15) || !isNum(m.h, -1e15, 1e15) || !isNum(m.z, 0, 1e12)) return null;
       return { t: 'pong', c: m.c, h: m.h, z: m.z };
-    case 'bye': return { t: 'bye' };
+    case 'bye': return m.why === 'closed' || m.why === 'kicked' ? { t: 'bye', why: m.why } : { t: 'bye' };
     default: return null;
   }
 }
 
-/** Checks lobby fields: { seats: [{ kind, name }], botsFill, started }. */
+/**
+ * Checks lobby fields: { seats, cfg, botsFill, started, can, why, watchers } (see the top of this
+ * file for a seat). Settings the message leaves out take their defaults.
+ */
 function checkLobby(l) {
-  if (!isObj(l) || !Array.isArray(l.seats) || l.seats.length > C.MAX_SEATS) return null;
+  if (!isObj(l) || !Array.isArray(l.seats) || l.seats.length > LOBBY_SEATS_MAX) return null;
   const seats = [];
   for (const s of l.seats) {
     if (!isObj(s) || !SEAT_STATES.includes(s.kind)) return null;
-    seats.push({ kind: s.kind, name: typeof s.name === 'string' ? s.name.slice(0, NAME_MAX) : '' });
+    const seat = { kind: s.kind, name: typeof s.name === 'string' ? s.name.slice(0, NAME_MAX) : '' };
+    seat.color = isInt(s.color, 0, PALETTE_SIZE - 1) ? s.color : -1;
+    if (s.kind === 'human') {
+      seat.ready = s.ready === true; seat.conn = s.conn !== false; seat.host = s.host === true;
+    } else if (s.kind === 'bot') seat.hold = s.hold === true;
+    seats.push(seat);
   }
-  return { seats, botsFill: l.botsFill === true, started: l.started === true };
+  const c = isObj(l.cfg) ? l.cfg : {};
+  const cfg = {
+    seats: isInt(c.seats, C.MIN_SEATS, LOBBY_SEATS_MAX) ? c.seats : seats.length,
+    roundWins: CFG_CHOICES.roundWins.includes(c.roundWins) ? c.roundWins : 3,
+    roundTime: CFG_CHOICES.roundTime.includes(c.roundTime) ? c.roundTime : 180,
+    botsFill: c.botsFill !== undefined ? c.botsFill === true : l.botsFill === true,
+  };
+  return {
+    seats, cfg, botsFill: l.botsFill === true, started: l.started === true,
+    can: l.can === true, why: START_WHY.includes(l.why) ? l.why : '',
+    watchers: isInt(l.watchers, 0, 64) ? l.watchers : 0,
+  };
+}
+
+/** One chat line: { id, seat, name, color, text, sys }, or null. Text and name are clipped. */
+export function checkChatLine(l) {
+  if (!isObj(l) || !isInt(l.id, 1, MAX_SEQ) || typeof l.text !== 'string' || !l.text) return null;
+  return {
+    id: l.id,
+    seat: isInt(l.seat, -1, LOBBY_SEATS_MAX - 1) ? l.seat : -1,
+    name: typeof l.name === 'string' ? l.name.slice(0, NAME_MAX) : '',
+    color: isInt(l.color, 0, PALETTE_SIZE - 1) ? l.color : -1,
+    text: l.text.slice(0, CHAT_RAW_MAX),
+    sys: l.sys === true,
+  };
 }
 
 /** A clean copy of one simulation event, or null. */

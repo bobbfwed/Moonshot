@@ -57,6 +57,24 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
   The earlier game Towers and Tunnels wrote its own renderer for speed with hundreds of workers;
   Moonshot draws a few dozen objects, so a library costs nothing that matters and saves much.
 
+### Online play (0.1.00), decided while building it
+- Snapshots travel on a second, unreliable connection per player (no resending, any order), so a
+  lost one never holds up the next. Everything that must arrive (commands, lobby, chat) uses the
+  reliable one. If the second connection cannot open, snapshots fall back to the reliable one.
+- A hosted room starts with 4 seats and computer players filling the empty ones. A room is full
+  only when no seat is open. Start needs at least two filled seats and every guest ready.
+- After a match the room returns to the lobby after 10 seconds, in the same room, ready flags
+  cleared.
+- A player whose connection drops is replaced by a computer player at once and gets his seat,
+  lives and round wins back when he returns (recognised by a token kept in his browser). In the
+  lobby a dropped player's seat is held for 15 seconds.
+- If the host leaves, the room ends for everyone. Handing the room over to another player is
+  step 7 of the build order.
+- A kicked player cannot rejoin that room.
+- Eight player colours: coral, teal, amber, violet, green, sky, pink, silver.
+- A join that gets no answer for 20 seconds is reported as "no such room": the public
+  introduction service does not always say that a room does not exist.
+
 ## 3. Design of what is still to be built
 
 These are the maintainer's working designs for the owner's choices. Numbers are starting points
@@ -122,8 +140,8 @@ One release per push. Every commit message ends with the release it belongs to.
 |---|---|---|---|
 | 0 | The single-device toy, published | 0.0.01 | done, pushed |
 | 1 | Multiplayer-ready core: host and client parts, 2-4 seats, rounds and matches, solo play through the same path with simulated lag | 0.0.02 | done, pushed |
-| 2 | Online play: connections, relay, room codes, menu, lobby, chat, lost-connection handling | 0.1.00 | in progress |
-| 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon | 0.1.01 on | planned |
+| 2 | Online play: connections, relay, room codes, menu, lobby, chat, lost-connection handling | 0.1.00 | done, pushed |
+| 3 | Worlds and terrain: the world as data, heights, cover, hazard ground, the presets, the moon | 0.1.01 on | in progress |
 | 4 | Modes: Respawn, teams, up to 8 players, levels of computer player | | planned |
 | 5 | Moves and rocks: jump, catch, the special rock kinds | | planned |
 | 6 | Sound effects, settings, phone pass, install as an app | | planned |

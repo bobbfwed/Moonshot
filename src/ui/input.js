@@ -201,6 +201,9 @@ export function createInput({ canvas, render, actions }) {
   listen(document, 'touchmove', (e) => { if (e.target === canvas) e.preventDefault(); }, { passive: false });
 
   listen(window, 'keydown', (e) => {
+    // Typing in a text field (the chat, the menu) is not playing.
+    const tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) return;
     keys[e.code] = true;
     if (e.code === 'Escape') cancelAim();
     actions.key(e.code, e);
@@ -257,12 +260,20 @@ export function createInput({ canvas, render, actions }) {
     }
   }
 
+  /** Forgets every held key and the pointer (leaving the game screen, or a text field taking focus). */
+  function releaseAll() {
+    for (const k in keys) keys[k] = false;
+    turnButton = 0;
+    cancelAim();
+    ptr.id = null; ptr.dragging = false; ptr.cancelled = false;
+  }
+
   /** Removes every listener this module added. */
   function dispose() {
     for (const [target, type, fn, opts] of listeners) target.removeEventListener(type, fn, opts);
     listeners.length = 0;
   }
 
-  Object.assign(state, { layout, cancelAim, computeAim, holdTurn, update, dispose, speedFromDrag });
+  Object.assign(state, { layout, cancelAim, computeAim, holdTurn, update, dispose, speedFromDrag, releaseAll });
   return state;
 }

@@ -14,20 +14,30 @@
 // The host's clock is estimated from ping/pong (the samples with the shortest round trips win).
 // Nothing here touches the page, the clock or timers: time comes from the `clock` passed in.
 //
-//   const client = new ClientSession(conn, { clock, name, spectate })
+//   const client = new ClientSession(conn, { clock, name, spectate, token })
 //   client.update()                       call every frame, before drawing client.view
 //   client.walk(target) / client.stop() / client.aim(dir) / client.cancelAim()
 //   client.throwRock(dir, power)          returns the command number, or 0 if it cannot throw
 //   client.view                           what to draw (see createView in src/sim/snapshot.js,
 //                                         plus mySeat, time, phaseLeft, roundLeft, rules, ...)
 //   client.seat, client.rtt, client.status ('joining'|'lobby'|'playing'|'refused'|'closed')
+//   client.lobby                          the lobby (seats, cfg, can, why, ...; see protocol.js)
+//   client.owner                          true for the host's own player (the room's owner)
+//   client.chatLines                      the last chat lines, oldest first
+//   client.hostAway                       the host's page is hidden
 //   client.drainFx()                      the host's events since the last call
-//   client.on('welcome' | 'refused' | 'lobby' | 'start' | 'fx' | 'closed', fn)
+//   client.setReady(on) / setColor(c) / chat(text)            lobby and chat
+//   client.setCfg({...}) / setSeat(i, kind) / kick(i) / start() / toLobby()   the owner only
+//   client.on('welcome' | 'refused' | 'lobby' | 'start' | 'ended' | 'fx' | 'chat' | 'nope' |
+//             'away' | 'closed', fn)
+//     'ended'   the match is over and everyone is back in the lobby
+//     'closed'  {why: 'host' (the room closed) | 'kicked' | 'lost' (the connection dropped)}
 import {
   C, R0, createView, applySnapshot, advanceRock, advanceRocks, walkToward, tangentInto, P_FIELDS, PF, SEQ_MOD,
   PHASE_CODES, makeRules,
 } from '../sim/index.js';
 import { checkFromHost, hello, cmdMsg, ping, bye } from './protocol.js';
+import { cleanChatText, CHAT_KEEP } from './chat.js';
 import { Emitter } from './emitter.js';
 
 /** Tuning for lag handling (times in seconds unless named ms). */
@@ -67,8 +77,9 @@ export class ClientSession extends Emitter {
    * @param {() => number} o.clock  the current time in ms
    * @param {string} [o.name]
    * @param {boolean} [o.spectate]  only watch, never take a seat
+   * @param {string} [o.token]      this browser's identity: coming back with it gets your seat back
    */
-  constructor(conn, { clock, name = '', spectate = false } = {}) {
+  constructor(conn, { clock, name = '', spectate = false, token = '' } = {}) {
     super();
     this.conn = conn;
     this.clock = clock;
@@ -77,6 +88,9 @@ export class ClientSession extends Emitter {
     this.seat = -1;
     this.rules = makeRules(null);
     this.lobby = null;
+    this.owner = false;
+    this.hostAway = false;
+    this.chatLines = [];
     this.fx = [];
     /** Round trip to the host in ms (smoothed), and the clock offset in ms (host = local + offset). */
     this.rtt = 0;
@@ -94,12 +108,10 @@ export class ClientSession extends Emitter {
     this._last = null;
     this._resetMatch();
     conn.onmessage = (m) => this._onMessage(m);
-    conn.onclose = () => {
-      if (this.status === 'closed' || this.status === 'refused') return;
-      this.status = 'closed';
-      this.emit('closed', { why: 'lost' });
-    };
-    conn.send(hello({ name, spectate }));
+    // Handled in turn with the messages already in, so a 'bye' that came just before the link
+    // closed is read first (and says why).
+    conn.onclose = () => this._inbox.push({ t: '~closed' });
+    conn.send(hello({ name, spectate, token }));
   }
 
   /** Forgets everything about the current match (a new one is starting). */
@@ -156,14 +168,42 @@ export class ClientSession extends Emitter {
         }
         this._setSeat(m.you);
         this.lobby = m.lobby;
+        this.owner = m.owner;
+        this.hostAway = m.away;
+        this.chatLines = [];
+        for (const l of m.chat) this._addLine(l);
         this._setRules(m.rules);
         this.status = m.started ? 'playing' : 'lobby';
         this.emit('welcome', m);
         break;
-      case 'lobby':
-        this.lobby = { seats: m.seats, botsFill: m.botsFill, started: m.started };
-        this._setSeat(m.you);
+      case 'lobby': {
+        const { t, you, owner, ...lobby } = m;
+        this.lobby = lobby;
+        this.owner = owner;
+        this._setSeat(you);
+        if (!lobby.started && this.status === 'playing') {
+          // The match is over (or the host ended it): back in the lobby.
+          this.status = 'lobby';
+          this._resetMatch();
+          this.emit('ended', {});
+        }
         this.emit('lobby', this.lobby);
+        break;
+      }
+      case 'chat': {
+        const line = this._addLine(m.line);
+        if (line) this.emit('chat', line);
+        break;
+      }
+      case 'nope': this.emit('nope', { why: m.why }); break;
+      case 'away':
+        this.hostAway = m.on;
+        this.emit('away', { on: m.on });
+        break;
+      case '~closed':
+        if (this.status === 'closed' || this.status === 'refused') break;
+        this.status = 'closed';
+        this.emit('closed', { why: 'lost' });
         break;
       case 'start':
         this._resetMatch();
@@ -178,14 +218,55 @@ export class ClientSession extends Emitter {
         if (m.e.length) this.emit('fx', m.e);
         break;
       case 'bye':
+        if (this.status === 'closed') break;
         this.status = 'closed';
-        this.emit('closed', { why: 'host' });
+        this.emit('closed', { why: m.why === 'kicked' ? 'kicked' : 'host' });
         break;
       default: break;
     }
   }
 
+  /** Keeps a chat line (its text cleaned again here: it comes from another browser). */
+  _addLine(l) {
+    const text = cleanChatText(l.text);
+    if (!text || this.chatLines.some((x) => x.id === l.id)) return null;
+    const line = { ...l, text };
+    this.chatLines.push(line);
+    if (this.chatLines.length > CHAT_KEEP) this.chatLines.splice(0, this.chatLines.length - CHAT_KEEP);
+    return line;
+  }
+
   _setRules(r) { this.rules = r; this.view.rules = r; }
+
+  // ---- Lobby and chat -------------------------------------------------------------------------
+
+  /** Sends a lobby or chat request (only while connected and welcomed). */
+  _req(m) {
+    if (!this.conn.open || (this.status !== 'lobby' && this.status !== 'playing')) return false;
+    this.conn.send(m);
+    return true;
+  }
+
+  /** Your ready mark. */
+  setReady(on) { return this._req({ t: 'ready', on: !!on }); }
+  /** Your colour (0..7). The host refuses a colour another seat uses ('nope'). */
+  setColor(c) { return this._req({ t: 'color', c }); }
+  /** A chat line: 'sent', 'empty' (nothing left after cleaning) or 'closed'. */
+  chat(text) {
+    const clean = cleanChatText(text);
+    if (!clean) return 'empty';
+    return this._req({ t: 'chat', text: clean }) ? 'sent' : 'closed';
+  }
+  /** The owner only: settings { seats, roundWins, roundTime, botsFill } (any of them). */
+  setCfg(cfg) { return this._req({ t: 'cfg', ...cfg }); }
+  /** The owner only: a computer player on seat i ('bot'), or none ('open'). */
+  setSeat(i, kind) { return this._req({ t: 'seat', i, kind }); }
+  /** The owner only: removes the person on seat i. */
+  kick(i) { return this._req({ t: 'kick', i }); }
+  /** The owner only: starts the match (when allowed). */
+  start() { return this._req({ t: 'start' }); }
+  /** The owner only: ends the match, everyone back to the lobby. */
+  toLobby() { return this._req({ t: 'toLobby' }); }
 
   /** Our seat changed (joined, or took over a bot at a new round). */
   _setSeat(s) {

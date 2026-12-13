@@ -1,21 +1,44 @@
-// Starts the game and runs the frame loop. Solo play is a host session and one client session
-// joined over an in-memory link (src/net/transports.js), exactly the path online play will use:
-// the screen draws only from the client's view. The page options:
-//   ?seed=N        the match's random seed
-//   ?demo=1        computer players on every seat; you watch
-//   ?players=2|3|4 seats in the match (default 4)
-//   ?lag=<ms>      a pretend slow link: one-way delay, with 20% jitter and 3% of snapshots lost
-// The game clock stops while paused, and everything (host, link, client) reads it, so a pause
-// freezes the whole pretend network too. window.__moonshot exposes the sessions for checks.
+// Starts the game: the menu, rooms (host or join, online or between tabs), the lobby, the match,
+// and the frame loop. Every way of playing is a host session and client sessions joined by
+// connections (src/net/transports.js); the screen draws only from this page's client's view.
+//   Solo:      a host and one client in this page over a pretend link (memoryLink), as before.
+//   Hosting:   a host here, this page's own client over a memory link, and every friend over
+//              the internet (PeerJS) or, for checks, between tabs (BroadcastChannel).
+//   Joining:   a client here, connected to someone else's host.
+// Page options (for development and checks):
+//   ?join=CODE            the menu, with the code filled in (an invite link)
+//   ?online=host|join&code=ABCDE   host or join over the internet at once
+//   ?local=host|join&code=ABCDE    the same between tabs of this browser (no internet needed)
+//   ?name=Ann             the name to use (not saved)
+//   ?auto=1               for automated checks: a guest readies at once, and a host starts as soon
+//                         as another person has joined and the match is allowed to start
+//   ?relay=only           online connections go through a relay or not at all (a check of the relay)
+//   ?solo=1               solo play at once, as do the next three:
+//   ?seed=N               the match's random seed
+//   ?demo=1               computer players on every seat; you watch
+//   ?players=2|3|4        seats in a solo match (default 4)
+//   ?lag=<ms>             a pretend slow link in solo play: one-way delay, 20% jitter, 3% lost
+// In solo play the game clock stops while paused, and everything (host, link, client) reads it,
+// so a pause freezes the whole pretend network too. A room's clock never stops: it is everyone's.
+// window.__moonshot exposes the sessions for checks.
+import './ui/errors.js';
 import { C, findThreats, hasNaN } from './sim/index.js';
 import { HostSession } from './net/host.js';
 import { ClientSession } from './net/client.js';
-import { memoryLink } from './net/transports.js';
+import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport } from './net/transports.js';
+import { makeRoomCode, normalizeCode, inviteLink, codeFromLocation } from './net/roomcode.js';
+import { cleanName } from './net/chat.js';
 import { createScheduler } from './net/clock.js';
-import { createRenderer, SEAT_HEX } from './render/render.js';
+import { createRenderer, SEAT_HEX, setSeatColors } from './render/render.js';
 import { createHud } from './ui/hud.js';
 import { createInput } from './ui/input.js';
 import { createRadar } from './ui/radar.js';
+import { createMenu } from './ui/menu.js';
+import { createLobby } from './ui/lobby.js';
+import { createChat } from './ui/chat.js';
+import { createToasts } from './ui/toasts.js';
+import { createOverlay } from './ui/overlays.js';
+import { loadName, saveName, loadToken } from './ui/identity.js';
 import { h } from './ui/dom.js';
 
 /** Frame-loop tuning. */
@@ -27,6 +50,19 @@ const LOOP = Object.freeze({
   RADAR_EVERY: 1 / 30,      // s between radar redraws
   DEMO_RESTART: 4,          // s after a demo match ends
   RAF_STALL_MS: 100,        // the fallback timer acts only if no animation frame for this long
+});
+
+/** Room tuning. */
+const ROOM = Object.freeze({
+  LOBBY_AFTER_MS: 10000,    // after a match, everyone goes back to the lobby this long later
+  WELCOME_MS: 12000,        // a joiner waits this long for the host to let him in
+  RECONNECT_FOR_MS: 30000,  // a guest who lost the host tries to get back in this long...
+  RECONNECT_GAP_MS: 2000,   // ...this often,
+  RECONNECT_FIRST_MS: 3500, // the first try after this long: the host lets a returning player take over a
+                            // seat whose old link has been quiet 3 s (LOBBY.STALE_MS in src/net/host.js)
+  NO_ROOM_TRIES: 3,         // "no such room" this many times in a row: the host is gone
+  HOST_CODE_TRIES: 3,       // fresh codes tried when the one picked is taken
+  BG_TICK_MS: 50,           // a hidden host's page is stepped this often (a worker's timer)
 });
 
 // ---- Errors and the debug hook -------------------------------------------------------------------
@@ -47,31 +83,39 @@ const playersParam = parseInt(params.get('players'), 10);
 const SEATS = playersParam >= C.MIN_SEATS && playersParam <= C.MAX_SEATS ? playersParam : 4;
 const lagParam = parseFloat(params.get('lag'));
 const LAG = Number.isFinite(lagParam) && lagParam > 0 ? Math.min(2000, lagParam) : 0;
+const SOLO_NOW = DEMO || params.get('solo') === '1' || params.has('lag') || params.has('players');
+const AUTO = params.get('auto') === '1';
+const NAME_PARAM = params.get('name');
+const LOCAL = params.get('local'), ONLINE = params.get('online');
+const CODE_PARAM = normalizeCode(params.get('code') || '');
+const JOIN_CODE = codeFromLocation(location.search) || '';
+if (params.get('relay') === 'only') forceRelayOnly();
+const TOKEN = loadToken();
+/** The name to play under: ?name= (for checks, not saved), else the saved one. */
+let myName = NAME_PARAM !== null ? cleanName(NAME_PARAM) : loadName();
 
-// ---- The game clock (stops while paused) and the pretend network ---------------------------------
+// ---- The game clock (stops while paused in solo play) and the pretend network ---------------------
 let pausedAt = -1, pausedTotal = 0;
 const gameNow = () => (pausedAt >= 0 ? pausedAt : performance.now()) - pausedTotal;
+const realNow = () => performance.now();
 const sched = createScheduler(gameNow());
 const link = memoryLink({ now: sched.now, at: sched.at, delay: LAG, jitter: LAG * 0.2, loss: LAG ? 0.03 : 0, seed: 1 });
 
 let host = null, client = null;
-/** A fresh host and client: the host's match starts as soon as you have a seat (at once in the demo). */
-function newSession() {
-  if (client) client.close();
-  if (host) host.close();
-  host = new HostSession({ clock: sched.now, seats: SEATS, seed, botsFill: true });
-  const [a, b] = link.pair();
-  host.accept(a);
-  client = new ClientSession(b, { clock: sched.now, spectate: DEMO });
-  if (DEMO) host.start();
-  else host.on('lobby', (lobby) => { if (!host.started && lobby.seats.some((s) => s.kind === 'human')) host.start(); });
-  follow = DEMO ? 0 : -1;
-  demoEndAt = -1;
-}
+/** The room (null in solo play): { kind: 'online' | 'local', code, owner }. */
+let net = null;
+/** The transport's handle for a hosted room ({ close }). */
+let room = null;
+let screen = 'none';
 
 Object.defineProperty(debug, 'host', { get: () => host });
 Object.defineProperty(debug, 'client', { get: () => client });
 Object.defineProperty(debug, 'view', { get: () => (client ? client.view : null) });
+Object.defineProperty(debug, 'screen', { get: () => screen });
+Object.defineProperty(debug, 'room', { get: () => (net ? { ...net } : null) });
+Object.defineProperty(debug, 'overlay', { get: () => overlay.shown() });
+debug.lanes = () => (client && client.conn && client.conn.lanes ? client.conn.lanes() : null);
+debug.ice = iceReport;
 debug.demo = DEMO;
 debug.lag = LAG;
 
@@ -100,31 +144,34 @@ const me = () => view().players[mySeat()];
 
 /** True while you may walk and throw. */
 function canAct() {
-  if (DEMO || paused || helpOpen || !client || !view().ready) return false;
+  if (DEMO || paused || screen !== 'game' || !client || !view().ready) return false;
+  if (helpOpen && !net) return false;
   const pl = me();
   return !!pl && pl.alive && view().phase === 'play';
 }
 
-/** Pauses or resumes the whole game: the clock everything reads stops. */
+/** Pauses or resumes solo play: the clock everything reads stops. Never in a room. */
 function setPaused(p) {
+  if (net) p = false;
   if (p === paused) return;
   paused = p;
   if (p) { pausedAt = performance.now(); input.cancelAim(); }
   else { pausedTotal += performance.now() - pausedAt; pausedAt = -1; }
 }
 
-/** Opens or closes help (which pauses). */
+/** Opens or closes help (which pauses solo play). */
 function toggleHelp(force) {
   helpOpen = force !== undefined ? force : !helpOpen;
   if (helpOpen) input.cancelAim();
   setPaused(helpOpen);
 }
 
-/** A new match with the next seed, over the same connection. */
+/** Solo: a new match with the next seed, over the same connection. */
 function restart() {
+  if (net) return;
   seed = (seed + 1) >>> 0;
   if (host && host.started) host.restart({ seed });
-  else newSession();
+  else startSolo();
   demoEndAt = -1;
   hurtUntil = 0;
   setPaused(false);
@@ -136,12 +183,15 @@ const hud = createHud(app, {
   pause: () => { if (!helpOpen) setPaused(!paused); },
   help: (force) => toggleHelp(force),
   again: restart,
-  canAgain: () => !DEMO,
+  canAgain: () => !DEMO && !net,
   chip: (seat) => {
     // Watching (out, or a spectator): tap a player to follow them.
     const pl = me();
     if (!pl || !pl.alive || view().phase !== 'play') follow = seat;
   },
+  leave: () => (net ? leaveRoom() : leaveSolo()),
+  lobby: () => { if (client && client.owner) client.toLobby(); },
+  canLobby: () => !!net && !!client && client.owner && client.status === 'playing',
 });
 const radar = createRadar(hud.radarCanvas);
 
@@ -153,22 +203,35 @@ const input = createInput({
     myU: () => { const pl = client && me(); return pl ? pl.u : null; },
     carried: () => { const pl = me(); return pl ? pl.carried : 0; },
     walk: (t) => client.walk(t),
-    stop: () => client.stop(),
+    stop: () => client && client.stop(),
     aim: (d) => client.aim(d),
-    cancelAim: () => client.cancelAim(),
+    cancelAim: () => client && client.cancelAim(),
     throwRock: (d, s) => client.throwRock(d, s),
     noRock: () => hud.flashNoRock(mySeat()),
     key: (code, e) => {
+      if (screen !== 'game') return;
       if (e.repeat && (code === 'KeyP' || code === 'KeyR' || code === 'KeyH')) return;
-      if (code === 'Escape' && helpOpen) toggleHelp(false);
-      else if (code === 'KeyP' && !helpOpen) setPaused(!paused);
-      else if (code === 'KeyR') restart();
+      if (code === 'Escape' && hud.menuOpen()) hud.setMenu(false);
+      else if (code === 'Escape' && helpOpen) toggleHelp(false);
+      else if (code === 'KeyP' && !helpOpen && !net) setPaused(!paused);
+      else if (code === 'KeyR' && !net) restart();
       else if (code === 'KeyH' || code === 'Slash') toggleHelp();
     },
   },
 });
 input.holdTurn(hud.turnLeft, 1);
 input.holdTurn(hud.turnRight, -1);
+
+// The screens over the view: the menu, the lobby, notices, the connection overlay.
+const menuRoot = h('div', { id: 'menu-root' });
+const lobbyRoot = h('div', { id: 'lobby-root' });
+const chatOverlayRoot = h('div', { id: 'chat-root' });
+const toastRoot = h('div', { id: 'toast-root' });
+const overlayRoot = h('div', { id: 'overlay-root' });
+app.append(menuRoot, lobbyRoot, chatOverlayRoot, toastRoot, overlayRoot);
+const toasts = createToasts(toastRoot);
+const overlay = createOverlay(overlayRoot);
+let menu = null, lobbyUi = null, chat = null;
 
 /** Matches everything to the window size. */
 function onResize() {
@@ -180,6 +243,373 @@ function onResize() {
 }
 addEventListener('resize', onResize);
 addEventListener('orientationchange', onResize);
+
+// ---- Screens ---------------------------------------------------------------------------------------
+/** Shows one screen: 'menu', 'lobby' or 'game' (and 'none' while connecting). */
+function setScreen(s) {
+  if (s === screen) return;
+  screen = s;
+  document.body.dataset.screen = s;
+  if (s !== 'game') {
+    input.releaseAll();
+    hud.setMenu(false);
+    helpOpen = false;
+  }
+  if (chat) {
+    if (s === 'lobby' && lobbyUi) chat.setMode('lobby', lobbyUi.chatSlot);
+    else chat.setMode(s === 'game' ? 'game' : 'off');
+    if (s === 'game') hud.chatSlot.append(chat.button); else chat.button.remove();
+  }
+  if (s === 'game') { hud.resetChips(); onResize(); }
+}
+
+/** The menu, with an error to show if there is one. */
+function showMenu(error = '') {
+  menu = createMenu(menuRoot, {
+    name: myName,
+    code: JOIN_CODE,
+    onHost: (name) => { remember(name); hostRoom('online'); },
+    onJoin: (name, code) => { remember(name); joinRoom('online', code); },
+    onSolo: (name) => { remember(name); startSolo(); },
+  });
+  setScreen('menu');
+  if (error) menu.setStatus(error, 'error');
+  menu.focus();
+}
+
+/** Keeps the name typed in the menu. */
+function remember(name) {
+  myName = saveName(name);
+}
+
+// ---- Solo ------------------------------------------------------------------------------------------
+/** A fresh solo host and client: the match starts as soon as you have a seat (at once in the demo). */
+function startSolo() {
+  if (client) client.close();
+  if (host) host.close();
+  unbindClient();
+  setSeatColors(null);
+  render.recolorPlayers();
+  colorsKey++;
+  host = new HostSession({ clock: sched.now, seats: SEATS, seed, botsFill: true });
+  const [a, b] = link.pair();
+  host.accept(a, { owner: true });
+  client = new ClientSession(b, { clock: sched.now, spectate: DEMO, name: myName });
+  if (DEMO) host.start();
+  else host.on('lobby', (lobby) => { if (!host.started && lobby.seats.some((s) => s.kind === 'human')) host.start(); });
+  follow = DEMO ? 0 : -1;
+  demoEndAt = -1;
+  hurtUntil = 0;
+  names = null; namesKey = '';
+  setScreen('game');
+}
+
+/** Leaves solo play for the menu. */
+function leaveSolo() {
+  if (client) client.close();
+  if (host) host.close();
+  host = null; client = null;
+  setPaused(false);
+  showMenu();
+}
+
+// ---- Rooms ---------------------------------------------------------------------------------------------
+/** Bumped by every leave, so the late result of an older attempt is dropped. */
+let roomGen = 0;
+let unbind = [];
+let welcomeTimer = 0, reconnectTimer = 0, reconnectUntil = 0, noRoomCount = 0;
+let awayNotice = null;
+let bgWorker = null;
+/** The seats' names for the player chips (null in solo play), and keys that change with them. */
+let names = null, namesKey = '', colorsKey = 0;
+/** A computer player's seat a watcher could take at the next round. */
+let seatFree = false;
+
+/** Stops listening to the client. */
+function unbindClient() {
+  for (const off of unbind) off();
+  unbind = [];
+}
+
+/** Listens to a room's client: the lobby, the match, chat, and the connection's fate. */
+function bindClient(c) {
+  unbindClient();
+  unbind.push(
+    c.on('welcome', () => {
+      clearTimeout(welcomeTimer);
+      noRoomCount = 0;
+      overlay.hide();
+      if (chat) chat.setLines(c.chatLines);
+      setAway(c.hostAway);
+      applyLobby();
+      setScreen(c.status === 'playing' ? 'game' : 'lobby');
+    }),
+    c.on('refused', ({ why }) => {
+      clearTimeout(welcomeTimer);
+      const kind = JOIN_ERROR_TEXT[why] ? why : 'other';
+      failRoom(new JoinError(kind), kind === 'full' || kind === 'other');
+    }),
+    c.on('lobby', applyLobby),
+    c.on('start', () => { setScreen('game'); hud.resetChips(); hurtUntil = 0; follow = -1; }),
+    c.on('ended', () => setScreen('lobby')),
+    c.on('chat', (l) => { if (chat) chat.add(l); }),
+    c.on('nope', ({ why }) => {
+      if (why === 'chat-fast') { if (chat) chat.showNote('Too fast. Wait a moment.'); }
+      else if (why === 'color') toasts.notice('That colour is taken', 'warn');
+      else if (why === 'cfg') toasts.notice('Too many players for that', 'warn');
+      else if (why === 'start') toasts.notice('Not everyone is ready', 'warn');
+    }),
+    c.on('away', ({ on }) => setAway(on)),
+    c.on('closed', ({ why }) => onClosed(why)),
+  );
+}
+
+/** The lobby changed: colours, names, the lobby screen, and the checks' auto-play. */
+function applyLobby() {
+  const l = client && client.lobby;
+  if (!l) return;
+  if (setSeatColors(l.seats.map((s) => s.color))) { render.recolorPlayers(); colorsKey++; }
+  names = l.seats.map((s) => (s.kind === 'bot' ? (s.hold ? s.name : 'CPU') : s.kind === 'human' ? s.name : ''));
+  namesKey = names.join('\n');
+  seatFree = l.seats.some((s) => s.kind === 'bot' && !s.hold);
+  if (lobbyUi) lobbyUi.update(l, client.seat, client.owner);
+  if (AUTO && client.status === 'lobby') {
+    const mine = l.seats[client.seat];
+    if (!client.owner && mine && mine.kind === 'human' && !mine.ready) client.setReady(true);
+    const people = l.seats.filter((s) => s.kind === 'human' && s.conn).length;
+    if (client.owner && l.can && people >= 2) client.start();
+  }
+}
+
+/** Shows or takes down the notice that the host's page is in the background. */
+function setAway(on) {
+  if (on && !awayNotice && net && !net.owner) awayNotice = toasts.standing('Host\'s screen is off · the game may stall');
+  else if (!on && awayNotice) { awayNotice(); awayNotice = null; }
+}
+
+/** The invite link for this room. */
+function roomLink() {
+  const base = `${location.origin}${location.pathname}`;
+  if (net && net.kind === 'local') return `${base}?local=join&code=${net.code}`;
+  return inviteLink(base, net ? net.code : '');
+}
+
+/** Copies text, through the clipboard where allowed and a hidden field otherwise. */
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const t = h('textarea', { class: 'copy-buffer', readonly: true });
+    t.value = text;
+    document.body.append(t);
+    t.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    t.remove();
+    return ok;
+  }
+}
+
+/** Sets up the screens for a room once its client exists. */
+function enterRoom() {
+  const code = net.code;
+  lobbyUi = createLobby(lobbyRoot, {
+    code,
+    on: {
+      leave: () => leaveRoom(),
+      copy: async () => toasts.notice(await copyText(roomLink()) ? 'Link copied' : roomLink(), 'good'),
+      share: async () => {
+        const url = roomLink();
+        if (navigator.share) {
+          try { await navigator.share({ title: 'Moonshot', text: `Join my Moonshot game: ${code}`, url }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
+        }
+        toasts.notice(await copyText(url) ? 'Link copied' : url, 'good');
+      },
+      ready: (on) => client && client.setReady(on),
+      color: (c) => client && client.setColor(c),
+      cfg: (cfg) => client && client.setCfg(cfg),
+      seat: (i, kind) => client && client.setSeat(i, kind),
+      kick: (i) => client && client.kick(i),
+      start: () => client && client.start(),
+    },
+  });
+  if (!chat) {
+    chat = createChat({
+      send: (text) => (client ? client.chat(text) : 'closed'),
+      isMine: (l) => !!client && !l.sys && l.seat >= 0 && l.seat === client.seat,
+      overlayRoot: chatOverlayRoot,
+      feedRoot: app,
+    });
+  }
+  bindClient(client);
+  if (host) startBackgroundTicker();
+}
+
+/** Something went wrong before getting in: say what, offer to try again (when it may help) or go back. */
+function failRoom(err, noRetry = false) {
+  const kind = err && err.kind ? err.kind : 'other';
+  const again = net ? { kind: net.kind, code: net.code, owner: net.owner } : null;
+  teardownRoom();
+  const buttons = [];
+  if (again && !noRetry && kind !== 'kicked' && kind !== 'version') {
+    buttons.push({ id: 'retry', label: 'RETRY', primary: true, onClick: () => (again.owner ? hostRoom(again.kind, again.code) : joinRoom(again.kind, again.code)) });
+  }
+  buttons.push({ id: 'back', label: 'BACK', primary: !buttons.length, onClick: () => { overlay.hide(); showMenu(); } });
+  overlay.show({ id: 'failed', text: err && err.message ? err.message : JOIN_ERROR_TEXT.other, buttons });
+}
+
+/** Hosts a room: the room code is registered first, then the host and this page's player. */
+async function hostRoom(kind, fixedCode = null) {
+  teardownRoom();
+  const gen = ++roomGen;
+  overlay.show({ id: 'connecting', text: 'Opening a room...', spin: true, buttons: [{ id: 'back', label: 'BACK', onClick: () => { roomGen++; overlay.hide(); showMenu(); } }] });
+  setScreen('none');
+  const h0 = new HostSession({ clock: realNow, seats: 4, seed, botsFill: true, lobbyAfterMs: ROOM.LOBBY_AFTER_MS });
+  let code = fixedCode || makeRoomCode();
+  let handle = null;
+  for (let tries = 1; ; tries++) {
+    try {
+      handle = kind === 'online' ? await hostOnline(code, (c) => h0.accept(c)) : hostLocal(code, (c) => h0.accept(c));
+      break;
+    } catch (e) {
+      if (gen !== roomGen) return;
+      if (e && e.kind === 'code-taken' && !fixedCode && tries < ROOM.HOST_CODE_TRIES) { code = makeRoomCode(); continue; }
+      net = { kind, code, owner: true };
+      failRoom(e instanceof JoinError ? e : new JoinError('other', e && e.message));
+      return;
+    }
+  }
+  if (gen !== roomGen) { handle.close(); return; }
+  host = h0;
+  room = handle;
+  net = { kind, code, owner: true };
+  host.setAway(document.hidden);
+  const [a, b] = memoryPair();
+  host.accept(a, { owner: true });
+  client = new ClientSession(b, { clock: realNow, name: myName, token: TOKEN });
+  enterRoom();
+}
+
+/** Joins a room by its code. */
+async function joinRoom(kind, code) {
+  teardownRoom();
+  const gen = ++roomGen;
+  net = { kind, code, owner: false };
+  overlay.show({ id: 'connecting', text: `Joining ${code}...`, spin: true, buttons: [{ id: 'back', label: 'BACK', onClick: () => leaveRoom() }] });
+  setScreen('none');
+  let conn;
+  try {
+    conn = kind === 'online' ? await joinOnline(code) : await joinLocal(code);
+  } catch (e) {
+    if (gen !== roomGen) return;
+    failRoom(e instanceof JoinError ? e : new JoinError('other', e && e.message));
+    return;
+  }
+  if (gen !== roomGen) { conn.close(); return; }
+  client = new ClientSession(conn, { clock: realNow, name: myName, token: TOKEN });
+  enterRoom();
+  welcomeTimer = setTimeout(() => {
+    if (gen === roomGen && client && client.status === 'joining') failRoom(new JoinError('timeout'));
+  }, ROOM.WELCOME_MS);
+}
+
+/** The client's connection ended: why decides what the player sees. */
+function onClosed(why) {
+  if (!net) return;
+  if (why === 'kicked') { endRoom('kicked', JOIN_ERROR_TEXT.kicked); return; }
+  if (why === 'host') { endRoom('closed', JOIN_ERROR_TEXT['host-closed']); return; }
+  if (net.owner) { endRoom('lost', JOIN_ERROR_TEXT.lost); return; }
+  // A guest whose link dropped: back in automatically with the same token, if the room is there.
+  reconnectUntil = performance.now() + ROOM.RECONNECT_FOR_MS;
+  noRoomCount = 0;
+  overlay.show({ id: 'reconnecting', text: 'Connection lost. Reconnecting...', spin: true, buttons: [{ id: 'leave', label: 'LEAVE', onClick: () => leaveRoom() }] });
+  if (client) { client.close(); unbindClient(); }
+  client = null;
+  input.releaseAll();
+  reconnectTimer = setTimeout(reconnect, ROOM.RECONNECT_FIRST_MS);
+}
+
+/** One attempt to get back into the room. */
+async function reconnect() {
+  if (!net || net.owner) return;
+  const gen = roomGen;
+  const { kind, code } = net;
+  let conn;
+  try {
+    conn = kind === 'online' ? await joinOnline(code, { timeoutMs: 10000 }) : await joinLocal(code);
+  } catch (e) {
+    if (gen !== roomGen) return;
+    if (e && e.kind === 'no-room') noRoomCount++;
+    if (noRoomCount >= ROOM.NO_ROOM_TRIES || performance.now() >= reconnectUntil) { endRoom('lost', JOIN_ERROR_TEXT.lost); return; }
+    reconnectTimer = setTimeout(reconnect, ROOM.RECONNECT_GAP_MS);
+    return;
+  }
+  if (gen !== roomGen) { conn.close(); return; }
+  client = new ClientSession(conn, { clock: realNow, name: myName, token: TOKEN });
+  bindClient(client);
+  welcomeTimer = setTimeout(() => {
+    if (gen !== roomGen || !client || client.status !== 'joining') return;
+    client.close();
+    unbindClient();
+    client = null;
+    if (performance.now() < reconnectUntil) reconnectTimer = setTimeout(reconnect, ROOM.RECONNECT_GAP_MS);
+    else endRoom('lost', JOIN_ERROR_TEXT.lost);
+  }, ROOM.WELCOME_MS);
+}
+
+/** The room is over for this player: one sentence, and back to the menu. */
+function endRoom(id, text) {
+  teardownRoom();
+  overlay.show({ id, text, buttons: [{ id: 'back', label: 'BACK TO MENU', primary: true, onClick: () => { overlay.hide(); showMenu(); } }] });
+}
+
+/** Leaves the room on purpose, for the menu. */
+function leaveRoom() {
+  teardownRoom();
+  overlay.hide();
+  showMenu();
+}
+
+/** Closes everything of the room this page is in (sessions, transport, screens, timers). */
+function teardownRoom() {
+  roomGen++;
+  clearTimeout(welcomeTimer);
+  clearTimeout(reconnectTimer);
+  welcomeTimer = 0; reconnectTimer = 0;
+  unbindClient();
+  if (client) client.close();
+  if (host) host.close();
+  if (room) room.close();
+  client = null; host = null; room = null; net = null;
+  stopBackgroundTicker();
+  setAway(false);
+  if (chat) { chat.destroy(); chat = null; }
+  lobbyUi = null;
+  lobbyRoot.replaceChildren();
+  names = null; namesKey = '';
+  if (setSeatColors(null)) { render.recolorPlayers(); colorsKey++; }
+  setPaused(false);
+  input.releaseAll();
+}
+
+// A host's page that is hidden gets its timers slowed to about once a second, and every other
+// player's game would crawl. A worker's timer is not slowed that way: it keeps the host stepping.
+function startBackgroundTicker() {
+  stopBackgroundTicker();
+  try {
+    const src = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${ROOM.BG_TICK_MS});`], { type: 'text/javascript' }));
+    bgWorker = new Worker(src);
+    URL.revokeObjectURL(src);
+    bgWorker.onmessage = () => {
+      if (performance.now() - lastRaf < LOOP.RAF_STALL_MS) return;
+      try { tick(performance.now()); } catch (e) { pushError(e && e.stack ? e.stack : e); }
+    };
+  } catch { bgWorker = null; /* the plain fallback timer below still steps it, more slowly */ }
+}
+function stopBackgroundTicker() {
+  if (bgWorker) { bgWorker.terminate(); bgWorker = null; }
+}
 
 // ---- Each frame ------------------------------------------------------------------------------------
 /** The seat the camera follows: you while alive; otherwise someone still in. */
@@ -212,16 +642,27 @@ function onEvents(evs, v, seat) {
   }
 }
 
-/** Runs the pretend network, the host and the client up to the game clock. */
+/** Runs the network, the host and the client up to now. */
 function advance() {
-  if (paused) return;
-  const now = gameNow();
-  sched.runUntil(now);
-  host.update();
-  sched.runUntil(now);
-  client.update();
-  input.update(now / 1000);
-  if (host.state && hasNaN(host.state)) { pushError('NaN in the host state; restarting'); restart(); }
+  if (!client) return;
+  if (!net) {
+    // Solo: the pretend network, the host and the client on the game clock (which pauses).
+    if (paused) return;
+    const now = gameNow();
+    sched.runUntil(now);
+    if (host) host.update();
+    sched.runUntil(now);
+    client.update();
+    if (screen === 'game') input.update(now / 1000);
+  } else {
+    if (host) host.update();
+    if (client) client.update();
+    if (client && screen === 'game') input.update(realNow() / 1000);
+  }
+  if (host && host.state && hasNaN(host.state)) {
+    pushError('NaN in the host state');
+    if (!net) restart();
+  }
 }
 
 const shownAim = { u: null, dir: null, speed: 0 };
@@ -244,7 +685,8 @@ function currentAim(seat) {
 let lastDraw = -1;
 // Options for the renderer and the HUD, filled in each frame (no new objects per frame).
 const drawOpts = { dt: 0, clock: 0, followSeat: 0, turn: 0, aim: null, mySeat: -1, showMarker: false, frozen: false };
-const hudOpts = { mySeat: -1, followSeat: 0, paused: false, helpOpen: false, demo: DEMO, showRtt: LAG > 0, input: null, aim: null, outcome: 'land', hurt: false };
+const hudOpts = { mySeat: -1, followSeat: 0, paused: false, helpOpen: false, demo: DEMO, showRtt: LAG > 0, input: null, aim: null, outcome: 'land', hurt: false,
+  online: false, owner: false, names: null, namesKey: '', colorsKey: 0, seatFree: false };
 const prof = { sim: 0, draw: 0 };
 debug.prof = prof;
 const profAdd = (key, ms) => { prof[key] = +(prof[key] * 0.95 + ms * 0.05).toFixed(3); };
@@ -257,6 +699,7 @@ function draw(now) {
   if (dt > 0) debug.fps = debug.fps ? debug.fps * 0.92 + (1 / dt) * 0.08 : 1 / dt;
   dt = Math.min(dt, LOOP.MAX_FRAME_DT);
   clock += dt;
+  if (!client) return;
   const v = view();
   if (!v.ready) return;
   const seat = followSeat();
@@ -278,6 +721,8 @@ function draw(now) {
   render.draw(v, drawOpts);
   hudOpts.mySeat = mySeat(); hudOpts.followSeat = seat; hudOpts.paused = paused; hudOpts.helpOpen = helpOpen;
   hudOpts.input = input; hudOpts.aim = aim; hudOpts.outcome = render.aimOutcome; hudOpts.hurt = clock < hurtUntil;
+  hudOpts.online = !!net; hudOpts.owner = !!net && client.owner; hudOpts.showRtt = LAG > 0 || (!!net && !net.owner);
+  hudOpts.names = names; hudOpts.namesKey = namesKey; hudOpts.colorsKey = colorsKey; hudOpts.seatFree = seatFree;
   hud.update(v, hudOpts);
   radarTimer -= dt;
   if (radarTimer <= 0) {
@@ -290,45 +735,77 @@ function draw(now) {
   debug.renderScale = render.renderScale;
 }
 
+/** One step of the page from the worker's timer: the sessions, the picture if anyone can see it, notices. */
+function tick(now) {
+  advance();
+  if (screen === 'game' && !document.hidden) draw(now);
+  else lastDraw = now;
+  toasts.tick(now);
+  if (chat) chat.tick(now);
+}
+
 let lastRaf = -1;
-/** One animation frame: advance, then draw. */
+/** One animation frame. */
 function frame() {
   requestAnimationFrame(frame);
   try {
     const now = performance.now();
-    if (lastRaf > 0) render.adaptQuality(now - lastRaf);
+    if (lastRaf > 0 && screen === 'game') render.adaptQuality(now - lastRaf);
     lastRaf = now;
+    const t0 = performance.now();
     advance();
-    profAdd('sim', performance.now() - now);
-    draw(now);
+    profAdd('sim', performance.now() - t0);
+    if (screen === 'game') draw(now);
+    else lastDraw = now;
+    toasts.tick(now);
+    if (chat) chat.tick(now);
   } catch (e) {
     pushError(e && e.stack ? e.stack : e);
   }
 }
 
-newSession();
 onResize();
 requestAnimationFrame(frame);
 
-// Fallback timer: only takes over when animation frames stop arriving (headless screenshot tools);
-// in a normal tab it does nothing, so nothing is ever stepped twice.
+// Fallback timer: only takes over when animation frames stop arriving (headless screenshot tools,
+// a hidden tab); in a normal tab it does nothing, so nothing is ever stepped twice.
 setInterval(() => {
   const now = performance.now();
   if (now - lastRaf < LOOP.RAF_STALL_MS) return;
   try {
     advance();
-    if (now - lastDraw > 120) draw(now);
+    if (screen === 'game' && now - lastDraw > 120) draw(now);
+    toasts.tick(now);
+    if (chat) chat.tick(now);
   } catch (e) {
     pushError(e && e.stack ? e.stack : e);
   }
 }, 16);
 
-// Leaving the tab pauses a real game (the demo keeps running).
+// Leaving the tab pauses solo play (the demo keeps running); a host's room says it is away.
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && !DEMO && view().phase === 'play') setPaused(true);
+  if (host && net) host.setAway(document.hidden);
+  else if (document.hidden && !DEMO && !net && client && screen === 'game' && view().phase === 'play') setPaused(true);
+});
+
+// Closing the page: a host closes the room (everyone is told at once); a guest says goodbye.
+addEventListener('pagehide', () => {
+  if (host && net) host.close();
+  if (room) room.close();
+  if (client) client.close();
 });
 
 debug.restart = restart;
 debug.render = render;
 debug.input = input;
 debug.setPaused = setPaused;
+debug.leave = () => (net ? leaveRoom() : leaveSolo());
+debug.chat = () => (chat ? { open: chat.open, unread: chat.unread, mode: chat.mode } : null);
+
+// ---- Start -------------------------------------------------------------------------------------------
+if (SOLO_NOW) startSolo();
+else if (LOCAL === 'host' || ONLINE === 'host') hostRoom(LOCAL === 'host' ? 'local' : 'online', CODE_PARAM || null);
+else if (LOCAL === 'join' || ONLINE === 'join') {
+  if (CODE_PARAM) joinRoom(LOCAL === 'join' ? 'local' : 'online', CODE_PARAM);
+  else showMenu('A room code is 5 letters.');
+} else showMenu();

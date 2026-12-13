@@ -55,9 +55,16 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   double-clicked file). Add `--lan` to let a phone on the same Wi-Fi open it.
 - Screenshot a page: `node tools/realshot.mjs <url> <out.png> ...` (drives headless Edge and
   prints the page's errors). Write pictures outside the repository or under `explore/`.
-- Page options: `?seed=N`, `?demo=1` (computer players on every seat), `?players=2|3|4`,
-  `?lag=<ms>` (a simulated slow link in solo play). The page exposes `window.__moonshot` for
-  checks.
+- Online play end to end: `node tools/pair.mjs --local` (two headless Edge pages through
+  BroadcastChannel) or `--online` (the real PeerJS broker; add `--relay` to force the relay). It
+  starts its own server on a spare localhost port unless given `--base=<url>`, prints PASS or FAIL
+  per step and exits non-zero on a failure. `tools/net-check.html` shows which STUN and relay
+  servers answer from a device.
+- Page options: `?join=CODE` (menu with the code filled in), `?online=host|join&code=ABCDE`,
+  `?local=host|join&code=ABCDE` (tabs of one browser), `?name=`, `?auto=1` (checks: a guest
+  readies, a host starts when allowed), `?relay=only`; solo at once with `?solo=1`, `?demo=1`
+  (computer players on every seat), `?players=2|3|4`, `?lag=<ms>` (a simulated slow link);
+  `?seed=N`. The page exposes `window.__moonshot` for checks.
 - Lint/format: none.
 
 ## Git

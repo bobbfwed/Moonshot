@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network check (test page)</title>
+<style>
+  body { margin: 1rem; background: #0B1020; color: #F4F1EA; font: 14px ui-monospace, Consolas, monospace; }
+  h1 { font-size: 1.1rem; letter-spacing: 0.1em; }
+  .bad { color: #FF5A5F; } .ok { color: #3DDC84; }
+  #out { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<!--
+  A test page: checks what this computer's network allows a browser-to-browser game to use.
+  Open it on each player's computer or phone (it works from the published site too):
+    http://localhost:5173/tools/net-check.html
+  It asks each helper server the game uses for a way to be reached, and reports:
+    host   an address on your own network (only useful to players in the same house)
+    srflx  your public address, found through a STUN server (works unless your router or the
+           other player's is the strict kind)
+    relay  an address on a TURN relay server (works through almost anything, if the relay is up)
+  If a player gets no srflx and no relay, he cannot join or host online from that network.
+  It also says whether the owner's own relay (src/net/relay.js) is filled in, and if it is,
+  whether it answers.
+  Ported from "No Receipt No Mercy" tools/net-check.html (lines are added with textContent here).
+-->
+<h1>NETWORK CHECK FOR ONLINE PLAY</h1>
+<div id="out">Checking, about 8 seconds...</div>
+<script type="module">
+  import { ICE_SERVERS, OWN_RELAY, OWN_RELAY_PROBLEM } from '../src/net/transports.js';
+  const out = document.getElementById('out');
+  out.textContent = '';
+  const say = (t, cls = '') => {
+    const line = document.createElement('div');
+    if (cls) line.className = cls;
+    line.textContent = t || ' ';
+    out.append(line);
+  };
+
+  async function probe(label, servers, relayOnly) {
+    const found = new Set();
+    try {
+      const pc = new RTCPeerConnection({ iceServers: servers, iceTransportPolicy: relayOnly ? 'relay' : 'all' });
+      pc.createDataChannel('probe');
+      pc.onicecandidate = (e) => { if (e.candidate && e.candidate.candidate) found.add(e.candidate.type || (/ typ (\w+)/.exec(e.candidate.candidate) || [])[1]); };
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise((r) => { pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') r(); }; setTimeout(r, 7000); });
+      pc.close();
+    } catch (err) {
+      say(`${label}: error ${err.message}`, 'bad');
+      return found;
+    }
+    const list = [...found].join(', ') || 'nothing';
+    const good = relayOnly ? found.has('relay') : found.has('srflx') || found.has('relay');
+    say(`${label}: ${list}`, good ? 'ok' : 'bad');
+    return found;
+  }
+
+  say(`Browser: ${navigator.userAgent}`);
+  say('');
+  if (OWN_RELAY) say(`Your own relay (src/net/relay.js): set up, ${OWN_RELAY.urls.length} address(es).`, 'ok');
+  else if (OWN_RELAY_PROBLEM === 'empty') say('Your own relay (src/net/relay.js): NOT SET UP. Only the free public relays below are tried.', 'bad');
+  else say(`Your own relay (src/net/relay.js): filled in, but NOT USED because something is wrong: ${OWN_RELAY_PROBLEM}`, 'bad');
+  say('');
+  const all = await probe('Everything the game uses', ICE_SERVERS, false);
+  let own = null;
+  for (const s of ICE_SERVERS) {
+    const urls = [].concat(s.urls);
+    const isTurn = urls.some((u) => u.startsWith('turn'));
+    const label = s === OWN_RELAY ? 'your relay' : isTurn ? 'relay     ' : 'stun      ';
+    const found = await probe(`  ${label} ${urls.join(' , ')}`, [s], isTurn);
+    if (s === OWN_RELAY) own = found;
+  }
+  say('');
+  if (OWN_RELAY && own) {
+    if (own.has('relay')) say('YOUR RELAY: answered. Players who cannot reach each other directly will go through it.', 'ok');
+    else say('YOUR RELAY: did not answer. Check the addresses, user name and password in src/net/relay.js against the provider\'s dashboard.', 'bad');
+  }
+  if (all.has('relay')) say('RESULT: this network can use a relay. Online play should work from here.', 'ok');
+  else if (all.has('srflx')) say('RESULT: no relay answered, but your public address was found. Online play works with most other players, not all.', 'ok');
+  else say('RESULT: nothing but local addresses. Online play will not work from this network (a firewall, VPN or browser setting is blocking it).', 'bad');
+</script>
+</body>
+</html>

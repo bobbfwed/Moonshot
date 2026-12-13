@@ -1,8 +1,9 @@
-// The HUD: everything drawn in HTML over the 3D view. Player chips (lives, rocks held, round
+// The HUD: everything drawn in HTML over the 3D view. Player chips (name, lives, rocks held, round
 // wins), the round clock, the round-trip readout, the power gauge, the countdown, the round-end
-// and match-end panels, help, and the "rotate your phone" cover. It reads the client's view and
-// the input state each frame and writes to the page only what changed. Text goes in with
-// textContent; the only markup set directly is this file's own icons.
+// and match-end panels, help, the game menu (leave; back to the lobby for the host), a place for
+// the chat button, and the "rotate your phone" cover. It reads the client's view and the input
+// state each frame and writes to the page only what changed. Text goes in with textContent
+// (player names included); the only markup set directly is this file's own icons.
 import { h, setText, setClass, setStyle } from './dom.js';
 import { SEAT_CSS, OUTCOME_CSS } from '../render/render.js';
 import { C, LAND_LIMIT_SPEED, LOST_SPEED, CIRCULAR_SPEED } from '../sim/index.js';
@@ -16,6 +17,7 @@ const ICONS = {
   left: '<svg viewBox="0 0 24 24" class="ico"><path d="M8 7a8 8 0 1 1-2.5 7"></path><path d="M4 4.5l4 2.5-1 4.5" class="join"></path></svg>',
   right: '<svg viewBox="0 0 24 24" class="ico"><path d="M16 7a8 8 0 1 0 2.5 7"></path><path d="M20 4.5l-4 2.5 1 4.5" class="join"></path></svg>',
   rotate: '<svg viewBox="0 0 48 48" class="ico big"><rect x="15" y="6" width="18" height="30" rx="3"></rect><path d="M8 40a18 18 0 0 0 26 2"></path><path d="M30 38l4 4-5 2" class="join"></path></svg>',
+  menu: '<svg viewBox="0 0 24 24" class="ico"><path d="M5 7h14M5 12h14M5 17h14"></path></svg>',
   drag: '<svg id="drag" class="hidden" aria-hidden="true"><line id="drag-line" x1="0" y1="0" x2="0" y2="0"></line><circle id="drag-origin" cx="0" cy="0" r="7"></circle><circle id="drag-tip" cx="0" cy="0" r="4"></circle></svg>',
 };
 
@@ -28,11 +30,20 @@ const fmtTime = (t) => {
 /** 1st, 2nd, 3rd, 4th. */
 const ordinal = (n) => `${n}${n === 1 ? 'st' : n === 2 ? 'nd' : n === 3 ? 'rd' : 'th'}`;
 
+/** A name cut to fit a player chip. */
+const shortName = (name, max) => {
+  const chars = Array.from(String(name || ''));
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}.` : chars.join('');
+};
+
+/** Round trip readout colours: good, fair, poor (ms). */
+const RTT_GOOD = 100, RTT_FAIR = 220;
+
 /**
  * Builds the HUD inside `root`. `on` holds the buttons' actions:
- *   restart(), pause(), help(force), again(), canAgain(), chip(seat)
+ *   restart(), pause(), help(force), again(), canAgain(), chip(seat), leave(), lobby(), canLobby()
  * Returns { update(view, ui), layoutGauge(gaugeFrac), flashHit(seat), flashNoRock(seat),
- *   radarCanvas, turnLeft, turnRight }.
+ *   radarCanvas, turnLeft, turnRight, chatSlot, setMenu(open), menuOpen() }.
  */
 export function createHud(root, on) {
   const el = {};
@@ -40,7 +51,7 @@ export function createHud(root, on) {
 
   el.dragLayer = h('div', { class: 'drag-layer', html: ICONS.drag });
   el.players = h('div', { id: 'players' });
-  el.rtt = h('div', { class: 'chip stat hidden', id: 'rtt', title: 'round trip to the host' }, h('small', null, 'RTT'), el.rttN = h('span', null, '--'));
+  el.rtt = h('div', { class: 'chip stat hidden', id: 'rtt', title: 'round trip to the host' }, el.rttN = h('span', null, '--'), h('small', null, 'ms'));
   el.flying = h('div', { class: 'chip stat', id: 'flying', title: 'rocks in flight', html: ICONS.flying });
   el.flying.append(el.flyingN = h('span', null, '0'));
   el.timer = h('div', { class: 'chip stat', id: 'timer', title: 'round time', html: ICONS.timer });
@@ -49,10 +60,26 @@ export function createHud(root, on) {
   el.pause = btn('btn-pause', 'pause (P)', ICONS.pause, () => on.pause());
   el.restart = btn('btn-restart', 'restart (R)', ICONS.restart, () => on.restart());
   el.help = h('button', { class: 'btn', id: 'btn-help', title: 'help (H)', 'aria-label': 'help', onclick: () => on.help() }, h('span', { class: 'q' }, '?'));
+  el.chatSlot = h('span', { class: 'chat-slot' });
+  el.menuBtn = btn('btn-menu', 'menu', ICONS.menu, () => setMenu(!menuOpen));
   const topbar = h('div', { id: 'topbar' },
     h('div', { class: 'chip title' }, 'MOONSHOT'),
     el.players,
-    h('div', { class: 'right-group' }, el.rtt, el.flying, el.timer, el.restart, el.pause, el.help));
+    h('div', { class: 'right-group' }, el.rtt, el.flying, el.timer, el.restart, el.pause, el.chatSlot, el.help, el.menuBtn));
+
+  // The game menu: leave, and for the host of a room, back to the lobby.
+  el.leave = h('button', { class: 'btn wide', id: 'menu-leave', onclick: () => { setMenu(false); on.leave(); } }, 'LEAVE');
+  el.toLobby = h('button', { class: 'btn wide', id: 'menu-lobby', onclick: () => { setMenu(false); on.lobby(); } }, 'BACK TO LOBBY');
+  el.menuPanel = h('div', { id: 'game-menu', class: 'panel modal hidden' },
+    el.toLobby, el.leave,
+    h('button', { class: 'btn wide', onclick: () => setMenu(false) }, 'CLOSE'));
+  let menuOpen = false;
+  function setMenu(open) {
+    menuOpen = !!open;
+    setClass(el.menuPanel, 'hidden', !menuOpen);
+    setClass(el.toLobby, 'hidden', !on.canLobby());
+    setClass(el.menuBtn, 'on', menuOpen);
+  }
 
   el.radarCanvas = h('canvas', { id: 'radar' });
   const radar = h('div', { id: 'radar-wrap', class: 'panel' }, el.radarCanvas);
@@ -101,10 +128,12 @@ export function createHud(root, on) {
   el.matchSub = h('div', { class: 'end-sub' });
   el.matchTally = h('div', { class: 'tally' });
   el.again = h('button', { class: 'btn wide primary', onclick: () => on.again() }, 'AGAIN');
+  el.lobbyBtn = h('button', { class: 'btn wide primary', id: 'end-lobby', onclick: () => on.lobby() }, 'LOBBY');
+  el.matchNote = h('div', { class: 'end-note hidden' }, 'Back to the lobby in a moment');
   el.matchPanel = h('div', { id: 'match-end', class: 'panel modal hidden' }, el.matchTitle, el.matchSub, el.matchTally,
-    h('div', { class: 'end-buttons' }, el.again));
+    h('div', { class: 'end-buttons' }, el.again, el.lobbyBtn), el.matchNote);
 
-  el.hud = h('div', { id: 'hud' }, topbar, radar, el.gauge, turn, el.status, el.count, el.helpPanel, el.roundPanel, el.matchPanel);
+  el.hud = h('div', { id: 'hud' }, topbar, radar, el.gauge, turn, el.status, el.count, el.helpPanel, el.roundPanel, el.matchPanel, el.menuPanel);
   el.rotate = h('div', { id: 'rotate', html: ICONS.rotate }, h('div', null, 'ROTATE'));
   root.append(el.dragLayer, el.hud, el.rotate);
   el.drag = el.dragLayer.querySelector('#drag');
@@ -116,22 +145,31 @@ export function createHud(root, on) {
 
   // ---- Player chips ------------------------------------------------------------------------------
   const chips = [];
-  let chipKey = '';
-  /** (Re)builds the chips when the number of seats, your seat or the rules change. */
-  function buildChips(view, mySeat) {
-    const key = `${view.players.length}/${mySeat}/${view.rules.lives}/${view.rules.roundWins}`;
-    if (key === chipKey) return;
-    chipKey = key;
+  let chipKey = null;
+  /**
+   * (Re)builds the chips when the number of seats, your seat, the rules, the names or the colours
+   * change. `names` is the lobby's seat names (or null in solo play: no names shown).
+   */
+  function buildChips(view, mySeat, names, namesKey, colorsKey) {
+    // Compared field by field, so nothing is made on the frames where nothing changed.
+    const k = chipKey;
+    if (k && k.n === view.players.length && k.me === mySeat && k.lives === view.rules.lives && k.wins === view.rules.roundWins
+      && k.names === namesKey && k.colors === colorsKey) return;
+    chipKey = { n: view.players.length, me: mySeat, lives: view.rules.lives, wins: view.rules.roundWins, names: namesKey, colors: colorsKey };
     el.players.textContent = '';
     chips.length = 0;
+    const maxName = view.players.length > 3 ? 7 : 10;
     for (let i = 0; i < view.players.length; i++) {
       const lives = [], ammo = [], wins = [];
       for (let k = 0; k < view.rules.lives; k++) lives.push(h('span', { class: 'pip on' }));
       for (let k = 0; k < C.MAX_CARRY; k++) ammo.push(h('i'));
       for (let k = 0; k < view.rules.roundWins; k++) wins.push(h('b'));
-      const chip = h('div', { class: `chip pchip${i === mySeat ? ' me' : ''}`, onclick: () => on.chip(i) },
-        h('div', { class: 'pips' }, lives), h('div', { class: 'ammo' }, ammo), h('div', { class: 'wins', title: 'rounds won' }, wins),
-        i === mySeat ? h('span', { class: 'tag' }, 'YOU') : null);
+      const name = names && names[i] ? names[i] : '';
+      // The name sits beside the marks on a wide screen and above them on a small one (style.css).
+      const chip = h('div', { class: `chip pchip${i === mySeat ? ' me' : ''}${name ? ' named' : ''}`, onclick: () => on.chip(i), title: name || null },
+        name ? h('span', { class: 'pname' }, shortName(name, maxName)) : null,
+        h('div', { class: 'prow' }, h('div', { class: 'pips' }, lives), h('div', { class: 'ammo' }, ammo), h('div', { class: 'wins', title: 'rounds won' }, wins)),
+        i === mySeat && !name ? h('span', { class: 'tag' }, 'YOU') : null);
       chip.style.setProperty('--c', SEAT_CSS[i]);
       el.players.append(chip);
       chips.push({ chip, lives, ammo, wins, l: -1, a: -1, w: -1, alive: null, watch: null });
@@ -162,15 +200,23 @@ export function createHud(root, on) {
   }
 
   // ---- Per-frame update ----------------------------------------------------------------------------
-  const cache = { flying: -1, secs: -1, low: null, gauge: '', gOutcome: '', gLive: -1, gRing: null, fill: -1, status: '', count: '', round: '', match: '', rtt: -2 };
+  const cache = { flying: -1, secs: -1, low: null, gauge: '', gOutcome: '', gLive: -1, gRing: null, fill: -1, status: '', count: '', round: '', match: '', rtt: -2, rttBand: '', online: null };
 
   /**
    * ui: { mySeat, followSeat, paused, helpOpen, demo, showRtt, input (from createInput),
-   *       aim: { speed } | null (the aim drawn), outcome, clock, hurt }
+   *       aim: { speed } | null (the aim drawn), outcome, clock, hurt,
+   *       online (a room, not solo), owner (this player hosts it), names, namesKey, colorsKey,
+   *       seatFree (a computer player's seat a watcher will take next round) }
    */
   function update(view, ui) {
     if (!view.ready) return;
-    buildChips(view, ui.mySeat);
+    buildChips(view, ui.mySeat, ui.names, ui.namesKey, ui.colorsKey);
+    if (cache.online !== ui.online) {
+      cache.online = ui.online;
+      // A room's clock is everyone's: nobody can pause or restart it.
+      setClass(el.restart, 'hidden', ui.online);
+      setClass(el.pause, 'hidden', ui.online);
+    }
     for (let i = 0; i < chips.length; i++) {
       const cv = chips[i], pl = view.players[i];
       if (!pl) continue;
@@ -197,7 +243,12 @@ export function createHud(root, on) {
     setClass(el.rtt, 'hidden', !ui.showRtt);
     if (ui.showRtt) {
       const t = view.rtt > 0 ? Math.round(view.rtt) : -1;
-      if (cache.rtt !== t) { cache.rtt = t; setText(el.rttN, t >= 0 ? t : '--'); }
+      if (cache.rtt !== t) {
+        cache.rtt = t;
+        setText(el.rttN, t >= 0 ? t : '--');
+        const band = t < 0 ? '' : t < RTT_GOOD ? 'good' : t < RTT_FAIR ? 'fair' : 'poor';
+        if (band !== cache.rttBand) { cache.rttBand = band; el.rtt.className = `chip stat ${band}`; }
+      }
     }
 
     // Gauge.
@@ -241,9 +292,9 @@ export function createHud(root, on) {
     // Status chip.
     const me = view.players[ui.mySeat];
     let status = '';
-    if (ui.paused || ui.helpOpen) status = 'PAUSED';
+    if (ui.paused || (ui.helpOpen && !ui.online)) status = 'PAUSED';
     else if (ui.demo) status = 'DEMO';
-    else if (ui.mySeat < 0) status = 'WATCHING';
+    else if (ui.mySeat < 0) status = ui.online && ui.seatFree ? 'WATCHING · YOU PLAY NEXT ROUND' : 'WATCHING';
     else if (me && !me.alive && view.phase === 'play') status = 'OUT · WATCHING';
     if (cache.status !== status) {
       cache.status = status;
@@ -298,6 +349,9 @@ export function createHud(root, on) {
         }
         fillTally(el.matchTally, view, view.matchWinners);
         setClass(el.again, 'hidden', !!ui.demo || !on.canAgain());
+        // In a room: the host may take everyone back now; it happens by itself a moment later.
+        setClass(el.lobbyBtn, 'hidden', !ui.online || !ui.owner);
+        setClass(el.matchNote, 'hidden', !ui.online || ui.owner);
       }
     }
 
@@ -327,6 +381,11 @@ export function createHud(root, on) {
     radarCanvas: el.radarCanvas,
     turnLeft: el.left,
     turnRight: el.right,
+    chatSlot: el.chatSlot,
+    setMenu,
+    menuOpen: () => menuOpen,
+    /** Forgets the chips, so the next update builds them afresh (a new room or match). */
+    resetChips() { chipKey = null; },
     /** A player was hit: their chip flashes. */
     flashHit(seat) { if (chips[seat]) pulse(chips[seat].chip, 'flash'); },
     /** No rock to throw: your rock marks blink and the gauge shakes. */

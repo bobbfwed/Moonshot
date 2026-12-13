@@ -1,32 +1,45 @@
-// The host session: owns the one real simulation, the seats and a minimal lobby. Players connect
-// through any transport (src/net/transports.js); the host checks every message
+// The host session: owns the one real simulation, the seats, the lobby and the chat. Players
+// connect through any transport (src/net/transports.js); the host checks every message
 // (src/net/protocol.js), applies valid commands at its next step, steps the simulation at a
 // fixed rate from the clock it is given, and sends snapshots about 15 times a second on the fast
 // lane and the simulation's events on the reliable one.
 //
 // The host has no seat of its own: the person at the host's screen plays through a
-// ClientSession joined over a memory link, exactly like everyone else.
+// ClientSession joined over a memory link, exactly like everyone else. That connection is the
+// room's owner (accept(conn, { owner: true })): it sits on seat 1 (index 0), is always ready, and
+// only it may change the settings, seat or remove players, start, and end a match.
 //
-//   const host = new HostSession({ clock, seats: 4, seed, rules, botsFill: true })
-//   host.accept(conn)          a player's connection (the player sends 'hello' next)
-//   host.start()               the match begins: open seats become bots (if botsFill)
-//   host.update()              run any steps that are due (call often: every frame)
-//   host.restart({ seed })     a fresh match with the same seats
-//   host.lobby()               { seats: [{ kind: 'open'|'human'|'bot', name }], botsFill, started }
-//   host.on('lobby', fn)       seats or settings changed
-//   host.close()
+//   const host = new HostSession({ clock, seats: 4, seed, rules, botsFill: true, lobbyAfterMs })
+//   host.accept(conn, { owner })   a player's connection (the player sends 'hello' next)
+//   host.start()                   the match begins now (the 'start' message checks canStart first)
+//   host.update()                  run any steps that are due (call often: every frame)
+//   host.restart({ seed })         a fresh match with the same seats
+//   host.toLobby()                 ends the match: everyone back in the lobby, ready marks cleared
+//   host.setAway(on)               the host's page is hidden (or back): everyone is told
+//   host.lobby()                   what the lobby shows (see protocol.js for a seat)
+//   host.on('lobby' | 'events' | 'chat', fn)
+//   host.close()                   ends the room: everyone is told and disconnected
 //
-// Seats: before the start, each player who says hello takes the first open seat. A player who
-// leaves mid-match is replaced by a bot at once. A player who joins mid-match watches until the
-// next round's countdown, then takes over a bot's seat (if any; a hello with spectate: true only
-// ever watches).
+// Seats: in the lobby, each player who says hello takes the first open seat; a full room turns
+// him away. A person who drops out of the lobby keeps his seat for LOBBY.GRACE_MS so he can come
+// back to it. Mid-match, a person who leaves is replaced by a computer player at once, which keeps
+// his lives and round wins; if he comes back with the same token (a random id his browser keeps)
+// he takes the seat back at once. Someone who joins mid-match watches until the next round's
+// countdown, then takes over a computer player's seat (one not kept for someone who dropped out);
+// a hello with spectate: true only ever watches. A removed ('kicked') player's token is refused
+// for the rest of the room's life.
 //
 // Time: the host's time is the match's simulation time, step * DT, in ms when sent: tick 0 is
-// the moment start() was called. If the host falls more than MAX_STEPS behind (a frozen tab), it
+// the moment the match started. If the host falls more than MAX_STEPS behind (a frozen tab), it
 // drops the missed time instead of racing through it, and counts the dropped ms in `dropped`,
-// which every snapshot and pong carries so players can keep their clocks right.
+// which every snapshot and pong carries so players can keep their clocks right. Nothing here reads
+// the wall clock or sets a timer: lobby timeouts are checked in update() against `clock`.
 import { C, createMatch, step, setSeatKind, snapshot, makeRules } from '../sim/index.js';
-import { PROTOCOL, checkFromClient, welcome, refuse, lobbyMsg, startMsg, snapMsg, evMsg, pong, bye } from './protocol.js';
+import {
+  PROTOCOL, PALETTE_SIZE, checkFromClient, welcome, refuse, lobbyMsg, startMsg, snapMsg, evMsg, pong, bye, chatMsg, nope,
+  awayMsg,
+} from './protocol.js';
+import { cleanName, cleanChatText, defaultName, ChatRateLimit, CHAT_KEEP } from './chat.js';
 import { Emitter } from './emitter.js';
 
 export const TICK_MS = 1000 / C.TICK_HZ;
@@ -38,6 +51,20 @@ const MAX_STEPS = 60;
 const MAX_PEERS = 12;
 /** Commands one player may send: a burst of CMD_BURST, refilled at CMD_RATE a second. */
 const CMD_BURST = 40, CMD_RATE = 40;
+/** Lobby and chat messages one player may send: a burst, refilled at a rate a second. */
+const MSG_BURST = 20, MSG_RATE = 5;
+
+/** Lobby timing (ms). */
+export const LOBBY = Object.freeze({
+  GRACE_MS: 15000,        // a person who drops out of the lobby keeps his seat this long
+  // A seat whose connection has said nothing for this long may be taken over by a hello with the
+  // same token: the person's page noticed its link had died and came back before the host noticed.
+  // (Players ping several times a second, so a live connection is never this quiet.)
+  STALE_MS: 3000,
+});
+
+/** A seat with nobody on it. */
+const openSeat = () => ({ kind: 'open', peer: null, name: '', color: -1, ready: false, token: '', auto: false, owner: false, dropAt: -1 });
 
 export class HostSession extends Emitter {
   /**
@@ -46,20 +73,26 @@ export class HostSession extends Emitter {
    * @param {number} [o.seats=4]     2 to 4
    * @param {number} [o.seed=1]
    * @param {Object} [o.rules]       overrides of DEFAULT_RULES (src/sim/constants.js)
-   * @param {boolean} [o.botsFill=true] bots take the seats nobody has when the match starts
+   * @param {boolean} [o.botsFill=true] computer players take the seats nobody has at the start
+   * @param {number} [o.lobbyAfterMs=0] after a match ends, everyone goes back to the lobby this
+   *   long later (0: never by itself; solo play offers "again" instead)
    */
-  constructor({ clock, seats = 4, seed = 1, rules = null, botsFill = true }) {
+  constructor({ clock, seats = 4, seed = 1, rules = null, botsFill = true, lobbyAfterMs = 0 }) {
     super();
     this.clock = clock;
     this.seed = seed >>> 0;
     this.rules = makeRules(rules);
     this.botsFill = !!botsFill;
-    /** Seats: { kind: 'open' | 'human' | 'bot', peer } */
-    this.seats = Array.from({ length: Math.max(C.MIN_SEATS, Math.min(C.MAX_SEATS, seats | 0)) }, () => ({ kind: 'open', peer: null }));
-    /** @type {Map<Object, Object>} connection -> peer { conn, seat, name, spectate, helloed, ack, ackTick, lastSeq, tokens, tokenT } */
+    this.lobbyAfterMs = Math.max(0, lobbyAfterMs || 0);
+    /** Seats wanted in the lobby (a match without computer fill may have fewer). */
+    this.seatCount = Math.max(C.MIN_SEATS, Math.min(C.MAX_SEATS, seats | 0));
+    /** Seats: { kind: 'open' | 'human' | 'bot', peer, name, color, ready, token, auto, owner, dropAt } */
+    this.seats = Array.from({ length: this.seatCount }, openSeat);
+    /** @type {Map<Object, Object>} connection -> peer (see accept) */
     this.peers = new Map();
     this.state = null;
     this.started = false;
+    this.away = false;
     this._zero = clock();
     /** Ms of host time dropped after falling far behind (see the top of this file). */
     this.dropped = 0;
@@ -67,7 +100,13 @@ export class HostSession extends Emitter {
     this._owners = [];  // the peer each queued command came from
     this._spareQueue = [];
     this._spareOwners = [];
-    this.stats = { steps: 0, snaps: 0, bad: 0, refusedCmds: 0 };
+    this._matchEndAt = -1;
+    /** Tokens of removed players: refused for the rest of the room's life. */
+    this._banned = new Set();
+    /** The last CHAT_KEEP chat lines, oldest first. */
+    this.chat = [];
+    this._chatId = 0;
+    this.stats = { steps: 0, snaps: 0, bad: 0, refusedCmds: 0, refused: 0, errors: 0 };
   }
 
   /** The host's time in ms: the match's simulation time (see the top of this file). */
@@ -75,41 +114,128 @@ export class HostSession extends Emitter {
     return this.clock() - this._zero - this.dropped;
   }
 
-  /** Takes over a new connection from a transport. The player must send 'hello' next. */
-  accept(conn) {
-    const peer = { conn, seat: -1, name: '', spectate: false, helloed: false, ack: 0, ackTick: -1, lastSeq: 0,
-      tokens: CMD_BURST, tokenT: this.clock() };
+  /**
+   * Takes over a new connection from a transport. The player must send 'hello' next.
+   * @param {Object} conn
+   * @param {Object} [o] { owner: true } for the host's own player
+   */
+  accept(conn, { owner = false } = {}) {
+    const now = this.clock();
+    const peer = { conn, seat: -1, name: '', token: '', spectate: false, helloed: false, owner: !!owner, ack: 0, ackTick: -1, lastSeq: 0,
+      tokens: CMD_BURST, tokenT: now, msgTokens: MSG_BURST, msgT: now, chatRate: new ChatRateLimit(), lastHeard: now };
     this.peers.set(conn, peer);
     conn.onmessage = (m) => this._onMessage(peer, m);
-    conn.onclose = () => this._onClose(peer);
+    conn.onclose = () => this._onClose(peer, 'lost');
   }
 
-  /** What the lobby shows: who sits where, and the settings. */
+  // ---- What the lobby shows --------------------------------------------------------------------
+
+  /** One seat as players see it (see protocol.js). */
+  _seatView(s, i) {
+    if (s.kind === 'open') return { kind: 'open', name: '' };
+    if (s.kind === 'bot') return { kind: 'bot', name: s.token ? s.name || defaultName(i) : '', color: s.color, hold: !!s.token };
+    return { kind: 'human', name: s.name || defaultName(i), color: s.color, ready: s.owner || s.ready, conn: !!s.peer, host: s.owner };
+  }
+
+  /** Why the match cannot start now ('' when it can): 'started', 'players' or 'ready'. */
+  startWhy() {
+    if (this.started) return 'started';
+    let filled = 0;
+    for (const s of this.seats) if (s.kind !== 'open' || this.botsFill) filled++;
+    if (filled < C.MIN_SEATS) return 'players';
+    for (const s of this.seats) if (s.kind === 'human' && s.peer && !s.owner && !s.ready) return 'ready';
+    return '';
+  }
+
+  /** What the lobby shows: who sits where, the settings, and whether the match can start. */
   lobby() {
+    const why = this.startWhy();
+    let watchers = 0;
+    for (const p of this.peers.values()) if (p.helloed && p.seat < 0) watchers++;
     return {
-      seats: this.seats.map((s) => ({ kind: s.kind, name: s.peer ? s.peer.name : '' })),
+      seats: this.seats.map((s, i) => this._seatView(s, i)),
+      cfg: { seats: this.seatCount, roundWins: this.rules.roundWins, roundTime: this.rules.roundTime, botsFill: this.botsFill },
       botsFill: this.botsFill,
       started: this.started,
+      can: !why,
+      why,
+      watchers,
     };
   }
 
-  /** Before the start: whether bots fill the empty seats. */
+  /** Before the start: whether computer players fill the empty seats. */
   setBotsFill(on) {
     if (this.started) return;
     this.botsFill = !!on;
     this._lobbyChanged();
   }
 
+  /** The first colour no seat is using, preferring `want`. */
+  _freeColor(want = -1) {
+    const used = new Set(this.seats.filter((s) => s.kind !== 'open').map((s) => s.color));
+    if (want >= 0 && want < PALETTE_SIZE && !used.has(want)) return want;
+    for (let c = 0; c < PALETTE_SIZE; c++) if (!used.has(c)) return c;
+    return 0;
+  }
+
+  /** The name a peer shows in chat and the lobby. */
+  _nameOf(peer) {
+    return peer.name || defaultName(peer.seat);
+  }
+
+  // ---- Messages ----------------------------------------------------------------------------------
+
   /** One message from a player, checked first. Bad messages are counted and dropped. */
   _onMessage(peer, raw) {
     if (!this.peers.has(peer.conn)) return;
+    peer.lastHeard = this.clock();
     const m = checkFromClient(raw);
     if (!m) { this.stats.bad++; return; }
+    // Before the hello only pings are answered (the fast lane may overtake the hello).
+    if (!peer.helloed && m.t !== 'hello' && m.t !== 'ping') { this.stats.refused++; return; }
+    try {
+      switch (m.t) {
+        case 'hello': this._hello(peer, m); break;
+        case 'cmd': this._command(peer, m); break;
+        case 'ping': peer.conn.sendFast(pong(m.c, this.hostTime(), this.dropped)); break;
+        case 'bye': case 'leave': this._drop(peer); break;
+        default:
+          if (!this._takeMsg(peer)) { this.stats.refused++; break; }
+          this._request(peer, m);
+          break;
+      }
+    } catch (e) {
+      // A host must never fall over on a message; the error is counted for checks.
+      this.stats.errors++;
+      this.lastError = String(e && e.stack ? e.stack : e).slice(0, 500);
+    }
+  }
+
+  /** The lobby and chat message rate: true if this one may go. */
+  _takeMsg(peer) {
+    const now = this.clock();
+    peer.msgTokens = Math.min(MSG_BURST, peer.msgTokens + (now - peer.msgT) * MSG_RATE / 1000);
+    peer.msgT = now;
+    if (peer.msgTokens < 1) return false;
+    peer.msgTokens -= 1;
+    return true;
+  }
+
+  /** The lobby requests and chat. Host-only ones from anyone but the owner change nothing. */
+  _request(peer, m) {
+    const ownerOnly = m.t === 'cfg' || m.t === 'seat' || m.t === 'kick' || m.t === 'start' || m.t === 'toLobby';
+    if (ownerOnly && !peer.owner) { this.stats.refused++; peer.conn.send(nope('owner')); return; }
     switch (m.t) {
-      case 'hello': this._hello(peer, m); break;
-      case 'cmd': this._command(peer, m); break;
-      case 'ping': peer.conn.sendFast(pong(m.c, this.hostTime(), this.dropped)); break;
-      case 'bye': this._drop(peer); break;
+      case 'chat': this._chat(peer, m.text); break;
+      case 'ready': this._ready(peer, m.on); break;
+      case 'color': this._color(peer, m.c); break;
+      case 'cfg': if (!this._cfg(m)) peer.conn.send(nope('cfg')); break;
+      case 'seat': if (!this.setSeat(m.i, m.kind)) peer.conn.send(nope('seat')); break;
+      case 'kick': if (!this.kick(m.i)) peer.conn.send(nope('kick')); break;
+      case 'start':
+        if (this.startWhy() || !this.start()) peer.conn.send(nope('start'));
+        break;
+      case 'toLobby': this.toLobby(); break;
       default: break;
     }
   }
@@ -118,19 +244,47 @@ export class HostSession extends Emitter {
   _hello(peer, m) {
     if (peer.helloed) return;
     if (m.v !== PROTOCOL) { this._turnAway(peer, 'version'); return; }
+    if (m.token && this._banned.has(m.token)) { this._turnAway(peer, 'kicked'); return; }
     if (this.peers.size > MAX_PEERS) { this._turnAway(peer, 'full'); return; }
-    peer.name = m.name;
+    peer.name = cleanName(m.name);
+    peer.token = m.token || '';
     peer.spectate = m.spectate;
-    if (!m.spectate && !this.started) {
-      const seat = this.seats.findIndex((s) => s.kind === 'open');
+    let back = false;
+    // Someone coming back: the seat kept for his token (in the lobby, or played by a computer), or
+    // his seat whose old connection has gone quiet (it died without the host noticing yet).
+    const now = this.clock();
+    const stale = (s) => s.kind === 'human' && s.peer && s.peer !== peer && !s.owner && now - s.peer.lastHeard >= LOBBY.STALE_MS;
+    const kept = peer.token && !m.spectate ? this.seats.findIndex((s) => s.token === peer.token
+      && ((!s.peer && (s.kind === 'human' || (s.kind === 'bot' && this.started))) || stale(s))) : -1;
+    if (kept >= 0) {
+      const old = this.seats[kept].peer;
+      if (old) {
+        // The old connection is dead: it goes quietly (the seat is not handed to a computer).
+        this.peers.delete(old.conn);
+        old.conn.close();
+      }
+      this._seatPeer(peer, kept);
+      back = true;
+    } else if (!m.spectate && !this.started) {
+      let seat = peer.owner && this.seats[0] && this.seats[0].kind === 'open' ? 0 : this.seats.findIndex((s) => s.kind === 'open');
       if (seat < 0) { this._turnAway(peer, 'full'); return; }
-      this.seats[seat] = { kind: 'human', peer };
-      peer.seat = seat;
+      this._seatPeer(peer, seat);
     }
     peer.helloed = true;
-    peer.conn.send(welcome({ you: peer.seat, lobby: this.lobby(), rules: this.rules, started: this.started }));
+    peer.conn.send(welcome({ you: peer.seat, lobby: this.lobby(), rules: this.rules, started: this.started, chat: this.chat, away: this.away, owner: peer.owner }));
     this._lobbyChanged();
     if (this.started) peer.conn.sendFast(snapMsg(this.state.tick, 0, -1, this.dropped, snapshot(this.state)));
+    if (!peer.owner || back) this._system(back ? `${this._nameOf(peer)} is back` : peer.seat < 0 ? `${this._nameOf(peer)} joined · watching` : `${this._nameOf(peer)} joined`);
+  }
+
+  /** Puts a peer on a seat (open, a kept one, or a computer player's mid-match). */
+  _seatPeer(peer, i) {
+    const s = this.seats[i];
+    if (this.started && this.state && s.kind === 'bot') setSeatKind(this.state, i, 'human');
+    const color = s.kind === 'open' ? this._freeColor(i) : s.color;
+    this.seats[i] = { ...openSeat(), kind: 'human', peer, name: peer.name || s.name, color, token: peer.token, owner: peer.owner };
+    peer.seat = i;
+    peer.ack = peer.lastSeq;
   }
 
   /** Refuses a player and closes the connection. */
@@ -163,49 +317,201 @@ export class HostSession extends Emitter {
     this._owners.push(peer);
   }
 
-  /** A player says bye. */
+  /** A player says bye (or leave). */
   _drop(peer) {
     if (!this.peers.has(peer.conn)) return;
     peer.conn.close();
-    this._onClose(peer);
+    this._onClose(peer, 'left');
   }
 
-  /** A player's connection is gone: a bot takes the seat at once (mid-match), or it opens up. */
-  _onClose(peer) {
+  /**
+   * A player's connection is gone. Mid-match a computer player takes the seat at once and keeps it
+   * for him (his token); in the lobby a dropped connection keeps the seat for LOBBY.GRACE_MS, and
+   * one who left on purpose frees it.
+   */
+  _onClose(peer, why) {
     if (!this.peers.delete(peer.conn)) return;
+    if (!peer.helloed) return;
     const seat = peer.seat;
-    if (seat >= 0 && this.seats[seat] && this.seats[seat].peer === peer) {
+    const name = this._nameOf(peer);
+    const s = seat >= 0 ? this.seats[seat] : null;
+    if (s && s.peer === peer) {
       if (this.started) {
         setSeatKind(this.state, seat, 'bot');
-        this.seats[seat] = { kind: 'bot', peer: null };
+        this.seats[seat] = { ...openSeat(), kind: 'bot', name: s.name, color: s.color, token: why === 'kicked' ? '' : s.token };
+        if (why !== 'kicked') this._system(`${name} ${why === 'left' ? 'left' : 'lost connection'} · computer plays`);
+      } else if (why === 'lost' && s.token) {
+        s.peer = null;
+        s.dropAt = this.clock();
+        this._system(`${name} lost connection`);
       } else {
-        this.seats[seat] = { kind: 'open', peer: null };
+        this.seats[seat] = openSeat();
+        if (why !== 'kicked') this._system(`${name} left`);
       }
-    }
+    } else if (why !== 'kicked') this._system(`${name} left`);
     this._lobbyChanged();
   }
 
   /** Tells everyone (each with their own seat) and anyone listening here that the lobby changed. */
   _lobbyChanged() {
     const lobby = this.lobby();
-    for (const p of this.peers.values()) if (p.helloed) p.conn.send(lobbyMsg(lobby, p.seat));
+    for (const p of this.peers.values()) if (p.helloed) p.conn.send(lobbyMsg(lobby, p.seat, p.owner));
     this.emit('lobby', lobby);
   }
 
+  // ---- Lobby requests ----------------------------------------------------------------------------
+
+  /** A person's ready mark (the owner is always ready). */
+  _ready(peer, on) {
+    const s = this.seats[peer.seat];
+    if (this.started || !s || s.peer !== peer || s.owner) return;
+    if (s.ready === on) return;
+    s.ready = on;
+    this._lobbyChanged();
+  }
+
+  /** A person's colour: any colour no other seat is using. */
+  _color(peer, c) {
+    const s = this.seats[peer.seat];
+    if (this.started || !s || s.peer !== peer) { peer.conn.send(nope('color')); return; }
+    if (s.color === c) return;
+    if (this.seats.some((o) => o !== s && o.kind !== 'open' && o.color === c)) { peer.conn.send(nope('color')); return; }
+    s.color = c;
+    this._lobbyChanged();
+  }
+
+  /** Settings (owner only, lobby only). False if refused; nothing changes then. */
+  _cfg(m) {
+    if (this.started) return false;
+    if (m.seats !== undefined && !this._resize(Math.max(C.MIN_SEATS, Math.min(C.MAX_SEATS, m.seats)))) return false;
+    if (m.roundWins !== undefined || m.roundTime !== undefined) {
+      this.rules = makeRules({ ...this.rules, ...(m.roundWins !== undefined ? { roundWins: m.roundWins } : {}), ...(m.roundTime !== undefined ? { roundTime: m.roundTime } : {}) });
+    }
+    if (m.botsFill !== undefined) this.botsFill = m.botsFill;
+    this._lobbyChanged();
+    return true;
+  }
+
   /**
-   * Starts the match. Open seats become bots if botsFill is on; otherwise they are removed (and
-   * the players re-seated in order). Needs at least two seats. Returns false if it cannot start.
+   * The number of seats. Grows with open seats at the end; shrinks by taking out open seats, then
+   * computer players, from the end. Never takes out a person: false if it would have to.
+   */
+  _resize(n) {
+    const seats = this.seats.slice();
+    while (seats.length < n) seats.push(openSeat());
+    while (seats.length > n) {
+      let i = -1;
+      for (let k = seats.length - 1; k >= 0 && i < 0; k--) if (seats[k].kind === 'open') i = k;
+      for (let k = seats.length - 1; k >= 0 && i < 0; k--) if (seats[k].kind === 'bot') i = k;
+      if (i < 0) return false;
+      seats.splice(i, 1);
+    }
+    this.seats = seats;
+    this.seatCount = n;
+    this._reindex();
+    return true;
+  }
+
+  /** Every seated peer's seat number from where its seat now is. */
+  _reindex() {
+    for (const p of this.peers.values()) if (p.seat >= 0) p.seat = -1;
+    this.seats.forEach((s, i) => { if (s.peer) s.peer.seat = i; });
+  }
+
+  /** A computer player on an open seat ('bot'), or none on a computer player's seat ('open'). Lobby only. */
+  setSeat(i, kind) {
+    const s = this.seats[i];
+    if (this.started || !s || s.kind === 'human' || s.kind === kind) return false;
+    this.seats[i] = kind === 'bot' ? { ...openSeat(), kind: 'bot', color: this._freeColor(i) } : openSeat();
+    this._lobbyChanged();
+    return true;
+  }
+
+  /**
+   * Removes the person on seat i (never the owner): he is told ('kicked') and his token is refused
+   * from then on. The seat opens (lobby) or a computer player takes it (match). False if refused.
+   */
+  kick(i) {
+    const s = this.seats[i];
+    if (!s || s.kind !== 'human' || s.owner) return false;
+    if (s.token) this._banned.add(s.token);
+    const peer = s.peer;
+    this._system(`${s.name || defaultName(i)} was removed`);
+    if (peer) {
+      peer.conn.send(bye('kicked'));
+      peer.conn.close();
+      this._onClose(peer, 'kicked');
+    } else {
+      // Dropped out of the lobby, his seat kept: it opens.
+      this.seats[i] = openSeat();
+      this._lobbyChanged();
+    }
+    return true;
+  }
+
+  // ---- Chat ----------------------------------------------------------------------------------------
+
+  /** A chat line from a player: cleaned, rate limited (a refusal goes to the sender only), sent to all. */
+  _chat(peer, text) {
+    const clean = cleanChatText(text);
+    if (!clean) return;
+    if (!peer.chatRate.take(this.clock())) { peer.conn.send(nope('chat-fast')); return; }
+    const s = this.seats[peer.seat];
+    this._addLine({ seat: peer.seat, name: this._nameOf(peer), color: s && s.peer === peer ? s.color : -1, text: clean, sys: false });
+  }
+
+  /** A line from the room itself (joined, left, removed, a computer took over). */
+  _system(text) {
+    this._addLine({ seat: -1, name: '', color: -1, text, sys: true });
+  }
+
+  _addLine(line) {
+    line.id = ++this._chatId;
+    this.chat.push(line);
+    if (this.chat.length > CHAT_KEEP) this.chat.splice(0, this.chat.length - CHAT_KEEP);
+    const msg = chatMsg(line);
+    for (const p of this.peers.values()) if (p.helloed) p.conn.send(msg);
+    this.emit('chat', line);
+  }
+
+  // ---- Away ------------------------------------------------------------------------------------------
+
+  /** Says whether the host's page is hidden: 'away' to every player, when it changes. */
+  setAway(on) {
+    on = !!on;
+    if (on === this.away) return;
+    this.away = on;
+    const msg = awayMsg(on);
+    for (const p of this.peers.values()) if (p.helloed) p.conn.send(msg);
+    this.emit('away', { on });
+  }
+
+  // ---- The match ------------------------------------------------------------------------------------
+
+  /**
+   * Starts the match. People who dropped out of the lobby get a computer player on their seat
+   * (kept for them). Open seats become computer players if botsFill is on; otherwise they are
+   * removed (and the players re-seated in order). Needs at least two seats. Returns false if it
+   * cannot start. (The 'start' message also checks that everyone is ready: startWhy.)
    */
   start() {
     if (this.started) return false;
-    if (!this.botsFill) {
-      const kept = this.seats.filter((s) => s.kind !== 'open');
-      if (kept.length < C.MIN_SEATS) return false;
-      this.seats = kept;
-      this.seats.forEach((s, i) => { if (s.peer) s.peer.seat = i; });
-    } else {
-      for (const s of this.seats) if (s.kind === 'open') s.kind = 'bot';
+    const fill = this.botsFill;
+    const filled = this.seats.filter((s) => s.kind !== 'open').length;
+    if (!fill && filled < C.MIN_SEATS) return false;
+    for (const s of this.seats) {
+      if (s.kind === 'human' && !s.peer) { s.kind = 'bot'; s.dropAt = -1; }
     }
+    if (!fill) {
+      this.seats = this.seats.filter((s) => s.kind !== 'open');
+      this._reindex();
+    } else {
+      for (let i = 0; i < this.seats.length; i++) {
+        const s = this.seats[i];
+        if (s.kind === 'open') this.seats[i] = { ...openSeat(), kind: 'bot', auto: true, color: this._freeColor(i) };
+      }
+    }
+    if (this.seats.length > C.MAX_SEATS) return false;
     this.started = true;
     this._newMatch(this.seed);
     return true;
@@ -219,11 +525,43 @@ export class HostSession extends Emitter {
     return true;
   }
 
+  /**
+   * Ends the match and takes everyone back to the lobby, over the same connections. Computer
+   * players that filled empty seats, and seats kept for people who dropped out, open again; the
+   * seats come back to the number chosen; ready marks are cleared; anyone watching takes an open
+   * seat. Returns false if no match is on.
+   */
+  toLobby() {
+    if (!this.started) return false;
+    this.started = false;
+    this.state = null;
+    this._queue.length = 0;
+    this._owners.length = 0;
+    this._matchEndAt = -1;
+    this.seed = (this.seed + 1) >>> 0;
+    for (let i = 0; i < this.seats.length; i++) {
+      const s = this.seats[i];
+      if (s.kind === 'bot' && (s.auto || s.token)) this.seats[i] = openSeat();
+      else if (s.kind === 'human') s.ready = false;
+    }
+    while (this.seats.length < this.seatCount) this.seats.push(openSeat());
+    this._reindex();
+    for (const p of this.peers.values()) {
+      if (!p.helloed || p.seat >= 0 || p.spectate) continue;
+      const i = this.seats.findIndex((s) => s.kind === 'open');
+      if (i < 0) break;
+      this._seatPeer(p, i);
+    }
+    this._lobbyChanged();
+    return true;
+  }
+
   /** Creates the match, resets the clock to its tick 0 and tells everyone. */
   _newMatch(seed) {
     this.state = createMatch({ seed, seats: this.seats.map((s) => ({ kind: s.kind === 'human' ? 'human' : 'bot' })), rules: this.rules });
     this._zero = this.clock();
     this.dropped = 0;
+    this._matchEndAt = -1;
     this._queue.length = 0;
     this._owners.length = 0;
     for (const p of this.peers.values()) {
@@ -236,13 +574,32 @@ export class HostSession extends Emitter {
     this._sendSnaps();
   }
 
-  /** Runs the steps that are due by now (at most MAX_STEPS; any more time is dropped). */
+  /** Runs the steps that are due by now (at most MAX_STEPS; any more time is dropped), and the lobby's timeouts. */
   update() {
-    if (!this.started) return;
+    if (!this.started) { this._lobbyTimeouts(); return; }
     const due = Math.floor(this.hostTime() / TICK_MS);
     let n = 0;
-    while (this.state.tick < due && n < MAX_STEPS) { this._tick(); n++; }
+    while (this.started && this.state.tick < due && n < MAX_STEPS) { this._tick(); n++; }
+    if (!this.started) return;
     if (this.state.tick < due) this.dropped += (due - this.state.tick) * TICK_MS;
+    if (this.lobbyAfterMs > 0 && this.state.phase === 'matchEnd') {
+      if (this._matchEndAt < 0) this._matchEndAt = this.clock();
+      else if (this.clock() - this._matchEndAt >= this.lobbyAfterMs) this.toLobby();
+    }
+  }
+
+  /** In the lobby: seats kept for people who dropped out open after LOBBY.GRACE_MS. */
+  _lobbyTimeouts() {
+    const now = this.clock();
+    let changed = false;
+    for (let i = 0; i < this.seats.length; i++) {
+      const s = this.seats[i];
+      if (s.kind === 'human' && !s.peer && s.dropAt >= 0 && now - s.dropAt >= LOBBY.GRACE_MS) {
+        this.seats[i] = openSeat();
+        changed = true;
+      }
+    }
+    if (changed) this._lobbyChanged();
   }
 
   /** One simulation step with the queued commands, then events and (every SNAP_EVERY) snapshots. */
@@ -264,17 +621,15 @@ export class HostSession extends Emitter {
     if (this.state.tick % SNAP_EVERY === 0) this._sendSnaps();
   }
 
-  /** At a round's countdown, players who joined mid-match take over bot seats. */
+  /** At a round's countdown, players who joined mid-match take over computer players' seats. */
   _seatWaiting() {
     let changed = false;
     for (const p of this.peers.values()) {
       if (!p.helloed || p.seat >= 0 || p.spectate) continue;
-      const seat = this.seats.findIndex((s) => s.kind === 'bot');
+      // Not a seat kept for someone who dropped out: he may come back.
+      const seat = this.seats.findIndex((s) => s.kind === 'bot' && !s.token);
       if (seat < 0) break;
-      setSeatKind(this.state, seat, 'human');
-      this.seats[seat] = { kind: 'human', peer: p };
-      p.seat = seat;
-      p.ack = p.lastSeq;
+      this._seatPeer(p, seat);
       changed = true;
     }
     if (changed) this._lobbyChanged();
@@ -289,10 +644,10 @@ export class HostSession extends Emitter {
     }
   }
 
-  /** Ends the session: everyone is told and disconnected. */
+  /** Ends the session: everyone is told the room closed and is disconnected. */
   close() {
     for (const p of [...this.peers.values()]) {
-      p.conn.send(bye());
+      p.conn.send(bye('closed'));
       p.conn.close();
     }
     this.peers.clear();

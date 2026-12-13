@@ -1,12 +1,12 @@
 # Moonshot
 
-A multiplayer physics game for 2 to 4 players: walk on a tiny planet and throw rocks under real orbital gravity. A slow throw drops nearby, a throw at ring speed circles the planet and comes back, and the fastest are lost to space.
+A multiplayer physics game for 2 to 4 players, online by room code: walk on a tiny planet and throw rocks under real orbital gravity. A slow throw drops nearby, a throw at ring speed circles the planet and comes back, and the fastest are lost to space.
 
 **Play it:** <https://bobbfwed.github.io/Moonshot/> (best on a PC, or on a phone held sideways)
 
 ## Status
 
-Early preview (0.0.02): one device, you against up to three computer players, in rounds; the first to win three rounds wins the match. Online play with friends by room code is being built.
+0.1.00: online play with friends by room code (up to 4 players, people or computer players), with a lobby, chat, and players who drop out getting their seat back when they return. Solo play against up to three computer players as before. Matches are rounds; the first to win the chosen number of rounds wins.
 
 ## How it plays
 
@@ -14,6 +14,19 @@ Early preview (0.0.02): one device, you against up to three computer players, in
 - Drag back and release to throw a rock. The longer the drag, the faster the throw; a dotted line shows where the rock will go.
 - Rocks are limited. Walk over one to pick it up; you can carry two.
 - Three hits and you are out. The last one standing wins the round; the first to win three rounds wins the match.
+
+## Play online with friends
+
+Up to four players, each on his own device, wherever they are. Nobody runs a server: one player hosts in his browser and the others connect to him directly over the internet.
+
+1. Everyone opens <https://bobbfwed.github.io/Moonshot/>.
+2. The host enters a name and presses **Host a game**. The lobby opens with a five-letter room code at the top.
+3. The host presses **Copy link** (or **Share** on a phone) and sends it to his friends, or reads them the code. They open the link and press **Join**, or type the code under **Join by code**.
+4. In the lobby each player picks a colour and presses **READY**. The host sets the number of seats (2 to 4), the rounds to win (1, 3 or 5), the round length (2, 3 or 4 minutes) and whether computer players fill the empty seats; he can also put a computer player on a seat, take one off, or remove a player. **START** works once at least two seats are filled and everyone is ready. The chat is beside the seats.
+5. In a match, the chat is the speech button at the top (Enter on a PC); the menu button there has **Leave**, and for the host **Back to lobby**. After a match everyone goes back to the lobby by themselves after a few seconds.
+6. Someone who joins during a match watches until the next round, then takes a computer player's seat. A player whose connection drops is replaced by a computer player at once, which keeps his lives and wins; his page reconnects by itself and he gets his seat back. If the host leaves, the room ends.
+
+The first connection goes through the free public PeerJS service, which only introduces the browsers to each other; the game then travels directly between them, or through the game's relay server when two networks cannot reach each other directly (two players on the same wifi, strict routers, some mobile networks). A network that blocks all of this (some offices, hotels and schools, a strict firewall or VPN) shows "a network in between blocks the link"; <https://bobbfwed.github.io/Moonshot/tools/net-check.html> shows what a device's network allows.
 
 ## Play on this computer without the internet
 
@@ -26,18 +39,25 @@ The game is made of JavaScript modules, which browsers do not load from a double
 
 Static files only: no build step and no game server.
 
-- `index.html`: the page (loads three.js, then `src/main.js` as a module)
+- `index.html`: the page (loads three.js and PeerJS, then `src/main.js` as a module)
 - `src/sim/`: rules, physics, bots and snapshots; deterministic, also runs in Node
-- `src/net/`: host and client sessions, the message protocol, and the transports between browsers
+- `src/net/`: host and client sessions, the message protocol, the transports between browsers (PeerJS, BroadcastChannel, in-memory), the heartbeat, room codes, chat rules, the relay settings
 - `src/render/`: the 3D view (three.js)
-- `src/ui/`: HUD, radar and input; `src/main.js` wires it all together; `src/style.css`; `src/version.js`
-- `test/`: tests; `tools/`: local server (`serve.mjs`) and screenshot script (`realshot.mjs`)
+- `src/ui/`: menu, lobby, chat, HUD, radar, input, notices, overlays; `src/main.js` wires it all together; `src/style.css`; `src/version.js`
+- `test/`: tests; `tools/`: local server (`serve.mjs`), screenshot script (`realshot.mjs`), two-browser check (`pair.mjs`), network check page (`net-check.html`)
 - `vendor/`: third-party libraries, unmodified
 - `docs/DESIGN.md`: rules, architecture and network design
 
-Tests: `npm test` (no packages to install; checked with Node 24)
+Tests: `npm test` (no packages to install; checked with Node 24). Online play end to end: `node tools/pair.mjs --local` (two headless Edge pages through BroadcastChannel) or `--online` (through the real PeerJS service; `--relay` forces the relay).
 
-Page options: `?seed=N` (the match's random seed), `?demo=1` (computer players on every seat; you watch), `?players=2`, `3` or `4` (seats; default 4), `?lag=<ms>` (pretend slow link in solo play: one-way delay with 20% jitter and 3% of snapshots lost; shows the round trip in the corner). The page exposes `window.__moonshot` for automated checks.
+Page options:
+- `?join=CODE`: the menu with that room code filled in (what an invite link is)
+- `?online=host&code=ABCDE`, `?online=join&code=ABCDE`: host or join over the internet at once
+- `?local=host&code=ABCDE`, `?local=join&code=ABCDE`: the same between tabs of one browser, no internet
+- `?name=Ann`: the name to use; `?auto=1`: for automated checks, a guest readies at once and a host starts as soon as another person is in and everyone is ready; `?relay=only`: online connections only through a relay
+- Solo play at once: `?solo=1`, `?demo=1` (computer players on every seat; you watch), `?players=2`, `3` or `4` (seats; default 4), `?lag=<ms>` (pretend slow link: one-way delay with 20% jitter and 3% of snapshots lost; shows the round trip); `?seed=N` sets the match's random seed
+
+The page exposes `window.__moonshot` for automated checks.
 
 ## License
 

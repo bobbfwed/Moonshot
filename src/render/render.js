@@ -32,8 +32,29 @@ export const VIEW = Object.freeze({
   MAX_ROCKS: 64,
 });
 
-export const SEAT_HEX = [0xFF5A5F, 0x2EC4B6, 0xFFBF3C, 0x7B6CF6];
-export const SEAT_CSS = ['#FF5A5F', '#2EC4B6', '#FFBF3C', '#7B6CF6'];
+/** The player colours to choose from in the lobby (the first four are the solo seats' colours). */
+export const PALETTE_HEX = [0xFF5A5F, 0x2EC4B6, 0xFFBF3C, 0x7B6CF6, 0x3DDC84, 0x4FA8FF, 0xF26DB5, 0xC9D1E0];
+export const PALETTE_CSS = PALETTE_HEX.map((c) => `#${c.toString(16).toUpperCase().padStart(6, '0')}`);
+/**
+ * Each seat's colour now. Seat i has palette colour i until the lobby says otherwise
+ * (setSeatColors); the HUD, the radar and the renderer all read these, so a seat looks the same
+ * everywhere.
+ */
+export const SEAT_HEX = PALETTE_HEX.slice();
+export const SEAT_CSS = PALETTE_CSS.slice();
+
+/**
+ * Sets the seats' colours from palette indexes (-1 or missing: the seat's own default). Returns
+ * true if anything changed (the renderer and the HUD then recolour).
+ */
+export function setSeatColors(indexes) {
+  let changed = false;
+  for (let i = 0; i < SEAT_HEX.length; i++) {
+    const c = indexes && indexes[i] >= 0 && indexes[i] < PALETTE_HEX.length ? indexes[i] : i;
+    if (SEAT_HEX[i] !== PALETTE_HEX[c]) { SEAT_HEX[i] = PALETTE_HEX[c]; SEAT_CSS[i] = PALETTE_CSS[c]; changed = true; }
+  }
+  return changed;
+}
 export const OUTCOME_HEX = { land: 0xFFBF3C, orbit: 0xFF5A5F, escape: 0x8A93A8 };
 export const OUTCOME_CSS = { land: '#FFBF3C', orbit: '#FF5A5F', escape: '#8A93A8' };
 const METEOR_HEX = 0xFF7A3C;
@@ -254,9 +275,22 @@ export function createRenderer(canvas) {
     g.add(xg);
     g.visible = false;
     scene.add(g);
-    return { group: g, base, body, band, ammo, ammoOn: -1, ammoLit: light, ammoOff, marker, ring, out: xg };
+    return { group: g, base, body, band, ammo, ammoOn: -1, ammoLit: light, ammoOff, marker, ring, out: xg, mat, baseMat, hex: color };
   }
   const playerViews = [0, 1, 2, 3].map(makePlayerView);
+
+  /** Gives each pawn its seat's colour now (SEAT_HEX), after the lobby changed one. */
+  function recolorPlayers() {
+    for (let i = 0; i < playerViews.length; i++) {
+      const v = playerViews[i], hex = SEAT_HEX[i];
+      if (v.hex === hex) continue;
+      v.hex = hex;
+      v.mat.color.setHex(hex); v.mat.emissive.setHex(hex);
+      v.baseMat.color.setHex(hex).multiplyScalar(0.55);
+      v.ammoOff.color.setHex(hex).multiplyScalar(0.35);
+      v.ring.material.color.setHex(hex);
+    }
+  }
 
   /** Orients a group so its local +y is `up` and local +z is `fwd` (unit THREE vectors). */
   function orient(obj, up, fwd) {
@@ -742,6 +776,7 @@ export function createRenderer(canvas) {
     pickSurface,
     toScreen,
     spawnFx,
+    recolorPlayers,
     /** Starts following another player: the camera starts from their facing. */
     follow(seat) { if (seat !== cam.seat) { cam.seat = seat; cam.init = false; } },
     /**

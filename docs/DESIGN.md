@@ -20,7 +20,7 @@ Hosting: static files on github.io. No game server. No build step: plain JavaScr
 - Match: first to 3 round wins. If a round leaves more than one player at the top with 3 or more wins, another round is played; the match ends when one player alone has the most wins and at least 3. Seats, colours and round wins persist across rounds; positions, lives and rocks reset.
 - Spawns: 4 players on the corners of a tetrahedron; 2 and 3 players evenly spaced around a great circle; randomly rotated each round.
 - Eliminated players stay out until the next round and spectate (the camera follows a living player; tapping a player chip switches).
-- A player who disconnects is replaced by a bot at once. If the host disconnects, the match ends for everyone (no host migration in v1).
+- A player who disconnects is replaced by a bot at once; the bot keeps his lives and round wins, and he takes the seat back at once if he returns (see 3.5). If the host disconnects, the room ends for everyone (no host migration in v1).
 - Rules that a host may change (within limits): round wins, round time, lives, countdown, round-end pause, rocks per seat, rocks held at the start (`DEFAULT_RULES` and `RULE_LIMITS` in `src/sim/constants.js`).
 
 ## 3. Architecture
@@ -48,21 +48,29 @@ The layout mirrors the owner's other games ("No Receipt No Mercy", "towers-and-t
 | `src/sim/snapshot.js` | Snapshot encode, `applySnapshot`, `advanceRocks`. | sim only |
 | `src/sim/index.js` | Re-exports the above; import from here. | |
 | `src/net/protocol.js` | Message constructors, protocol version, checks for every arriving message and snapshot. | sim |
-| `src/net/transports.js` | Connections (ported `makeConn`/`memoryPair`) plus the fast lane and `memoryLink`. Next round: `hostLocal`/`joinLocal` (BroadcastChannel) and `hostOnline`/`joinOnline` (PeerJS). | browser APIs, PeerJS |
+| `src/net/transports.js` | Connections (ported `makeConn`/`memoryPair`), the fast lane, `memoryLink`, `hostLocal`/`joinLocal` (BroadcastChannel), `hostOnline`/`joinOnline` (PeerJS), the ICE servers, join errors (`JoinError`, `JOIN_ERROR_TEXT`). | browser APIs, PeerJS, timers |
+| `src/net/heartbeat.js` | Beats on quiet links; closes a link silent for 10 s (ported from Factory Spaghetti). | timers (injectable) |
+| `src/net/relay.js` | The owner's relay (TURN) account, copied from No Receipt No Mercy. | nothing |
+| `src/net/roomcode.js` | `makeRoomCode`, `normalizeCode`, `inviteLink`, `codeFromLocation` (ported from Factory Spaghetti). | nothing |
+| `src/net/chat.js` | Name and chat cleaning, the chat rate limit (ported from Factory Spaghetti). | nothing |
 | `src/net/clock.js` | A clock and job queue with no real timers (pretend time in tests, the game clock in the page). | nothing |
 | `src/net/emitter.js` | Small event emitter for the sessions (ported). | nothing |
-| `src/net/host.js` | `HostSession`: owns the sim, seats and lobby; checks and applies commands; sends snapshots and events. | sim, protocol |
-| `src/net/client.js` | `ClientSession`: sends commands; keeps the view state; interpolation, extrapolation, prediction. | sim (read-only helpers), protocol |
-| `src/render/render.js` | three.js scene, camera, effects. Reads the view only. | THREE |
-| `src/ui/hud.js`, `src/ui/radar.js` | HUD panels and the radar (HTML/CSS, canvas 2D). | DOM |
-| `src/ui/input.js` | Pointer and keyboard input to commands. | DOM |
+| `src/net/host.js` | `HostSession`: owns the sim, seats, lobby and chat; checks and applies commands and requests; sends snapshots and events. | sim, protocol |
+| `src/net/client.js` | `ClientSession`: sends commands and lobby requests; keeps the view state, the lobby and the chat; interpolation, extrapolation, prediction. | sim (read-only helpers), protocol |
+| `src/render/render.js` | three.js scene, camera, effects; the 8 player colours (`PALETTE_*`, `SEAT_*`, `setSeatColors`). Reads the view only. | THREE |
+| `src/ui/hud.js`, `src/ui/radar.js` | HUD panels (names on chips, round trip, game menu, chat button slot) and the radar (HTML/CSS, canvas 2D). | DOM |
+| `src/ui/input.js` | Pointer and keyboard input to commands (keys typed in a text field are ignored). | DOM |
+| `src/ui/menu.js`, `lobby.js`, `chat.js`, `toasts.js`, `overlays.js`, `errors.js` | The menu, the lobby, the chat, notices, the connection overlay, the red error banner (ported from No Receipt No Mercy). | DOM |
+| `src/ui/identity.js` | The name and token in localStorage (`moonshot.name`, `moonshot.token`). | localStorage |
 | `src/ui/dom.js` | `h()` and friends (ported). | DOM |
-| `src/main.js` | Wires everything; page options; frame loop; `window.__moonshot`. | all |
-| `src/version.js` | `VERSION`, `RELEASE`, `versionText()` (shown in the help panel). | nothing |
+| `src/main.js` | Screens (menu, lobby, game), rooms, reconnection, page options, frame loop, `window.__moonshot`. | all |
+| `src/version.js` | `VERSION`, `RELEASE`, `versionText()` (shown in the menu and the help panel). | nothing |
 | `test/*.test.js` | Node tests (`npm test`, which runs `node --test`). | sim, protocol, sessions, transports |
 | `tools/serve.mjs`, `tools/realshot.mjs`, `play.bat` | Local server, headless Edge screenshots, double-click start (ported). | Node |
+| `tools/pair.mjs` | Two headless Edge pages, one hosting and one joining: the end-to-end check of online play. | Node |
+| `tools/net-check.html` | Which helper servers (STUN, relays) answer from this computer (ported). | browser |
 
-Nothing under `src/sim` or `src/net` reads the wall clock or sets timers: time and scheduling are passed in (`clock` functions, `createScheduler`), so tests run a host and several clients in pretend time with pretend lag.
+Nothing under `src/sim` reads the wall clock or sets timers, and neither do the sessions (`host.js`, `client.js`) or `protocol.js`, `clock.js`, `chat.js`, `roomcode.js`: time and scheduling are passed in (`clock` functions, `createScheduler`), so tests run a host and several clients in pretend time with pretend lag. Only the transports and the heartbeat use real timers (the heartbeat's can be replaced in tests).
 
 ### 3.2 Sim interface
 
@@ -85,18 +93,34 @@ Nothing under `src/sim` or `src/net` reads the wall clock or sets timers: time a
 
 All messages are JSON objects with a `t` field. The protocol version (`PROTOCOL` in `src/net/protocol.js`) is checked on hello. Every arriving message is checked (`checkFromClient`, `checkFromHost`) and reduced to a clean copy of the fields it should have; anything malformed or out of range is dropped, never thrown on.
 
+Protocol version 2 (0.1.00). "Owner" is the room owner: the host's own player (seat 1), whose connection the host was told about (`host.accept(conn, { owner: true })`). Owner-only requests from anyone else are refused with `nope {why: 'owner'}` and change nothing.
+
 | Direction | `t` | Lane | Fields | Purpose |
 |---|---|---|---|---|
-| client to host | `hello` | reliable | `v`, `name`, `spectate` | protocol version; `spectate: true` only ever watches |
-| host to client | `welcome` | reliable | `v`, `ok`, `you`, `lobby`, `rules`, `started` or `ok: false`, `why` | your seat (-1 watching), lobby, rules, or a refusal (`full`, `version`) |
-| host to all | `lobby` | reliable | `you`, `seats` [{kind: open/human/bot, name}], `botsFill`, `started` | seats or settings changed (personalised `you`) |
+| client to host | `hello` | reliable | `v`, `name`, `token`, `spectate` | protocol version; the name (cleaned on the host); this browser's token (letters, digits, `-`, `_`; at most 64); `spectate: true` only ever watches |
+| host to client | `welcome` | reliable | `v`, `ok`, `you`, `lobby`, `rules`, `started`, `chat`, `away`, `owner` or `ok: false`, `why` | your seat (-1 watching), the lobby, rules, the last chat lines, whether the host's page is hidden, whether you own the room; or a refusal (`full`, `version`, `kicked`) |
+| host to all | `lobby` | reliable | `you`, `owner`, `seats`, `cfg`, `botsFill`, `started`, `can`, `why`, `watchers` | seats or settings changed (personalised `you`); `can`: the match may start now, else `why` (`players`, `ready`, `started`); `watchers`: people watching |
 | host to all | `start` | reliable | `you`, `rules`, `seats` | a match begins (also a restart); clients reset their view and clock |
 | client to host | `cmd` | reliable | `seq`, `seat`, `type`, `target` / `dir`, `power` | one command; the host checks `seat` is the sender's own, drops repeats and limits the rate |
 | host to all | `snap` | fast | `k` tick, `a` last command number applied from you, `at` the tick it took effect, `z` dropped host time (ms), `s` snapshot | about 15 per second (every 8 ticks) |
 | host to all | `ev` | reliable | `k`, `e` [events] | the events of one tick, when there are any |
-| client to host | `ping` | fast | `c` client time | |
+| client to host | `ping` | fast | `c` client time | (answered even before the hello: the fast lane may overtake it) |
 | host to client | `pong` | fast | `c`, `h` host time (ms), `z` | latency and clock offset |
-| either | `bye` | reliable | | leaving |
+| client to host | `ready` | reliable | `on` | your ready mark (lobby; the owner is always ready) |
+| client to host | `color` | reliable | `c` 0..7 | your colour; refused (`nope color`) if another seat uses it |
+| client to host | `chat` | reliable | `text` (at most 1000 before cleaning) | a chat line |
+| client to host | `cfg` | reliable | any of `seats` 2..4, `roundWins` 1/3/5, `roundTime` 120/180/240, `botsFill` | owner only, lobby only: settings; a seat count that would drop a person is refused (`nope cfg`) |
+| client to host | `seat` | reliable | `i`, `kind` `bot` / `open` | owner only, lobby only: a computer player on an open seat, or none on a computer player's seat |
+| client to host | `kick` | reliable | `i` | owner only: removes the person on seat `i` (never the owner) |
+| client to host | `start` | reliable | | owner only: starts the match if `can` (else `nope start`) |
+| client to host | `toLobby` | reliable | | owner only: ends the match; everyone back in the lobby |
+| host to all | `chat` | reliable | `line` {`id`, `seat`, `name`, `color`, `text`, `sys`} | one chat line; `sys` lines are the room's own (joined, left, removed, a computer plays) |
+| host to client | `nope` | reliable | `why`: `chat-fast`, `color`, `cfg`, `seat`, `kick`, `start`, `owner` | your last request was refused (told to you only) |
+| host to all | `away` | reliable | `on` | the host's page was hidden or is back |
+| client to host | `bye` / `leave` | reliable | | leaving on purpose |
+| host to client | `bye` | reliable | `why`: `closed` (the room closed) or `kicked` | the host is ending your connection |
+
+Every message from a client is rate limited twice over: commands (a burst of 40, refilled at 40 a second) and lobby and chat requests (a burst of 20, refilled at 5 a second); chat lines also by the chat rule below.
 
 Host time is the match's simulation time: tick 0 is the moment the host starts the match, and tick `k` is at `k / 120` s. If the host falls more than half a second behind (a frozen tab) it drops the missed time and counts it in `z`, which clients use to keep their clock estimate right.
 
@@ -135,12 +159,18 @@ conn.close()
 conn.onmessage = fn  each object received (either lane)
 conn.onclose = fn    once, when the link is lost
 conn.open
+conn.fast            true while a fast lane is open
 ```
 
-- The host is given one connection per player (`host.accept(conn)`); a player is given one connection to the host (`new ClientSession(conn, { clock, name, spectate })`). A player joining is a new connection, leaving is its `onclose`; a failure to connect is the transport's own error (a rejected promise) before any connection exists.
-- `memoryPair()` (ported unchanged) links two connections in one page, delivering at once.
+- The host is given one connection per player (`host.accept(conn, { owner })`); a player is given one connection to the host (`new ClientSession(conn, { clock, name, token, spectate })`). A player joining is a new connection, leaving is its `onclose`; a failure to connect is the transport's own error (a rejected promise with a `JoinError` and its `kind`) before any connection exists.
+- `memoryPair()` (ported unchanged) links two connections in one page, delivering at once. The host's own player is joined to the host this way in a room.
 - `memoryLink({ now, at, delay, jitter, loss, seed }).pair()` links two connections through pretend time: reliable messages arrive after `delay` plus or minus `jitter` ms and never overtake each other; fast messages also vary and are lost with chance `loss`. Solo play uses it (with `?lag=`), and so do the session tests.
-- Next round: `hostLocal`/`joinLocal` and `hostOnline`/`joinOnline` are to be ported from the same file almost verbatim. PeerJS gives a reliable channel only, so `sendFast` falls back to `send` there unless a second, unreliable data channel is opened. Neither session assumes anything about the transport beyond the connection object; the host's and client's clocks are passed in (`performance.now`-based in the page).
+- `hostLocal(code, onConnection)` / `joinLocal(code)` (ported): tabs of one browser through a BroadcastChannel named `moonshot-v1-CODE`. No internet; for development and `tools/pair.mjs --local`.
+- `hostOnline(code, onConnection)` / `joinOnline(code)` (ported): WebRTC data channels through PeerJS 1.5.4 (`vendor/peerjs.min.js`, a classic script, global `Peer`). The host registers the PeerJS id `moonshot-v1-CODE` with the public PeerJS broker, which only introduces the two browsers; joiners use a random id. ICE servers: Google and Cloudflare STUN, the owner's relay (`src/net/relay.js`, first when filled in), and PeerJS's public relays as a spare. `?relay=only` forces every connection through a relay (a check that the relay works). Messages are split at 15 KiB (`PEER_MAX_MESSAGE`; PeerJS refuses about 16,300 bytes). A host whose link to the broker drops reconnects with backoff; players already connected are not affected. Closing a data connection flushes what was already sent (a "removed" notice arrives before the close).
+- Join errors (kinds and texts in `JOIN_ERROR_TEXT`): `no-room` (no game with that code), `full`, `version`, `no-route` (found the room, but a network in between blocks the link), `broker-unreachable`, `timeout`, `host-closed`, `kicked`, `lost`, `code-taken` (host only: a fresh code is tried), `other`. A join that times out after asking for the room counts as `no-room` if the host never answered the offer (the broker does not always say there is no such peer) and as `no-route` if it did.
+- The fast lane online: a joiner opens a second PeerJS connection to the host with `reliable: false`, the label `moonshot-fast-<pair>` and `metadata: { lane: 'fast', pair }`; its main connection carries `metadata: { lane: 'main', pair }` with the same random pair id. The host pairs them in either order (a fast lane that arrives first waits up to 15 s for its connection). PeerJS 1.5 turns `reliable: false` into an unordered channel that still retransmits; the page sets `maxRetransmits: 0` on channels with the fast label (a one-line wrapper on `RTCPeerConnection.prototype.createDataChannel`), so a lost snapshot is simply lost. Until the fast lane is open, and if it never opens or breaks, `sendFast()` uses the reliable lane. Measured in headless Edge (`tools/pair.mjs --online`): both ends paired, `ordered: false`, `maxRetransmits: 0`, snapshots and pings travelling on it.
+- Heartbeat (`src/net/heartbeat.js`, from Factory Spaghetti): local and online connections are wrapped so each end sends a tiny beat (`{t: '~beat'}`) on the reliable lane when it has sent nothing there for 2 s, and closes a link that has heard nothing on either lane for 10 s. A WebRTC channel whose other browser vanished (crash, lost wifi) can otherwise stay "open" for minutes. Beats never reach the sessions.
+- Neither session assumes anything about the transport beyond the connection object; the host's and client's clocks are passed in (`performance.now`-based in the page).
 
 ### 3.4 Lag handling
 
@@ -163,13 +193,20 @@ conn.open
 
 ### 3.5 Rooms
 
-- A room code is 4 characters from an unambiguous alphabet (no 0/O, 1/I/L). The host's PeerJS id is `moonshot1-<CODE>`. A link of the form `index.html#CODE` joins directly.
-- Up to 4 seats. The host chooses whether bots fill empty seats and presses start (`host.setBotsFill`, `host.start`). Someone who joins mid-match waits as a spectator and takes over a bot seat at the next round's countdown.
-- `hostOnline`/`joinOnline` use the public PeerJS broker for introductions only, plus STUN (and the owner's relay, as in the earlier game). Some mobile and corporate networks may still fail to connect; the UI must say so plainly when a connection cannot be made. The broker and ICE settings live in one constant block so they can be changed.
-- `hostLocal`/`joinLocal` (address `?net=local`) connect tabs of one browser through BroadcastChannel. They need no internet and are used for development and automated checks.
+- **Codes and links.** A room code is 5 capital letters without I and O (`makeRoomCode`, from the browser's cryptographic random source). The host's PeerJS id is `moonshot-v1-CODE`. An invite link is the game's address with `?join=CODE`; it opens the menu with the code filled in. The code field accepts a code typed in any case (spaces and dashes ignored) or a whole pasted invite link (`normalizeCode`).
+- **Screens.** Menu (name, Host a game, Join by code, Solo) → lobby → match → lobby again. Solo play skips the lobby: 4 seats, three computer players, as before. A connection overlay (one sentence, one or two buttons) covers everything for: connecting, could not connect (the kind's text; Retry and Back), reconnecting, the connection to the host lost, removed from the room, the host closed the room.
+- **Seats.** Up to 4 this round (the lobby, its messages and the colours are written for up to 8; the match itself allows `C.MAX_SEATS`). Each seat is open, a person (name, colour, ready, connected, host mark) or a computer player. The owner sits on seat 1 and is always ready. Each person may pick any of the 8 colours no other seat uses (`PALETTE_CSS` in `render.js`; seat colours are applied to the pawns, rocks, chips and radar through `setSeatColors`). Joining fills the first open seat; with none open the room answers `full`.
+- **Settings** (owner, lobby only): seats 2-4 (a smaller count takes out open seats, then computer players, from the end, and is refused if it would drop a person), rounds to win 1/3/5, round length 2:00/3:00/4:00, fill empty seats with computer players on or off. The owner can also put a computer player on an open seat or take one off, and remove (kick) a person.
+- **Starting.** Allowed when at least two seats are filled (people or computer players; with fill on, open seats count, since they become computer players) and every connected person is ready. Without fill, open seats are left out of the match. A person who dropped out of the lobby and is not back yet gets a computer player on his seat (kept for him).
+- **After a match** everyone goes back to the lobby in the same room 10 s after the match ends, or at once when the owner chooses "Back to lobby" (in the match-end panel or the game menu). Computer players that filled empty seats and seats kept for people who left open again; the seat count returns to the setting; ready marks are cleared; anyone watching takes an open seat.
+- **Joining mid-match** (or with spectate): the newcomer watches ("watching · you play next round") and takes over a computer player's seat at the next round's countdown (never a seat kept for someone who dropped out).
+- **Identity and rejoining.** The name (cleaned like chat text, at most 14 characters, "Player N" when empty; saved as `moonshot.name`) and a random token (`moonshot.token`) are sent in `hello`. Names are labels: two people may share one; seats and tokens are identity. Mid-match, a person whose connection ends is replaced at once by a computer player, which keeps his lives and round wins; the seat is kept for his token, and a hello with that token takes it back at once. In the lobby, a dropped person keeps his seat for 15 s (shown as disconnected). A guest whose link drops sees "Reconnecting" and is put back automatically (the same token): the first try 3.5 s after the drop, then every 2 s for up to 30 s, or until the room is reported gone three times. If his page noticed the drop before the host did, his seat still has the old connection on it; a hello with the same token takes over a seat whose connection has been quiet for 3 s (`LOBBY.STALE_MS`; players ping several times a second), never the owner's seat. A removed (kicked) player gets `bye {why: 'kicked'}` and his token is refused (`kicked`) for the rest of the room's life. Two tabs of one browser share a token; the host tells them apart because a seat is only taken back when its person is not connected.
+- **Chat.** On the host: text cleaned (control characters become spaces; zero-width, byte-order and direction characters removed; whitespace collapsed; at most 200 characters), at most 5 lines per connection in any 10 s (a refusal is told to the sender only), the last 50 lines kept and sent to everyone who joins, system lines for joined, left, lost connection (and "computer plays"), back, and removed. In the lobby the chat is a panel beside (or, upright, below) the seats; in a match it is a button with an unread count that opens it over the game (Enter opens it on a PC, Escape closes it), and new lines from others show at the lower left for 6 s. On a phone the field is kept above the on-screen keyboard (`visualViewport`). All text from players goes in with `textContent`.
+- **The host's page hidden.** The host tells everyone (`away`); guests see a notice during a match. The host's page keeps stepping from a worker's timer (every 50 ms), which a browser does not slow down for a hidden page the way it slows the page's own timers.
+- **The host leaving** ends the room: guests see "The host closed the room" (or, if his page vanished without a word, "The connection to the host was lost" after the reconnection attempts).
 
 ## 4. Testing
 
-- `npm test` (which runs `node --test`) runs every `test/*.test.js`: the toy's physics tests, rules (seats, spawns, round and match flow, elimination, seat swaps, determinism), snapshots (round trip, size, `advanceRocks` accuracy), protocol checks against malformed and illegal messages, transports, and a host with three clients over `memoryLink` at 0, 80 and 200 ms with jitter and loss, in pretend time. The session test prints its measurements.
-- Browser checks run against `node tools/serve.mjs` (modules do not load from `file://`): `tools/realshot.mjs` for screenshots and page errors, `?demo=1` (bots on every seat) for unattended runs, `?lag=` for lag in solo play, and next round `?net=local` with two tabs.
-- `window.__moonshot` exposes `host`, `client`, `view` (getter), `fps`, `errors` (caught page errors), plus `restart()`, `input`, `render` and frame counters for checks.
+- `npm test` (which runs `node --test`) runs every `test/*.test.js`: the toy's physics tests, rules (seats, spawns, round and match flow, elimination, seat swaps, determinism), snapshots (round trip, size, `advanceRocks` accuracy), protocol checks against malformed and illegal messages, transports, and a host with three clients over `memoryLink` at 0, 80 and 200 ms with jitter and loss, in pretend time (the session test prints its measurements). Since 0.1.00 also: room codes, name and chat cleaning, the chat rate limit, the heartbeat in pretend time, the fast lane's pairing and fallback with a stand-in for PeerJS (`test/net.test.js`), and the lobby, chat, rejoining and every new message type (`test/lobby.test.js`).
+- Browser checks run against `node tools/serve.mjs` (modules do not load from `file://`): `tools/realshot.mjs` for screenshots and page errors, `?demo=1` (bots on every seat) for unattended runs, `?lag=` for lag in solo play, and `tools/pair.mjs --local` / `--online` (two headless Edge pages: host, join, ready, start, walk, throw, chat both ways, the guest's page closed).
+- `window.__moonshot` exposes `host`, `client`, `view`, `screen`, `room` (getters), `fps`, `errors` (caught page errors), `lanes()` (the client's lanes), `ice()` (PeerJS ICE states, and the last failed join's), `chat()`, plus `restart()`, `leave()`, `input`, `render` and frame counters for checks.
