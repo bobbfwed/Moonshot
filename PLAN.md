@@ -327,7 +327,7 @@ One release per push. Every commit message ends with the release it belongs to.
 | 6 | Sound effects, settings, install as an app (done, 0.0.04); a pass on real phones (open) | 0.0.04 | mostly done |
 | 7 | The room survives its host (another player's browser takes over the match; a Rejoin button after a reload), tuning by many matches | 0.0.08 | done, pushed |
 | 8 | Feel and feedback (section 3.8; maintainer's additions under the owner's "add what makes it more fun") | 0.0.09 | done, pushed |
-| 9 | Polish from a test of the published 0.0.09 in a real browser: Rejoin still offered after pressing Leave, end panel names beside their colour marks, the menu's gear and the settings panel on a phone held sideways | 0.0.10 | in progress |
+| 9 | Polish from a test of the published 0.0.09 in a real browser: Rejoin still offered after pressing Leave, end panel names beside their colour marks, the menu's gear and the settings panel on a phone held sideways | 0.0.10 | done, pushed |
 
 Everything the owner listed is now built. What stands between this and 0.1.00 is the pass on
 real phones (step 6), which needs the owner, and fixing what it finds.

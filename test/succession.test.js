@@ -4,7 +4,7 @@
 // and the addresses Rejoin tries. Each branch on its own. Run with: npm test
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { afterProbe, AFTER_PROBE, addressesToTry, attemptOutcome, heirMayTakeOver, lonelyChoice, rejoinAddresses } from '../src/net/succession.js';
+import { afterProbe, AFTER_PROBE, addressesToTry, attemptOutcome, heirMayTakeOver, lonelyChoice, rejoinAddresses, keepLastRoom } from '../src/net/succession.js';
 import { answerKnock, proofIsRight, macOf, randomHex, GID_RE, KEY_RE, NONCE_RE } from '../src/net/knock.js';
 
 const HOST = 'moonshot-v1-ABCDE', ANN = 'moonshot-v1-j-ann0', BOB = 'moonshot-v1-j-bob0';
@@ -81,4 +81,17 @@ test('the knock: a proof only from a host that knows the key and holds the addre
   assert.deepEqual(answerKnock({ knock: { ...knock, addr: BOB }, keys, addresses: [HOST] }), { t: 'not-room' });
   assert.deepEqual(answerKnock({ knock, keys, addresses: [] }), { t: 'not-room' });
   assert.deepEqual(answerKnock({ knock: null, keys, addresses: [HOST] }), { t: 'not-room' });
+});
+
+test('the last-room record (Rejoin) survives Leave, but not a room that is over for this player (0.0.10)', () => {
+  assert.equal(keepLastRoom({ reason: 'leave', isHost: false }), true, 'a guest pressing Leave');
+  assert.equal(keepLastRoom({ reason: 'leave', isHost: true, handedOver: true }), true, 'a host whose heir took the room');
+  assert.equal(keepLastRoom({ reason: 'leave', isHost: true, handedOver: false }), false, 'a host leaving a room with nobody else: it closes');
+  assert.equal(keepLastRoom({ reason: 'kicked', isHost: false }), false, 'removed by the host');
+  assert.equal(keepLastRoom({ reason: 'closed', isHost: false }), false, 'the room closed');
+  assert.equal(keepLastRoom({ reason: 'lost', isHost: false }), false, 'the room could not be found again');
+  assert.equal(keepLastRoom({ reason: 'no-room', isHost: false }), false, 'Rejoin found no such room');
+  assert.equal(keepLastRoom({ reason: 'kicked', isHost: true, handedOver: true }), false, 'only Leave keeps it');
+  assert.equal(keepLastRoom({}), false);
+  assert.equal(keepLastRoom(), false);
 });

@@ -84,7 +84,7 @@ export function createSettings(root, { sound, prefs, wakeAvailable, coachAgain =
       });
       return row;
     };
-    soundBox = h('div', { class: 'set-group' }, h('small', null, 'AUDIO'), mute.row,
+    soundBox = h('div', { class: 'set-group', id: 'set-audio' }, h('small', null, 'AUDIO'), mute.row,
       sliderRow({ key: 'master', label: 'MASTER' }), GROUPS.map(sliderRow));
   }
 
@@ -121,8 +121,8 @@ export function createSettings(root, { sound, prefs, wakeAvailable, coachAgain =
       soundBox,
       h('div', { class: 'set-group', id: 'set-controls' }, h('small', null, 'CONTROLS'), controls.row, side.row),
       h('div', { class: 'set-group', id: 'set-feel' }, h('small', null, 'FEEDBACK'), vib ? vib.row : null, shake.row, coachRow),
-      h('div', { class: 'set-group' }, h('small', null, 'GRAPHICS'), scale.row),
-      h('div', { class: 'set-group' }, h('small', null, 'SCREEN'), wake.row, wakeNote)),
+      h('div', { class: 'set-group', id: 'set-graphics' }, h('small', null, 'GRAPHICS'), scale.row),
+      h('div', { class: 'set-group', id: 'set-screen' }, h('small', null, 'SCREEN'), wake.row, wakeNote)),
     h('footer', { class: 'set-foot' }, h('span', { class: 'set-version' }, `v${versionText()}`), link));
   const el = h('div', { class: 'settings-shade hidden', id: 'settings' }, card);
   root.append(el);

@@ -869,6 +869,40 @@ body:not([data-screen="game"]) .notice.standing { display: none; }
   .set-foot { padding: 2px 12px; }
   .settings-card { width: min(520px, 100%); }
 }
+/* A phone held sideways (0.0.10): tighter rows, a heading with room above it, and where the width
+   allows (700 px and up) two columns: audio, graphics and screen on the left, controls and feedback
+   on the right. Narrower, one compact column that scrolls. */
+@media (max-height: 480px) {
+  .settings-card { width: min(520px, 100%); }
+  .set-head { padding: 2px 4px 2px 12px; }
+  .set-head .btn.sm { width: 34px; height: 34px; }
+  .set-body { padding: 8px 12px 6px; gap: 8px; }
+  .set-group { gap: 0; }
+  .set-group > small { padding-bottom: 3px; }
+  .set-line { min-height: 32px; gap: 8px; }
+  .set-slider { height: 30px; }
+  .set-line .seg-btn { min-height: 34px; height: 34px; }
+  .set-coach { height: 34px; min-height: 0; }
+  .set-note { margin: 0; font-size: 10px; }
+  .set-foot { padding: 0 12px; }
+  .set-link { min-height: 30px; }
+}
+@media (max-height: 480px) and (min-width: 700px) {
+  .settings-card { width: min(780px, 100%); }
+  .set-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas: "audio controls" "audio feel" "graphics feel" "screen feel";
+    column-gap: 22px;
+    row-gap: 6px;
+    align-content: start;
+  }
+  #set-audio { grid-area: audio; }
+  #set-controls { grid-area: controls; }
+  #set-feel { grid-area: feel; }
+  #set-graphics { grid-area: graphics; }
+  #set-screen { grid-area: screen; }
+}
 @media (max-width: 400px) {
   .set-name { width: 92px; font-size: 11px; letter-spacing: 0.06em; }
   .set-line .seg-btn { min-width: 44px; padding: 0 8px; }
@@ -883,8 +917,12 @@ body:not([data-screen="game"]) .notice.standing { display: none; }
 .menu-install { align-self: center; height: 40px; font-size: 12px; border-color: var(--teal); }
 .menu-install .ico { stroke: var(--teal); }
 .btn.lobby-gear { flex: none; }
+/* A phone held sideways (0.0.10): the gear is 38 px and the title row as tall as the gear's place, so
+   the first row under it (Rejoin, or the NAME label) starts below the gear instead of touching it. */
 @media (max-height: 500px) {
-  .menu-gear { top: 4px; left: 4px; width: 34px; height: 34px; }
+  .btn.sm.menu-gear { top: 4px; left: 4px; width: 38px; height: 38px; }
+  .menu-card { padding-top: 8px; }
+  .menu-title { line-height: 34px; }
   .menu-install { height: 36px; }
 }
 
@@ -923,6 +961,8 @@ body:not([data-screen="game"]) .notice.standing { display: none; }
 .sb-row .swatch { width: 9px; height: 9px; border-radius: 2px; background: var(--c); flex: none; }
 .sb-place { width: 1.5ch; text-align: right; font-size: 10.5px; }
 .sb-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The end panel's text is centred (.modal): a name sits next to its colour mark, the score stays right. */
+.tally .sb-name { text-align: left; }
 .sb-n { min-width: 2.6ch; text-align: right; font-variant-numeric: tabular-nums; color: var(--text); }
 .sb-team { color: var(--text); font-size: 11px; letter-spacing: 0.12em; }
 .sb-team + .sb-row:not(.sb-team) { margin-top: 3px; border-top: 1px solid var(--border); padding-top: 3px; height: 22px; }

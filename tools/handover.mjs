@@ -211,6 +211,7 @@ async function main() {
       if (spy) all.push(spy.page);
       const tally = await r.host.eval(TALLY);
       const t0 = Date.now();
+      const leaverSeat = await r.host.eval('__moonshot.client.seat');
       await r.host.eval('__moonshot.leave()');
       const ho = await afterHost('a. host leaves on purpose', r.g1, r.g2, t0, tally, 3000, async (nh, other) => {
         for (const p of [nh, other]) {
@@ -220,6 +221,22 @@ async function main() {
       });
       const hs = await state(r.host);
       check('a. the old host is back at the menu', hs.screen === 'menu', JSON.stringify(hs));
+      if (ho) {
+        // 0.0.10: Leave keeps the room for Rejoin: the menu offers it at once (no reload) and it puts
+        // the host back on his seat as an ordinary player of the room his heir now hosts.
+        const label = await r.host.eval('(() => { const b = document.querySelector("#btn-rejoin"); return b ? b.textContent : ""; })()');
+        check('a. after Leave the menu shows "Rejoin" with the room\'s code', label.includes(`Rejoin ${code}`), `"${label}"`);
+        if (label.includes(`Rejoin ${code}`)) {
+          await r.host.press('#btn-rejoin');
+          let got = null;
+          try {
+            await r.host.waitFor('__moonshot.screen === "game" && __moonshot.client && __moonshot.client.status === "playing"', 15000);
+            got = await state(r.host);
+          } catch (e) { got = { error: e.message }; }
+          const owner = got && !got.error ? await r.host.eval('__moonshot.client.owner') : null;
+          check('a. Rejoin puts the leaver back on his seat, as an ordinary player', !!got && got.seat === leaverSeat && owner === false && !got.hosting, JSON.stringify({ got, leaverSeat, owner }));
+        }
+      }
       if (ho) { const t = await lastIn(ho.other); if (t) console.log(`INFO  knock on the hand-over: connected ${t.connectMs} ms, proof ${t.proofMs} ms, in ${t.welcomeMs} ms (the knock added ${t.proofMs - t.connectMs} ms)`); }
       if (spy) { await sleep(500); const n = await spy.count(); check('f. (room a) nobody connected to the made-up addresses ("-g1", "-g2", an invented joiner id)', n === 0, `${n} connections`); }
       if (ho) {

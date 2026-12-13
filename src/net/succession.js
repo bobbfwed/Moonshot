@@ -64,6 +64,18 @@ export function lonelyChoice({ announced = '', looked = '', result = '' } = {}) 
 }
 
 /**
+ * Does the last-room record (the menu's "Rejoin", src/ui/identity.js) survive an exit? Pressing Leave
+ * keeps it (a slip of the finger, or a host wanting back into the room his heir now hosts), except
+ * for a host whose room had nobody to take it over (it closed with him). Being kicked, the room
+ * closing, the room being lost for good, and a Rejoin finding no such room all end it.
+ * `reason`: 'leave' | 'kicked' | 'closed' | 'lost' | 'no-room'. `handedOver`: a host's room went to an heir.
+ */
+export function keepLastRoom({ reason = '', isHost = false, handedOver = false } = {}) {
+  if (reason === 'leave') return isHost ? !!handedOver : true;
+  return false;
+}
+
+/**
  * Rejoin after a reload: the last host address and next address the room announced, then the
  * room's public address; well-formed ones only, each once.
  */

@@ -6,6 +6,7 @@
 // counts, and exits non-zero on a failure.
 //
 // Usage: node tools/uicheck.mjs --out=<folder for pictures> [--base=http://localhost:5173/] [--only=lobby,solo,controls,match,restart,moves,feel]
+//   lobby (0.0.10) also checks the menu's settings gear overlaps and touches nothing, with and without Rejoin, at five sizes.
 //   match (0.0.09) also checks the hit feed, the awards and the first-game coach at 844x390, 740x360, 640x360 and
 //   1280x720 in both control schemes and both stick sides: nothing overlaps a control, the player or the planet's
 //   centre, and the end panel with its awards fits without scrolling ('feel' runs only that part).
@@ -146,6 +147,9 @@ async function main() {
       await host.close();
     }
 
+    // ---- The menu's settings gear touches nothing (0.0.10) -------------------------------------
+    if (ONLY.includes('lobby')) await gearCheck(browser, base, shot);
+
     // ---- The solo panel ------------------------------------------------------------------------
     if (ONLY.includes('solo')) {
       const p = await browser.newPage();
@@ -186,6 +190,59 @@ async function main() {
   const failed = results.filter((ok) => !ok).length;
   console.log(failed ? `${failed} check(s) FAILED of ${results.length}` : `ALL ${results.length} PASSED`);
   process.exit(failed ? 1 : 0);
+}
+
+/**
+ * The menu's gear must not overlap or touch any other control or text of the menu, with and without the
+ * Rejoin button, at desktop, the phone sizes held sideways and an upright phone; and the menu must not
+ * scroll sideways. Text is measured by the words' own box (a title's box spans the whole card).
+ */
+const GEAR = `(() => {
+  const gear = document.querySelector('#btn-settings');
+  if (!gear) return { error: 'no gear' };
+  const g = gear.getBoundingClientRect();
+  const hits = [];
+  const test = (name, r) => {
+    if (!r.width || !r.height) return;
+    const gap = Math.max(r.left - g.right, g.left - r.right, r.top - g.bottom, g.top - r.bottom);
+    if (gap < 2) hits.push(name + ' gap ' + gap.toFixed(1));
+  };
+  const root = document.querySelector('#menu-root');
+  for (const e of root.querySelectorAll('button, input, label, small, .menu-version, .menu-status')) {
+    if (e === gear || gear.contains(e) || e.offsetParent === null) continue;
+    test(e.id || e.className || e.tagName, e.getBoundingClientRect());
+  }
+  const t = document.querySelector('.menu-title');
+  const range = document.createRange();
+  range.selectNodeContents(t);
+  test('title text', range.getBoundingClientRect());
+  return { hits, gear: [g.left, g.top, g.right, g.bottom].map(Math.round) };
+})()`;
+async function gearCheck(browser, base, shot) {
+  const p = await browser.newPage();
+  const sizes = [[1280, 720, false], [844, 390, true], [740, 360, true], [640, 360, true], [360, 740, true]];
+  for (const rejoin of [false, true]) {
+    for (const [w, h, touch] of sizes) {
+      await p.setSize(w, h, { touch });
+      await p.goto(`${base}?name=Pat&sound=0`);
+      await p.waitFor('window.__moonshot && __moonshot.screen === "menu"', 10000);
+      await p.eval(rejoin
+        ? `localStorage.setItem('moonshot.lastRoom', JSON.stringify({ code: 'ABCDE', kind: 'local', at: Date.now(), host: '', next: '', gid: '', key: '' }))`
+        : `localStorage.removeItem('moonshot.lastRoom')`);
+      await p.goto(`${base}?name=Pat&sound=0`);
+      await p.waitFor('window.__moonshot && __moonshot.screen === "menu"', 10000);
+      await sleep(300);
+      const shown = await p.eval('!!document.querySelector("#btn-rejoin")');
+      const r = await p.eval(GEAR);
+      const ov = await p.eval(OVERFLOW);
+      const tag = `menu at ${w}x${h} ${rejoin ? 'with' : 'without'} Rejoin`;
+      check(`${tag}: Rejoin is ${rejoin ? '' : 'not '}shown`, shown === rejoin);
+      check(`${tag}: the gear overlaps and touches nothing`, !r.error && r.hits.length === 0, r.error || r.hits.join('; '));
+      check(`${tag}: nothing sticks out sideways`, ov.length === 0, ov.join('; '));
+    }
+  }
+  await p.eval(`localStorage.removeItem('moonshot.lastRoom')`);
+  await p.close();
 }
 
 /** Presses every lobby and solo control (trusted input) at three sizes and checks what it did. */

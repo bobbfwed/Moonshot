@@ -44,7 +44,7 @@ import { HostSession } from './net/host.js';
 import { ClientSession } from './net/client.js';
 import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport, roomAddress } from './net/transports.js';
 import { refuse } from './net/protocol.js';
-import { afterProbe, AFTER_PROBE, addressesToTry, attemptOutcome, heirMayTakeOver, lonelyChoice, rejoinAddresses } from './net/succession.js';
+import { afterProbe, AFTER_PROBE, addressesToTry, attemptOutcome, heirMayTakeOver, lonelyChoice, rejoinAddresses, keepLastRoom } from './net/succession.js';
 import { makeRoomCode, normalizeCode, inviteLink, codeFromLocation, roomToken } from './net/roomcode.js';
 import { cleanName } from './net/chat.js';
 import { createScheduler } from './net/clock.js';
@@ -630,7 +630,7 @@ function welcomed(c) {
 
 /** Keeps the room for Rejoin: its code, and the host and next addresses it announced. */
 function rememberRoom() {
-  if (net) saveLastRoom(net.code, net.kind, { host: net.hostAddr, next: client && !net.owner ? client.next : '', gid: roomKey ? roomKey.gid : '', key: roomKey ? roomKey.key : '' });
+  if (net) saveLastRoom(net.code, net.kind, { host: net.hostAddr, next: client && !net.owner ? client.next : (host && host.lastNext) || '', gid: roomKey ? roomKey.gid : '', key: roomKey ? roomKey.key : '' });
 }
 
 /** The lobby changed: colours, names, the lobby screen, the heir's port, and the checks' auto-play. */
@@ -1147,8 +1147,12 @@ function endRoom(id, text) {
 
 /** Leaves the room on purpose, for the menu. A host hands the room over to his heir first. */
 function leaveRoom() {
-  if (host && net && net.owner && !host.handedOver) host.handOver();
-  clearLastRoom();
+  const isHost = !!(host && net && net.owner);
+  if (isHost && !host.handedOver) host.handOver();
+  // Leaving keeps the room for Rejoin (the ten minutes count from now), unless it closed with him.
+  if (keepLastRoom({ reason: 'leave', isHost, handedOver: isHost && host.handedOver })) {
+    if (client && client.lobby) rememberRoom();
+  } else clearLastRoom();
   teardownRoom();
   overlay.hide();
   showMenu();
