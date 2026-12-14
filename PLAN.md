@@ -439,3 +439,11 @@ None are blocking. Each has the answer being used until the owner says otherwise
 - The licence in the earlier games covers "the dialogue, the drawings, the sounds"; Factory
   Spaghetti licenses its content separately under CC BY-NC-SA. Used for now: one licence for
   everything, as in No Receipt, No Mercy.
+
+## 6. Immediate fixes
+
+Observed changes by the designer.
+
+- While playing on the phone (playing single player), bots were moving around quickly or glitching in some way that did not look correct. It was observed 4 or 5 times across two different games. I was playing with respan on Ember with 6 bots.
+- The end-of-round replay was not obvious that it was happening, or even a replay. The sequence should be: fanfare sounds, then the winner board, then the winner board moves to the side of the screen, then the winning player gets their replays with short fade-to-blacks between each sequence. If possible, the replays should be from other angles than the default overhead, to make them stand out more. Do 2 more replays to make it longer. Default to showing the chat screen so people can talk during the sequence. The player's name should stay on the screen (either by the player or at the top or bottom).
+- End ending menu needs to have a "return to lobby" options (in addition to start, or play again, or whatever option is there now).
