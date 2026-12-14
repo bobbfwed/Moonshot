@@ -414,6 +414,22 @@ One release per push. Every commit message ends with the release it belongs to.
 Everything the owner listed is now built. (owner, 2026-12-13) The owner has played it and decided: the release that
 completes steps 10 and 11 is version 0.1.00.
 
+### Next up (found by a test of the published 0.1.00 on 2026-12-13, not yet fixed)
+1. In an online room, computer players are named just "CPU" in the top bar and the standings,
+   so two rows read the same; the labels over them say "CPU 3", "CPU 4". Name them by seat
+   everywhere, as solo play does.
+2. On a phone held sideways the winner's name sits at the bottom of the screen, over scenery,
+   and is harder to read than on a desktop. Give it a backing or a clearer place.
+3. A name label can sit under the view buttons at the bottom right.
+4. The standings stay only about 2 seconds after they finish building when nobody skips; that
+   felt short. Consider counting the 5 seconds from the end of the build-up.
+5. Not re-tested on the published 0.1.00: the host leaving and Rejoin over the internet (the
+   scripted check passes; last seen working on the published 0.0.09).
+6. Readings of the owner's requests he may want changed: "simulate the rest of the game" was
+   built as the rest of the round; the wait between rounds is up to about 24 seconds; a skipped
+   part of a round has no highlights.
+7. A pass on real phones is still open (nothing since 0.0.06 has been on one).
+
 ## 5. Open questions for the owner
 
 None are blocking. Each has the answer being used until the owner says otherwise.
