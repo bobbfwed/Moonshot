@@ -25,12 +25,15 @@
 // skip to the end of a round beside the status label (the host's button; a guest's mark), "watch the
 // next player" there while watching, and the layer for the names over other players (src/ui/names.js).
 // ui.skip: 'host' | 'guest' | '' (whether the skip shows, and as what); ui.skipAgo: s since the last skip ended.
+// 0.1.00: the round's end and the match's end are src/ui/endshow.js (the winner, the highlights, the
+// standings that become the final table); the top bar shows, in Last One Standing, which round it is and
+// what wins the match: "R2" and one pip per round win needed, filled for the leader's wins.
 import { h, setText, setClass, setStyle } from './dom.js';
 import { SEAT_CSS, OUTCOME_CSS } from '../render/render.js';
 import { C, LAND_LIMIT_SPEED, LOST_SPEED, CIRCULAR_SPEED, modeOf } from '../sim/index.js';
 import { versionText } from '../version.js';
 import { SETTINGS_ICONS } from './settings.js';
-import { pickAwards } from './awards.js';
+import { pic } from './pics.js';
 
 const ICONS = {
   flying: '<svg viewBox="0 0 24 24" class="ico"><ellipse cx="12" cy="12" rx="10" ry="4.5" transform="rotate(-20 12 12)"></ellipse><circle cx="12" cy="12" r="3.2" class="fill"></circle></svg>',
@@ -54,28 +57,6 @@ const ICONS = {
   hitmark: '<svg viewBox="0 0 40 40" class="hm"><path d="M9 9l7 7M31 9l-7 7M9 31l7-7M31 31l-7-7"></path></svg>',
 };
 
-/**
- * The hit feed's and the awards' little pictures (0.0.09), 16 units square: how a hit was made (the
- * rock kinds as on the chips' rock marks: plain a diamond, heavy an amber square, a splitter a teal
- * triangle and its parts three small ones, a mine a disc with a red light; a meteor; lava), and the
- * awards' (best aim, longest shot). A ring shot is the rock's picture inside a circle.
- */
-const PICS = {
-  plain: '<path d="M8 3.2l4.6 4.8L8 12.8 3.4 8z" class="i-plain"></path>',
-  heavy: '<rect x="4" y="4" width="8" height="8" rx="1" class="i-heavy"></rect>',
-  split: '<path d="M8 3.5l5 8.5H3z" class="i-split"></path>',
-  part: '<path d="M5 3.5l2.6 4.3H2.4zM11 3.5l2.6 4.3H8.4zM8 8.7l2.6 4.3H5.4z" class="i-split"></path>',
-  mine: '<circle cx="8" cy="8" r="4.6" class="i-mine"></circle><circle cx="8" cy="8" r="1.6" class="i-mine-l"></circle>',
-  meteor: '<path d="M7.6 7.6L2.8 2.8M9.6 6.4L6.6 2.4M6.4 9.6L2.4 6.6" class="i-trail"></path><circle cx="10.2" cy="10.2" r="3.4" class="i-meteor"></circle>',
-  lava: '<path d="M2 13c1.6-2.6 2.6-.6 3.8-3.2C7 7 7.6 3.2 9.4 6.4c.9 1.6 2.6.8 2.9 3.2.3 1.6 1.2 2.2 1.7 3.4z" class="i-lava"></path>',
-  aim: '<circle cx="8" cy="8" r="4.8" class="i-line"></circle><circle cx="8" cy="8" r="1.3" class="i-dot"></circle><path d="M8 1v3M8 12v3M1 8h3M12 8h3" class="i-line"></path>',
-  long: '<path d="M1.8 13.2Q8 -1.6 14.2 13.2" class="i-line"></path><path d="M14.2 13.2l-3-0.9M14.2 13.2l.4-3.1" class="i-line"></path>',
-  catch: '<path d="M2.2 7.6a5.8 5.8 0 0 0 11.6 0" class="i-line"></path><path d="M8 1.6l2.6 2.8L8 7.2 5.4 4.4z" class="i-plain"></path>',
-};
-/** A picture as markup; `ring`: inside a circle (a ring shot). */
-const pic = (name, ring = false) => `<svg viewBox="0 0 16 16" class="fico">${ring
-  ? `<circle cx="8" cy="8" r="7" class="i-ring"></circle><g transform="translate(8 8) scale(0.62) translate(-8 -8)">${PICS[name]}</g>`
-  : PICS[name]}</svg>`;
 /** The hit feed's tuning: lines shown at most, how long each stays, and its fade at the end (s). */
 const FEED = Object.freeze({ MAX: 4, LIFE: 5, FADE: 0.8 });
 
@@ -98,9 +79,6 @@ const fmtTime = (t) => {
   const s = Math.max(0, Math.ceil(t));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
-
-/** 1st, 2nd, 3rd, 4th. */
-const ordinal = (n) => `${n}${n === 1 ? 'st' : n === 2 ? 'nd' : n === 3 ? 'rd' : 'th'}`;
 
 /** A name cut to fit a player chip. */
 const shortName = (name, max) => {
@@ -149,7 +127,13 @@ export function createHud(root, on) {
   el.flying = h('div', { class: 'chip stat', id: 'flying', title: 'rocks in flight', html: ICONS.flying });
   el.flying.append(el.flyingN = h('span', null, '0'));
   el.timer = h('div', { class: 'chip stat', id: 'timer', title: 'round time', html: ICONS.timer });
-  el.timer.append(el.timerN = h('span', { id: 'timer-n' }, '3:00'));
+  // The round and what wins the match (0.1.00, Last One Standing): "R2" and one pip per round win needed,
+  // filled for the leader's wins, over the round's clock in the same chip (the top bar has no room for one
+  // more chip on a phone); the pips are rebuilt only when the number needed changes.
+  el.roundN = h('span', { class: 'rd-n' }, 'R1');
+  el.roundPips = h('span', { class: 'rd-pips' });
+  el.round = h('span', { class: 'rd-row hidden', id: 'round-row', title: 'round, and round wins to take the match (the leader\'s filled)' }, el.roundN, el.roundPips);
+  el.timer.append(h('span', { class: 'tm-col' }, el.round, el.timerN = h('span', { id: 'timer-n' }, '3:00')));
   el.timerArc = el.timer.querySelector('.arc');
   el.pause = btn('btn-pause', 'pause (P)', ICONS.pause, () => on.pause(), 'P');
   el.restart = btn('btn-restart', 'restart (R)', ICONS.restart, () => on.restart(), 'R');
@@ -292,27 +276,11 @@ export function createHud(root, on) {
     h('button', { class: 'btn wide', onclick: () => on.help(false) }, 'OK'),
     h('div', { class: 'version' }, `v${versionText()}`));
 
-  // Round end: who took the round, and the tally.
-  el.roundTitle = h('div', { class: 'end-title' });
-  el.roundSub = h('div', { class: 'end-sub' });
-  el.roundTally = h('div', { class: 'tally' });
-  el.roundPanel = h('div', { id: 'round-end', class: 'panel modal hidden' }, el.roundTitle, el.roundSub, el.roundTally);
-
-  // Match end: the winner, the tally, and another match.
-  el.matchTitle = h('div', { class: 'end-title' });
-  el.matchSub = h('div', { class: 'end-sub' });
-  el.matchTally = h('div', { class: 'tally' });
-  el.again = h('button', { class: 'btn wide primary', onclick: () => on.again() }, 'AGAIN');
-  el.lobbyBtn = h('button', { class: 'btn wide primary', id: 'end-lobby', onclick: () => on.lobby() }, 'LOBBY');
-  el.matchNote = h('div', { class: 'end-note hidden' }, 'Back to the lobby in a moment');
-  // The awards (0.0.09): at most three, each a picture, a colour mark and one number (src/ui/awards.js).
-  el.awards = h('div', { class: 'awards hidden', 'aria-label': 'awards' });
-  el.matchPanel = h('div', { id: 'match-end', class: 'panel modal hidden' }, el.matchTitle, el.matchSub, el.matchTally, el.awards,
-    h('div', { class: 'end-buttons' }, el.again, el.lobbyBtn), el.matchNote);
+  // (0.1.00: the round's and the match's end panels are src/ui/endshow.js's, in this HUD's root.)
 
   // The names over other players (0.0.11, src/ui/names.js) live in their own layer, under everything else.
   el.names = h('div', { id: 'names', 'aria-hidden': 'true' });
-  el.hud = h('div', { id: 'hud', class: 'ctl-tap side-right' }, el.names, el.edge, topbar, el.board, el.feed, radar, el.gauge, el.stick, el.pad, turn, el.statusRow, el.count, el.hitMark, el.helpPanel, el.roundPanel, el.matchPanel, el.menuPanel);
+  el.hud = h('div', { id: 'hud', class: 'ctl-tap side-right' }, el.names, el.edge, topbar, el.board, el.feed, radar, el.gauge, el.stick, el.pad, turn, el.statusRow, el.count, el.hitMark, el.helpPanel, el.menuPanel);
   el.rotate = h('div', { id: 'rotate', html: ICONS.rotate }, h('div', null, 'ROTATE'));
   root.append(el.dragLayer, el.hud, el.rotate);
   el.drag = el.dragLayer.querySelector('#drag');
@@ -456,21 +424,7 @@ export function createHud(root, on) {
     node.classList.add(name);
   }
 
-  /** A tally of round wins: one line per seat (team-mates together), its colour, team mark and wins. */
-  function fillTally(node, view, highlight) {
-    node.textContent = '';
-    for (const seat of seatOrder(view)) {
-      const pl = view.players[seat];
-      const marks = [];
-      for (let k = 0; k < Math.max(view.rules.roundWins, pl.wins); k++) marks.push(h('b', { class: k < pl.wins ? 'on' : '' }));
-      const line = h('div', { class: `t-row${highlight.includes(pl.seat) ? ' win' : ''}` },
-        h('span', { class: 'swatch' }), pl.team >= 0 ? teamMark(pl.team) : null, h('span', { class: 'wins' }, marks), h('span', { class: 't-n' }, String(pl.wins)));
-      line.style.setProperty('--c', SEAT_CSS[pl.seat]);
-      node.append(line);
-    }
-  }
-
-  // ---- The hit feed and the awards (0.0.09) ---------------------------------------------------------
+  // ---- The hit feed (0.0.09) ---------------------------------------------------------
   /** A feed line's colour mark for seat s (with his team mark, as on the chips); none for -1. */
   function setMark(m, view, s) {
     const pl = s >= 0 ? view.players[s] : null;
@@ -515,27 +469,6 @@ export function createHud(root, on) {
       const L = feedLines[i];
       const op = age > FEED.LIFE - FEED.FADE ? Math.max(0, Math.round(10 * (FEED.LIFE - age) / FEED.FADE)) : 10;
       if (L.op !== op) { L.op = op; L.line.style.opacity = op === 10 ? '' : String(op / 10); }
-    }
-  }
-
-  /** Each award's picture (a ring shot's is the rock in a circle). */
-  const AWARD_PIC = { ring: ['plain', true], aim: ['aim', false], catch: ['catch', false], long: ['long', false] };
-  const AWARD_TIP = { ring: 'ring shots', aim: 'best aim (hits per throw)', catch: 'most catches', long: 'longest shot (s)' };
-  /** The awards under the end panel's table: a picture, the player's colour (and team) mark, one number. */
-  function fillAwards(view) {
-    const list = pickAwards(view.stats);
-    el.awards.textContent = '';
-    setClass(el.awards, 'hidden', !list.length);
-    for (const a of list) {
-      const pl = view.players[a.seat];
-      const [name, ring] = AWARD_PIC[a.kind];
-      const item = h('div', { class: `aw aw-${a.kind}`, title: AWARD_TIP[a.kind], 'data-seat': String(a.seat) },
-        h('span', { class: 'aw-pic', html: pic(name, ring) }),
-        h('span', { class: 'swatch' }),
-        pl && pl.team >= 0 ? teamMark(pl.team) : null,
-        h('span', { class: 'aw-n' }, a.text));
-      item.style.setProperty('--c', SEAT_CSS[a.seat]);
-      el.awards.append(item);
     }
   }
 
@@ -695,47 +628,24 @@ export function createHud(root, on) {
       setText(el.countLabel, held ? 'NEW HOST' : lifeMode ? `ROUND ${view.round}` : view.rules.teams ? 'RESPAWN · TEAMS' : 'RESPAWN');
     }
 
-    // Round end panel.
-    const roundKey = view.phase === 'roundEnd' ? `${view.round}` : '';
-    if (cache.round !== roundKey) {
-      cache.round = roundKey;
-      setClass(el.roundPanel, 'hidden', !roundKey);
-      if (roundKey) {
-        const won = view.winners.includes(ui.mySeat);
-        el.roundTitle.className = 'end-title';
-        if (ui.mySeat >= 0) {
-          setText(el.roundTitle, won ? (view.winners.length > 1 ? 'TIE' : 'WIN') : 'LOST');
-          el.roundTitle.classList.add(won ? 'win' : 'lose');
-        } else setText(el.roundTitle, `ROUND ${view.round}`);
-        setText(el.roundSub, `ROUND ${view.round}${view.endReason === 'time' ? '  ·  TIME' : ''}`);
-        fillTally(el.roundTally, view, view.winners);
-      }
-    }
-
-    // Match end panel.
-    const matchKey = view.phase === 'matchEnd' ? `${view.round}/${view.matchWinners.join()}/${view.stats ? view.stats.length : 0}` : '';
-    if (cache.match !== matchKey) {
-      cache.match = matchKey;
-      setClass(el.matchPanel, 'hidden', !matchKey);
-      if (matchKey) {
-        const won = view.matchWinners.includes(ui.mySeat);
-        el.matchTitle.className = 'end-title';
-        if (ui.mySeat >= 0) {
-          setText(el.matchTitle, won ? 'MATCH WON' : 'MATCH LOST');
-          el.matchTitle.classList.add(won ? 'win' : 'lose');
-          const pl = view.players[ui.mySeat];
-          setText(el.matchSub, lifeMode ? `${ordinal(pl.place || 1)} in round ${view.round}  ·  ${pl.hits} HITS`
-            : `${ordinal(pl.place || 1)}  ·  ${pl.score} POINTS  ·  ${pl.hits} HITS`);
-        } else {
-          setText(el.matchTitle, 'MATCH');
-          setText(el.matchSub, lifeMode ? `${view.round} ROUNDS` : view.endReason === 'target' ? 'SCORE REACHED' : view.endReason === 'sudden' ? 'SUDDEN DEATH' : 'TIME');
+    // The round and what wins the match (0.1.00): "R2" and the pips, the leader's wins filled.
+    const roundOn = lifeMode && view.players.length > 0;
+    if (cache.roundOn !== roundOn) { cache.roundOn = roundOn; setClass(el.round, 'hidden', !roundOn); setClass(el.timer, 'with-round', roundOn); measureTop(); }
+    if (roundOn) {
+      let lead = 0;
+      for (const p of view.players) if (p.wins > lead) lead = p.wins;
+      const need = view.rules.roundWins;
+      const rk = view.round * 1000 + need * 31 + lead;
+      if (cache.roundK !== rk) {
+        cache.roundK = rk;
+        setText(el.roundN, `R${view.round}`);
+        if (el.roundPips.childElementCount !== Math.max(need, lead)) {
+          el.roundPips.textContent = '';
+          for (let k = 0; k < Math.max(need, lead); k++) el.roundPips.append(h('b'));
         }
-        if (lifeMode) { el.matchTally.className = 'tally'; fillTally(el.matchTally, view, view.matchWinners); } else { el.matchTally.className = `tally scores${view.players.length > 4 ? ' many' : ''}${view.rules.teams ? ' teams' : ''}`; fillScores(el.matchTally, view, ui.names, ui.mySeat, false); }
-        fillAwards(view);
-        setClass(el.again, 'hidden', !!ui.demo || !on.canAgain());
-        // In a room: the host may take everyone back now; it happens by itself a moment later.
-        setClass(el.lobbyBtn, 'hidden', !ui.online || !ui.owner);
-        setClass(el.matchNote, 'hidden', !ui.online || ui.owner);
+        for (let k = 0; k < el.roundPips.children.length; k++) setClass(el.roundPips.children[k], 'on', k < lead);
+        setClass(el.round, 'point', lead === need - 1 && need > 1);
+        measureTop();
       }
     }
 

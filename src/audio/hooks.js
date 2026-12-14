@@ -13,6 +13,8 @@
 //                                   once; the host's event for it is not heard again (0.0.07)
 //   hooks.noRock()                  a drag with nothing to throw
 //   hooks.ui(name)                  an interface sound: click, toggle, ready, chat, error, roomStart
+//                                   (0.1.00: and pipRise, the standings' round win going in)
+//   hooks.replayMoment(kind, how, ring)  a moment in the highlights' replay: its sound, quieter (0.1.00)
 //   hooks.lobby(lobby, you, quiet)  a lobby update: guests joining, leaving, readying (quiet: only
 //                                   remember it, e.g. during a match)
 //   hooks.reset()                   a new match, or the game screen left: forget the last frame's
@@ -60,6 +62,7 @@ export const HOOKS = Object.freeze({
   OWN_KEEP: 8,              // throws remembered for that
   MINE_NEAR: 5,             // an armed mine this close ticks (0.0.07)...
   MINE_TICK: 0.9,           // ...this often (s), faster as you come closer
+  REPLAY: 0.35,             // a replayed moment's sound (0.1.00) is this loud
 });
 
 /** The most plays a second a sound can get through its gap (for checks). */
@@ -487,6 +490,19 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
     return fire(name, gain);
   }
 
+  /**
+   * A replayed moment (0.1.00, the highlights): its sound, at HOOKS.REPLAY of its loudness and unplaced.
+   * kind: 'hit' | 'self' | 'catch' | 'near'; how: the hit's picture name ('heavy' thumps); ring: a ring shot.
+   */
+  function replayMoment(kind, how = '', ring = false) {
+    const g = HOOKS.REPLAY;
+    if (kind === 'catch') return fire('caught', g);
+    if (kind === 'near') return fire('passBy', g * 1.4);
+    if (how === 'heavy') fire('heavyHit', g);
+    if (ring) fire('ringShot', g);
+    return fire('hitOther', g * 1.4);
+  }
+
   function reset() {
     lastPhase = null; lastCount = 0; lastZone = -1; lastHold = 0;
     passKey.fill(NaN); passArmed.fill(0);
@@ -501,6 +517,7 @@ export function createHooks(audio, { now = () => performance.now() } = {}) {
     ownMove,
     noRock: () => fire('noRock'),
     ui,
+    replayMoment,
     lobby,
     /** Forgets the lobby (a new room). */
     lobbyReset() { seats = null; },

@@ -9,6 +9,8 @@
 // back to you after watching someone (follow(seat, true)).
 // 0.0.11: lives on every pawn (Last One Standing: the ring at the feet in one arc per life, src/render/lives.js),
 // and the rocks' trails dropped when the match's time jumps (a skip to the end of a round).
+// 0.1.00: it draws the highlights' playback view (src/net/replay.js) the same way; opts.face turns the camera
+// so a point stays in view (opts.faceSnap: at once), resetCamera() starts it afresh at a new clip.
 // The frame loop creates no objects: every vector, matrix and colour it needs is made once here.
 import { C, predictPath, launchState, worldOf, heightXYZ, zoneXYZ, ZONE, moonAt, KIND, kindOf, throwSpeed } from '../sim/index.js';
 import { buildWorldScene, disposeWorldScene } from './worldmesh.js';
@@ -50,6 +52,7 @@ export const VIEW = Object.freeze({
   CATCH_RING: 0.95,         // the catch window's ring round a pawn (radius, units)
   JUMP_DOT_EVERY: 4,        // the jump's arc: a dot every this many stored points
   SHAKE: 0.12,              // the camera's shake at its strongest when you are hit (units; 0.0.09)
+  CAM_FACE_TURN: 2.2,       // rad/s the camera turns to keep a replay's other player or rock in view (0.1.00)
 });
 
 /** The player colours to choose from in the lobby (the first four are the solo seats' colours). */
@@ -611,7 +614,7 @@ export function createRenderer(canvas) {
   let viewW = 1, viewH = 1;
 
   /** Follows a player: smooth up vector, forward kept tangent, auto-turn on tap-walks, manual turn. */
-  function updateCamera(pl, dt, turn, autoTurn = true) {
+  function updateCamera(pl, dt, turn, autoTurn = true, face = null, faceSnap = false) {
     tA.fromArray(pl.u);
     const gh = heightXYZ(W, tA.x, tA.y, tA.z);
     if (!cam.init) {
@@ -636,6 +639,19 @@ export function createRenderer(canvas) {
       cam.fwd.applyAxisAngle(cam.up, Math.max(-maxTurn, Math.min(maxTurn, ang)));
     }
     if (turn) cam.fwd.applyAxisAngle(cam.up, turn * VIEW.CAM_KEY_TURN * dt);
+    // A replay (0.1.00): turned so a point (the other player, or the rock) is ahead in view, smoothly
+    // (at once with `faceSnap`: a new clip, or reduced motion).
+    if (face) {
+      tB.set(face[0], face[1], face[2]).normalize();
+      tB.addScaledVector(cam.up, -tB.dot(cam.up));
+      if (tB.lengthSq() > 1e-6) {
+        tB.normalize();
+        tC.crossVectors(cam.fwd, tB);
+        const ang = Math.atan2(tC.dot(cam.up), cam.fwd.dot(tB));
+        const maxTurn = faceSnap ? Math.PI : VIEW.CAM_FACE_TURN * dt;
+        cam.fwd.applyAxisAngle(cam.up, Math.max(-maxTurn, Math.min(maxTurn, ang)));
+      }
+    }
 
     const base = W.radius + cam.gh;
     // Keep the camera, and the line from it to the player, clear of the ground: rise at once
@@ -1152,6 +1168,8 @@ export function createRenderer(canvas) {
      * to him from where it is instead (back to you after waiting to return, 0.0.09).
      */
     follow(seat, swing = false) { if (seat !== cam.seat) { cam.seat = seat; if (!swing) cam.init = false; } },
+    /** The camera starts afresh at the player it follows on the next frame (a replay's new clip, 0.1.00). */
+    resetCamera() { cam.init = false; },
     /** A ring shot's flourish round the world, in the plane through its centre and the points a and b (0.0.09). */
     ringFlourish,
     /** Where a world point is on the screen (CSS px) now, into out {x, y}; z > 1 behind the camera. */
@@ -1171,7 +1189,7 @@ export function createRenderer(canvas) {
       }
       if (ws.mats.lava) ws.mats.lava.color.setScalar(0.88 + 0.12 * Math.sin(opts.clock * 1.7));
       const pl = view.players[opts.followSeat] || view.players[0];
-      if (pl) updateCamera(pl, opts.dt, opts.turn, opts.autoTurn !== false);
+      if (pl) updateCamera(pl, opts.dt, opts.turn, opts.autoTurn !== false, opts.face || null, !!opts.faceSnap);
       shakeCamera(opts.shake, opts.clock);
       updateFlourish(opts.dt);
       updateCoachRing(opts.coachRing ? pl : null, opts.clock);

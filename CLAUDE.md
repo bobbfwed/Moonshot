@@ -62,7 +62,7 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   cinder in two teams between two pages and checks they agree (world, mode, teams, scores, the final
   table). `node tools/uicheck.mjs --out=<folder>` takes screenshots of the lobby, the solo panel and a
   match at desktop and phone sizes, checks nothing sticks out sideways at narrow widths, and presses
-  every control with trusted input (`--only=lobby,solo,controls,match,restart,moves,feel,skip,keys,names`; since 0.0.11 `restart` also runs `skip` (a two-page Last One Standing round: both people knocked out, the host skips, both pages show the same round end, nobody drawn faster than walking in the next round), `moves` runs `keys` (key caps with a mouse and not with touch, every key doing its job) and `match` runs `names` (a name label never shows a player the sight test calls hidden, and overlaps no control or other label, at four sizes); `match` also checks, since 0.0.09, that the hit feed, the awards and the first-game coach overlap no control, the player or the planet's centre at 844x390, 740x360, 640x360 and 1280x720 in both control schemes and both stick sides, and that the end panel fits without scrolling (`feel` runs only that part); `restart` checks that a restart or a
+  every control with trusted input (`--only=lobby,solo,controls,match,restart,moves,feel,skip,keys,names,endshow`; since 0.1.00 `match` and `feel` also run `endshow` (the winner shot, the replay's caption and skip button and the standings, with the final table, overlap nothing they should not and fit at 844x390, 740x360, 640x360 and 1280x720, with 4 and 8 players and in teams); since 0.0.11 `restart` also runs `skip` (a two-page Last One Standing round: both people knocked out, the host skips, both pages show the same round end, nobody drawn faster than walking in the next round), `moves` runs `keys` (key caps with a mouse and not with touch, every key doing its job) and `match` runs `names` (a name label never shows a player the sight test calls hidden, and overlaps no control or other label, at four sizes); `match` also checks, since 0.0.09, that the hit feed, the awards and the first-game coach overlap no control, the player or the planet's centre at 844x390, 740x360, 640x360 and 1280x720 in both control schemes and both stick sides, and that the end panel fits without scrolling (`feel` runs only that part); `restart` checks that a restart or a
   new room never leaves the player moving faster than walking; `moves` checks both control schemes and both stick sides with
   trusted multi-touch, and the Jump and Catch buttons). `tools/match.mjs` also plays a short match in which the guest jumps,
   catches the host's throw and steps on a mine, and is hit by a ring shot (0.0.09), and both pages must agree; and both pages must show the same awards at the end of the first match. Both start their own server
@@ -72,6 +72,10 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   connects to, an heir who cannot reach a live host not taking over, a stranger taking the code and a member
   taking the heir's freed address getting no hello, a wrong code; `--only=a,b,c,d,e,f,g,h,i,w`; `--online` runs
   a, d, f and w; it reports what the knock costs).
+  `node tools/rounds.mjs [--online] [--only=rounds,leave] [--base=<url>]` (0.1.00) plays two Last One Standing rounds
+  between two pages: both show the same winner, the same reel and the same standings, the guest skips his highlights and
+  waits for the host's page, the next round starts for both together with nobody drawn faster than walking; then the host
+  leaves during the highlights and the room goes on to the next round.
   `tools/net-check.html` shows which STUN and relay servers answer from
   a device. `node tools/ringstats.mjs [--matches=20] [--worlds=a,b] [--sim=<another copy's src/sim/index.js>] [--sweep=<degrees>] [--max=<degrees>]`
   plays four-seat Respawn matches of normal computer players on every world and prints hits a minute, ring shots a match
@@ -85,7 +89,7 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   this page only); `?controls=stick|tap` (this page's control scheme, not saved). The
   page exposes `window.__moonshot` for checks (`.audio`: the sound's state and per-effect counters
   against their rate caps; `.prof`: frame costs in ms, `own` being the game's code without the
-  drawing, `names` the names over other players (0.0.11); `.names(seat)`: that seat's name label (in sight, shown, opacity, box) and `.skipShown()`: whether the skip to a round's end shows ('host', 'guest' or ''); `.keyCaps()`: whether key caps show; `.render.measure(view, seat)`: where a player and the horizon are on screen; `.coach()`: the first-game coach's step and state (0.0.09); for the hand-over checks
+  drawing, `names` the names over other players (0.0.11); `.names(seat)`: that seat's name label (in sight, shown, opacity, box) and `.skipShown()`: whether the skip to a round's end shows ('host', 'guest' or ''); `.keyCaps()`: whether key caps show; `.render.measure(view, seat)`: where a player and the horizon are on screen; `.coach()`: the first-game coach's step and state (0.0.09); `.seq()`: the end-of-round sequence's step, its playable clips, the winner shot's seat (0.1.00); `.standings()`: the standings as shown (order, title, pips); `.rend()`: the host's last round end (the reel); `.replay(bytes)`: the snapshots kept for the highlights; for the hand-over checks
   `.room` (with `hostAddr`, `holdsCode`, `port`), `.block(addr, kind)` / `.unblock()` (an address made
   unreachable with that error) and `.cutLink()` (this page's link ends as if it had died), `.attempts()` (the last tries at a host, with their timings)).
 - Lint/format: none.
@@ -103,11 +107,11 @@ adapted, kept recognisably the same so fixes can be carried across. The relay cr
   played. Never pull, force-push, delete or rewrite history, or move or delete a tag.
 
 ## Versioning
-- The version lives in `src/version.js`: `VERSION` (for example '0.0') and `RELEASE` (a counter
-  shown with two digits: 0.0.07). `RELEASE` starts again at 0 when `VERSION` changes. `VERSION`
-  changes only when the owner says so; he has decided that everything in the build order of
-  `PLAN.md` is the initial work and stays below 0.1.00, and that the version in which all of it is
-  complete is 0.1.00.
+- The version lives in `src/version.js`: `VERSION` (for example '0.1') and `RELEASE` (a counter
+  shown with two digits: 0.1.07). `RELEASE` starts again at 0 when `VERSION` changes. 0.1.00 was
+  reached with the release that completed the initial work in the build order of `PLAN.md` (the
+  owner's decision). `VERSION` changes only when the owner says so; `RELEASE` counts the pushes
+  within it.
 - `RELEASE` goes up by one at most once per push, and only when the game's code changed since the
   last push (anything under `src/` or `vendor/`, `index.html`). Before a commit that changes game
   code, compare with the pushed copy (`git show origin/main:src/version.js`): if `RELEASE` here is

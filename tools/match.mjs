@@ -85,13 +85,15 @@ async function main() {
     // The end: the same table on both.
     await host.waitFor('__moonshot.view.phase === "matchEnd"', 120000, 500);
     await guest.waitFor('__moonshot.view.phase === "matchEnd"', 10000, 300);
+    // (0.1.00: the match's end plays its sequence first: the winner, the highlights, then the final table.)
+    for (const p of [host, guest]) await p.waitFor('__moonshot.seq().step === "standings" && __moonshot.seq().built && __moonshot.standings() && __moonshot.standings().stage === 4', 40000, 300);
     await sleep(500);
     const th = JSON.parse(await host.eval(TABLE)), tg = JSON.parse(await guest.eval(TABLE));
     step('the match ends for both with the same table', JSON.stringify(th) === JSON.stringify(tg) && th.winners.length > 0, `host ${JSON.stringify(th)}, guest ${JSON.stringify(tg)}`);
-    const shown = await guest.eval('!document.querySelector("#match-end").classList.contains("hidden") && document.querySelectorAll("#match-end .sb-row").length');
+    const shown = await guest.eval('!document.querySelector("#standings").classList.contains("hidden") && document.querySelector("#standings").classList.contains("final") && document.querySelectorAll("#standings .st-row").length');
     step('the guest\'s end panel shows the table', shown >= 4, `${shown} rows`);
     // The awards (0.0.09): worked out by each page from the counters the host sent; the same on both.
-    const AWARDS = 'JSON.stringify([...document.querySelectorAll("#match-end .aw")].map((e) => [e.className, e.dataset.seat, e.textContent]))';
+    const AWARDS = 'JSON.stringify([...document.querySelectorAll("#standings .aw")].map((e) => [e.className, e.dataset.seat, e.textContent]))';
     const ah = JSON.parse(await host.eval(AWARDS)), ag = JSON.parse(await guest.eval(AWARDS));
     step('both pages show the same awards at the end', ah.length >= 1 && ah.length <= 3 && JSON.stringify(ah) === JSON.stringify(ag), `host ${JSON.stringify(ah)}, guest ${JSON.stringify(ag)}`);
     await moves(host, guest, step);
@@ -113,7 +115,8 @@ const RECORD = `(() => { window.__moves = []; __moonshot.client.on('fx', (evs) =
 
 /** The guest jumps, catches the host's throw and steps on a mine; both pages agree on what happened. */
 async function moves(host, guest, step) {
-  await host.waitFor('__moonshot.screen === "lobby"', 20000, 300);
+  // (0.1.00: back in the lobby 10 s after everyone has seen the match's highlights.)
+  await host.waitFor('__moonshot.screen === "lobby"', 60000, 300);
   await guest.waitFor('__moonshot.screen === "lobby"', 20000, 300);
   await host.eval('__moonshot.client.setCfg({ world: "standard", worldSeed: 5, mode: "lms", teams: false, seats: 2, botsFill: false, specialRocks: true, roundTime: 240 })');
   await sleep(500);

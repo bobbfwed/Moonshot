@@ -3,7 +3,8 @@
 // kept awake during a match, and the controls (0.0.07): a joystick on the screen or a tap on the
 // planet to walk, and which side the joystick is on; and (0.0.09) whether a phone vibrates when you
 // are hit or your rock hits, and whether the camera shakes when you are hit ('auto': not when the
-// system asks for reduced motion); and (0.0.11) whether names float over the other players. Kept in the player's browser (localStorage, key `moonshot.prefs`,
+// system asks for reduced motion); and (0.0.11) whether names float over the other players; and (0.1.00)
+// whether the highlights play at the end of a round (off: from the winner straight to the standings). Kept in the player's browser (localStorage, key `moonshot.prefs`,
 // quietly forgotten where storage is blocked), never in the game state: each player chooses for
 // himself. Pure apart from the storage it is handed, so the tests run it in Node with a stand-in.
 // Ported from "No Receipt No Mercy" src/ui/prefs.js (readPrefs, createPrefs, the shared prefs()).
@@ -29,6 +30,7 @@ export const PREF_DEFAULTS = Object.freeze({
   vibrate: true,  // a short vibration when you are hit or your rock hits (where the browser can)
   shake: 'auto',  // the camera shakes when you are hit
   names: true,    // names over the other players (0.0.11)
+  highlights: true, // the highlights at the end of a round (0.1.00)
 });
 
 /** Reads the saved choices, falling back to the defaults for anything missing or odd. */
@@ -44,6 +46,7 @@ export function readPrefs(store) {
     vibrate: typeof o.vibrate === 'boolean' ? o.vibrate : PREF_DEFAULTS.vibrate,
     shake: SHAKE_CHOICES.includes(o.shake) ? o.shake : PREF_DEFAULTS.shake,
     names: typeof o.names === 'boolean' ? o.names : PREF_DEFAULTS.names,
+    highlights: typeof o.highlights === 'boolean' ? o.highlights : PREF_DEFAULTS.highlights,
   };
 }
 
@@ -56,6 +59,7 @@ function allowed(key, v) {
   if (key === 'vibrate') return typeof v === 'boolean';
   if (key === 'shake') return SHAKE_CHOICES.includes(v);
   if (key === 'names') return typeof v === 'boolean';
+  if (key === 'highlights') return typeof v === 'boolean';
   return false;
 }
 

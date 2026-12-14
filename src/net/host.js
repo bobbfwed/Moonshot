@@ -74,11 +74,25 @@
 // sent: no sounds, no hit feed; the scores, places, wins and awards ride in the snapshots as always.
 //   host.skipWhy()                  '' if the owner may skip now, else why not
 //   host.skipRound()                starts the skip (the 'skip' request checks the owner first)
-import { C, createMatch, step, setSeatKind, snapshot, makeRules, modeOf, skippable, WORLD_INFO, isWorldId, DEFAULT_LEVEL, isLevel } from '../sim/index.js';
+//
+// The end of a round as a sequence (0.1.00): the winner, the highlights, the standings, then the next
+// round. A collector beside the simulation (src/net/highlights.js) reads every step's events and scores
+// the moments in them; right after each one worth it, every page is sent a mark (so it keeps the
+// snapshots of that clip). When a round ends (or a match: Respawn has no rounds) the host chooses the reel
+// and sends 'rend' (the clips, this round's hits per seat, the reel's length). With `endSequence` (the
+// game's pages; tests leave it out and get the plain pause of rules.roundEndPause) the host then holds the
+// simulation in its pause (setRoundEndTick) until the limit (the winner, the reel and HL.EXTRA_S), and cuts
+// it once every connected person has said he has seen the highlights ('seen', which counts only for its
+// sender) and the standings have been up HL.STANDINGS_MIN_S; alone, a person who asks to go on ('seen' with
+// go) goes on at once. After the last round, the lobby comes lobbyAfterMs after that. The pause's end is in
+// the simulation's state, and the collector and the round's end in the checkpoint, so a new host after a
+// hand-over neither hangs in the sequence nor skips the standings.
+import { C, createMatch, step, setSeatKind, snapshot, makeRules, modeOf, skippable, WORLD_INFO, isWorldId, DEFAULT_LEVEL, isLevel, setRoundEndTick, ticksFor } from '../sim/index.js';
 import {
   PROTOCOL, PALETTE_SIZE, RANDOM_WORLD, GEN_MAX, checkFromClient, welcome, refuse, lobbyMsg, startMsg, snapMsg, evMsg, pong, bye, chatMsg, nope,
-  awayMsg, ckptMsg, handoverMsg, skipMsg,
+  awayMsg, ckptMsg, handoverMsg, skipMsg, markMsg, rendMsg,
 } from './protocol.js';
+import { HL, createCollector, collectorNewRound, collect, collectorSkipped, chooseReel, reelPlayMs, roundHits, packCollector, unpackCollector } from './highlights.js';
 import { cleanName, cleanChatText, defaultName, ChatRateLimit, CHAT_KEEP } from './chat.js';
 import { Emitter } from './emitter.js';
 import { CKPT_VERSION, packState, cleanCheckpoint } from './checkpoint.js';
@@ -107,6 +121,8 @@ export const LOBBY = Object.freeze({
 
 /** The most link keys a host keeps (the oldest go first). */
 const KEYS_MAX = 64;
+/** The best moments of the round a checkpoint carries (0.1.00; the checkpoint should stay under about 16 KB). */
+const CKPT_MOMENTS = 8;
 
 /** Handing the room over (ms). */
 export const HANDOVER = Object.freeze({
@@ -151,11 +167,19 @@ export class HostSession extends Emitter {
    * @param {() => number} [o.workClock] a clock (ms) that runs while the page works, for the skip's
    *   time budget (0.0.11): solo play's game clock stands still within a frame, so the page passes its
    *   real one; tests leave it out (then `clock`, and the skip's step limit bounds each update)
+   * @param {boolean} [o.endSequence=false] the pause after a round waits for the pages' sequence (0.1.00;
+   *   see the top of this file); without it the pause is rules.roundEndPause
    */
-  constructor({ clock, seats = 4, seed = 1, rules = null, botsFill = true, lobbyAfterMs = 0, level = DEFAULT_LEVEL, gen = 0, workClock = null }) {
+  constructor({ clock, seats = 4, seed = 1, rules = null, botsFill = true, lobbyAfterMs = 0, level = DEFAULT_LEVEL, gen = 0, workClock = null, endSequence = false }) {
     super();
     this.clock = clock;
     this.workClock = workClock || clock;
+    this.endSequence = !!endSequence;
+    /** The highlights (0.1.00): the collector, the round's end as last sent, the match end's limit, when all had seen it. */
+    this.hl = createCollector();
+    this._rend = null;
+    this._seqLimitAt = -1;
+    this._allDoneAt = -1;
     /** The room's generation: how many times its host has changed. */
     this.gen = Math.max(0, Math.min(GEN_MAX, Math.floor(gen) || 0));
     /** The next address this host announced last (its heir's), '' if none yet: kept after the heir goes. */
@@ -411,6 +435,7 @@ export class HostSession extends Emitter {
         break;
       case 'toLobby': this.toLobby(); break;
       case 'skip': if (!this.skipRound()) peer.conn.send(nope('skip')); break;
+      case 'seen': this._seenBy(peer, m); break;
       default: break;
     }
   }
@@ -464,6 +489,8 @@ export class HostSession extends Emitter {
     peer.conn.send(welcome({ you: peer.seat, lobby: this.lobby(), rules: this.rules, started: this.started, chat: this.chat, away: this.away, owner: peer.owner, gid: lk.gid, key: lk.key }));
     this._lobbyChanged();
     if (this.started) peer.conn.sendFast(snapMsg(this.state.tick, 0, -1, this.dropped, snapshot(this.state), this.matchNo, this._holdLeft(), this.skipNo));
+    // In the pause after a round (0.1.00): the round's end, so his page shows the standings too.
+    if (this.started && this._rend && this.state.phase !== 'play' && this.state.phase !== 'countdown') peer.conn.send(this._rend);
     if (!peer.owner) this._system(back ? `${this._nameOf(peer)} is back` : peer.seat < 0 ? `${this._nameOf(peer)} joined · watching` : `${this._nameOf(peer)} joined`);
   }
 
@@ -544,6 +571,8 @@ export class HostSession extends Emitter {
       }
     } else if (why !== 'kicked') this._system(`${name} left`);
     this._lobbyChanged();
+    // Someone gone holds nobody up (0.1.00): perhaps everyone left has seen the highlights.
+    this._checkSeen();
     this.emit('dropped', { why, seat, heir: hadHeir });
   }
 
@@ -579,6 +608,9 @@ export class HostSession extends Emitter {
       matchNo: this.matchNo || 0,
       endIn: this.started && this._matchEndAt >= 0 ? Math.max(0, this.lobbyAfterMs - (this.clock() - this._matchEndAt)) : -1,
       state: this.started && this.state ? packState(this.state) : null,
+      // The highlights (0.1.00): the round's best moments so far, and its end once it has come.
+      hl: this.started ? packCollector(this.hl, CKPT_MOMENTS) : null,
+      rend: this.started && this._rend ? { r: this._rend.r, n: this._rend.n, c: this._rend.c, rh: this._rend.rh, ms: this._rend.ms } : null,
     };
   }
 
@@ -652,9 +684,9 @@ export class HostSession extends Emitter {
    * @param {Object} ck   the last checkpoint the heir was sent
    * @param {Object} o    { clock, lobbyAfterMs }
    */
-  static fromCheckpoint(ck, { clock, lobbyAfterMs = 0, workClock = null } = {}) {
+  static fromCheckpoint(ck, { clock, lobbyAfterMs = 0, workClock = null, endSequence = false } = {}) {
     const c = cleanCheckpoint(ck);
-    const h = new HostSession({ clock, seats: c.seatCount, seed: c.seed, rules: c.rules, botsFill: c.botsFill, lobbyAfterMs, level: c.level, gen: c.gen + 1, workClock });
+    const h = new HostSession({ clock, seats: c.seatCount, seed: c.seed, rules: c.rules, botsFill: c.botsFill, lobbyAfterMs, level: c.level, gen: c.gen + 1, workClock, endSequence });
     h.worldChoice = c.worldChoice;
     h.seatCount = c.seatCount;
     h._banned = new Set(c.banned);
@@ -688,6 +720,14 @@ export class HostSession extends Emitter {
       h._zero = now + HANDOVER.HOLD_MS - h.state.tick * TICK_MS;
       h.dropped = 0;
       h._matchEndAt = c.endIn >= 0 ? now + HANDOVER.HOLD_MS - Math.max(0, lobbyAfterMs - c.endIn) : -1;
+      // The highlights (0.1.00): the moments the old host knew (its last checkpoint's), and the round's end.
+      // Everyone's page goes to the standings after a hand-over; they stay up at least HL.STANDINGS_MIN_S
+      // after the hold, and the pause's limit (in the state) still holds, so the room neither hangs nor
+      // skips them.
+      h.hl = unpackCollector(c.hl, h.state);
+      h._rend = c.rend ? rendMsg(c.rend.r, c.rend.n, c.rend.c, c.rend.rh, c.rend.ms) : null;
+      if (h.endSequence && h.state.phase === 'roundEnd') setRoundEndTick(h.state, Math.max(h.state.phaseEndTick, h.state.tick + ticksFor(HL.STANDINGS_MIN_S)));
+      if (h.endSequence && h.state.phase === 'matchEnd' && h._matchEndAt < 0) h._seqLimitAt = now + HANDOVER.HOLD_MS + (HL.STANDINGS_MIN_S + HL.EXTRA_S) * 1000;
     } else if (c.final) {
       for (const i of oldOwners) h._reseat(i, {});
     }
@@ -938,6 +978,7 @@ export class HostSession extends Emitter {
     this._queue.length = 0;
     this._owners.length = 0;
     this._matchEndAt = -1;
+    this._rend = null; this._seqLimitAt = -1; this._allDoneAt = -1;
     this.seed = (this.seed + 1) >>> 0;
     for (let i = 0; i < this.seats.length; i++) {
       const s = this.seats[i];
@@ -969,6 +1010,9 @@ export class HostSession extends Emitter {
     this._matchEndAt = -1;
     this._queue.length = 0;
     this._owners.length = 0;
+    this.hl = createCollector();
+    collectorNewRound(this.hl, this.state);
+    this._rend = null; this._seqLimitAt = -1; this._allDoneAt = -1;
     for (const p of this.peers.values()) {
       if (!p.helloed) continue;
       p.ack = p.lastSeq;
@@ -1001,8 +1045,14 @@ export class HostSession extends Emitter {
     if (!this.started) return;
     if (this.state.tick < due) this.dropped += (due - this.state.tick) * TICK_MS;
     if (this.lobbyAfterMs > 0 && this.state.phase === 'matchEnd') {
-      if (this._matchEndAt < 0) this._matchEndAt = this.clock();
-      else if (this.clock() - this._matchEndAt >= this.lobbyAfterMs) this.toLobby();
+      const now = this.clock();
+      if (this._matchEndAt < 0) {
+        // With the sequence (0.1.00) the lobby's wait starts once everyone has seen the highlights
+        // (_checkSeen), or at the sequence's limit.
+        if (!this.endSequence) this._matchEndAt = now;
+        else if (this._seqLimitAt < 0) this._seqLimitAt = now + (HL.WINNER_S + HL.EXTRA_S) * 1000;
+        else if (now >= this._seqLimitAt) this._matchEndAt = now;
+      } else if (now - this._matchEndAt >= this.lobbyAfterMs) this.toLobby();
     }
   }
 
@@ -1086,6 +1136,9 @@ export class HostSession extends Emitter {
     this._ckAt = -1e12;
     this._sendSnaps();
     this.emit('skip', { q: sk.q, on: false, k: this.state.tick, j });
+    // Nothing from the skipped part can be a highlight (0.1.00); the round ended in it.
+    collectorSkipped(this.hl, sk.from, this.state.tick);
+    if (this.state.phase === 'roundEnd' || this.state.phase === 'matchEnd') this._roundEnded();
     this._flushDeferred();
   }
 
@@ -1130,10 +1183,79 @@ export class HostSession extends Emitter {
     if (events.length) {
       const msg = evMsg(this.state.tick, events);
       for (const p of this.peers.values()) if (p.helloed) p.conn.send(msg);
+      this._highlights(events);
       if (events.some((e) => e.type === 'phase' && e.phase === 'countdown')) this._seatWaiting();
       this.emit('events', events);
     }
     if (this.state.tick % SNAP_EVERY === 0) this._sendSnaps();
+  }
+
+  // ---- The end of a round as a sequence (0.1.00; see the top of this file) ---------------------------
+
+  /** One step's events for the highlights: marks for the moments worth one; the round's end; a new round. */
+  _highlights(events) {
+    const marks = collect(this.hl, events, this.state);
+    for (const c of marks) {
+      const msg = markMsg(c);
+      for (const p of this.peers.values()) if (p.helloed) p.conn.send(msg);
+    }
+    for (const e of events) {
+      if (e.type !== 'phase') continue;
+      if (e.phase === 'roundEnd' || e.phase === 'matchEnd') this._roundEnded();
+      else if (e.phase === 'countdown') { collectorNewRound(this.hl, this.state); this._rend = null; this._allDoneAt = -1; }
+    }
+  }
+
+  /**
+   * A round (or a match) is over: the reel is chosen and sent with this round's hits and the reel's
+   * length; with the sequence, the pause is held until its limit (the winner, the reel and HL.EXTRA_S).
+   */
+  _roundEnded() {
+    const st = this.state;
+    const reel = chooseReel(this.hl);
+    const ms = reelPlayMs(reel);
+    this._rend = rendMsg(st.round, this.matchNo || 0, reel, roundHits(this.hl, st), ms);
+    for (const p of this.peers.values()) { p.seenRound = 0; p.go = false; if (p.helloed) p.conn.send(this._rend); }
+    this._allDoneAt = -1;
+    const limitS = HL.WINNER_S + ms / 1000 + HL.EXTRA_S;
+    if (this.endSequence) {
+      if (st.phase === 'roundEnd') setRoundEndTick(st, st.tick + ticksFor(limitS));
+      else this._seqLimitAt = this.clock() + limitS * 1000;
+    }
+    this.emit('rend', this._rend);
+  }
+
+  /** A person says he has seen round r's highlights (it counts only for him). */
+  _seenBy(peer, m) {
+    if (!this.started || !this._rend || m.r !== this._rend.r) return;
+    peer.seenRound = m.r;
+    peer.go = !!m.go;
+    this._checkSeen();
+  }
+
+  /**
+   * Has every connected person seen the highlights? Then the standings stay up HL.STANDINGS_MIN_S more
+   * and the next round starts (never later than the limit already set); one person alone who asks to
+   * go on goes on at once. After the last round, the lobby's wait starts.
+   */
+  _checkSeen() {
+    if (!this.endSequence || !this.started || !this._rend || !this.state) return;
+    const st = this.state;
+    if (st.phase !== 'roundEnd' && st.phase !== 'matchEnd') return;
+    let n = 0, done = 0, go = false;
+    for (const p of this.peers.values()) {
+      if (!p.helloed) continue;
+      n++;
+      if (p.seenRound === this._rend.r) { done++; go = p.go; }
+    }
+    if (!n || done < n) return;
+    const now = this.clock();
+    if (this._allDoneAt < 0) this._allDoneAt = now;
+    const goNow = n === 1 && go;
+    if (st.phase === 'roundEnd') {
+      const want = goNow ? st.tick + 1 : st.tick + ticksFor(HL.STANDINGS_MIN_S);
+      if (want < st.phaseEndTick) setRoundEndTick(st, want);
+    } else if (this._matchEndAt < 0) this._matchEndAt = now;
   }
 
   /** At a round's countdown, players who joined mid-match take over computer players' seats. */

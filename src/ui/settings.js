@@ -2,7 +2,7 @@
 // playing a short sample when let go, and the mute), the controls (a joystick or a tap on the
 // planet to walk, and the joystick's side), feedback (0.0.09: vibration where the browser can,
 // the camera's shake when you are hit, and bringing back the first-game coach), graphics (the render
-// scale; 0.0.11: the names over other players), the screen kept awake during a match, and the game's version with a link to the project page. Opened from the
+// scale; 0.0.11: the names over other players; 0.1.00: the highlights at a round's end), the screen kept awake during a match, and the game's version with a link to the project page. Opened from the
 // gear on the menu, in the lobby and in the game menu; closed by its own button, Escape, or a tap
 // outside it. Every change takes effect at once and is kept in this browser (src/audio/groups.js,
 // src/ui/prefs.js).
@@ -107,6 +107,10 @@ export function createSettings(root, { sound, prefs, wakeAvailable, coachAgain =
   const names = seg('PLAYER NAMES', [true, false], { true: 'ON', false: 'OFF' }, (v) => prefs.set('names', v),
     { true: 'A name over each other player you can see', false: 'No names over players' });
   sync.push(() => names.show(prefs.get('names')));
+  // The highlights at the end of a round (0.1.00): off goes from the winner straight to the standings.
+  const highlights = seg('HIGHLIGHTS', [true, false], { true: 'ON', false: 'OFF' }, (v) => prefs.set('highlights', v),
+    { true: 'The best moments of the round, replayed at its end', false: 'From the winner straight to the standings' });
+  sync.push(() => highlights.show(prefs.get('highlights')));
   const shake = seg('SCREEN SHAKE', ['on', 'off'], { on: 'ON', off: 'OFF' }, (v) => prefs.set('shake', v), { on: 'The view jolts when you are hit', off: 'The view stays still' });
   sync.push(() => shake.show(shakeOn(prefs.get('shake'), reducedMotion()) ? 'on' : 'off'));
   let coachNote = null;
@@ -125,7 +129,7 @@ export function createSettings(root, { sound, prefs, wakeAvailable, coachAgain =
       soundBox,
       h('div', { class: 'set-group', id: 'set-controls' }, h('small', null, 'CONTROLS'), controls.row, side.row),
       h('div', { class: 'set-group', id: 'set-feel' }, h('small', null, 'FEEDBACK'), vib ? vib.row : null, shake.row, coachRow),
-      h('div', { class: 'set-group', id: 'set-graphics' }, h('small', null, 'GRAPHICS'), scale.row, names.row),
+      h('div', { class: 'set-group', id: 'set-graphics' }, h('small', null, 'GRAPHICS'), scale.row, names.row, highlights.row),
       h('div', { class: 'set-group', id: 'set-screen' }, h('small', null, 'SCREEN'), wake.row, wakeNote)),
     h('footer', { class: 'set-foot' }, h('span', { class: 'set-version' }, `v${versionText()}`), link));
   const el = h('div', { class: 'settings-shade hidden', id: 'settings' }, card);

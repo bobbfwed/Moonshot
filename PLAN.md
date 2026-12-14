@@ -233,6 +233,28 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
   one lost; a lost life blinks white first). Respawn keeps the whole ring.
 - Frame cost with 8 players on the giant world: 0.46 to 0.50 ms, of which the names 0.02 ms.
 
+### The end of a round (0.1.00), decided while building it
+- The wait between rounds is set by the host: the winner (2.5 s) plus the highlights' length
+  plus 6 s at most; cut to 5 s of standings once every connected person has seen or skipped
+  the highlights. A player alone goes on as soon as he skips.
+- The 15 seconds count the slow half second before each moment at its played length, so about
+  three full clips fit, or up to five short ones. Two clips that overlap and share a player
+  become one; another overlapping clip is trimmed or left out.
+- Close calls come from thrown rocks only (not meteors or splitter parts). Lava is not a
+  moment; a meteor's hit is. Moments scoring under 5 are not kept.
+- The replay camera follows the clip's main player; for a throw from far round the world it
+  follows the player hit, or the hit itself would be out of view.
+- Each page keeps the last 12 s of pictures and those of the 8 best moments: at most about
+  6.6 MB with 8 players on the giant world. A page that lacks a clip's pictures leaves that
+  clip out. After a change of host the 8 best moments known 2 s before survive.
+- Standings order: round wins, then hits in the match, then lives kept this round. In teams
+  the team's row carries the pips. "R2" and the pips sit inside the clock's chip, because one
+  more chip made the top bar three rows deep on the smallest phones.
+- On a big screen the standings panel is drawn 1.4 times larger (it looked lost in the middle
+  of a desktop screen).
+- The changelog took the form of Factory Spaghetti's from this release; the README was
+  rewritten with ten screenshots in `docs/screens/` and no status.
+
 ## 3. Design of what is still to be built
 
 These are the maintainer's working designs for the owner's choices. Numbers are starting points
@@ -387,7 +409,7 @@ One release per push. Every commit message ends with the release it belongs to.
 | 8 | Feel and feedback (section 3.8; maintainer's additions under the owner's "add what makes it more fun") | 0.0.09 | done, pushed |
 | 9 | Polish from a test of the published 0.0.09 in a real browser: Rejoin still offered after pressing Leave, end panel names beside their colour marks, the menu's gear and the settings panel on a phone held sideways | 0.0.10 | done, pushed |
 | 10 | The owner's changes after playing, part 1: skip when only computer players are left, view keys and key labels, names over visible players, lives on the player (section 3.9) | 0.0.11 | done, pushed |
-| 11 | The owner's changes, part 2: the end of a round as winner, highlights, standings (section 3.9); README with screenshots; changelog in its lasting form | 0.1.00 | in progress |
+| 11 | The owner's changes, part 2: the end of a round as winner, highlights, standings (section 3.9); README with screenshots; changelog in its lasting form | 0.1.00 | done, pushed |
 
 Everything the owner listed is now built. (owner, 2026-12-13) The owner has played it and decided: the release that
 completes steps 10 and 11 is version 0.1.00.

@@ -189,6 +189,11 @@ export const SOUNDS = {
     tone('triangle', 311, 311, 0.24, 0.13, { delay: 0.52 }),
     tone('triangle', 262, 240, 0.7, 0.13, { delay: 0.78 }),
   ] },
+  // The standings (0.1.00): the round's win going in, a short rising glide with a small bright tick on top.
+  pipRise: { group: 'game', gap: 300, layers: [
+    tone('sine', 520, 1180, 0.2, 0.13, { at: 0.01 }),
+    tone('triangle', 1760, 1760, 0.07, 0.05, { delay: 0.16 }),
+  ] },
 
   // ---- the interface -------------------------------------------------------------------------
   click: { group: 'interface', gap: 40, layers: [tone('triangle', 1100, 900, 0.03, 0.16)] },

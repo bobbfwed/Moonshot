@@ -63,12 +63,19 @@
 // view.skippedAt is the local time (ms) the last skip ended (for the "skipped" mark); view.jumps counts
 // skips (the renderer drops its rock trails when it changes). client.skipRound() asks for one (the
 // owner only); client.on('skip', fn) hears { q, on, k, j }.
+// The end of a round (0.1.00): every snapshot accepted also goes into the replay store (src/net/replay.js:
+// the last 12 s, and the clips the host marks, pinned); `mark` messages pin a clip; the round's end
+// ('rend') is kept as client.rend { r, n, c (the reel's clips), rh (this round's hits per seat), ms, at
+// (local ms it came) } and heard as client.on('rend', fn). client.seen(r, go) tells the host this page has
+// seen round r's highlights. The store is passed in (o.replay) so a page keeps its pictures across a new
+// client session (a hand-over); without one the session makes its own.
 import {
   C, createView, applySnapshot, advanceRock, advanceRocks, walkToward, tangentInto, P_FIELDS, PF, SEQ_MOD, S_FIELDS,
   PHASE_CODES, makeRules, worldOfRules, handRadius, makeWalker, walkerFrom, walkStep, setWalkTarget, stopWalk, modeOf,
   startJump, canJumpAt, height, AIR, KIND, throwSpeed as throwSpeedOf,
 } from '../sim/index.js';
-import { checkFromHost, hello, cmdMsg, ping, bye, knockMsg } from './protocol.js';
+import { checkFromHost, hello, cmdMsg, ping, bye, knockMsg, seenMsg } from './protocol.js';
+import { createReplayStore, storeAdd, storeMark } from './replay.js';
 import { randomHex, proofIsRight, GID_RE, KEY_RE } from './knock.js';
 import { cleanChatText, CHAT_KEEP } from './chat.js';
 import { Emitter } from './emitter.js';
@@ -115,11 +122,15 @@ export class ClientSession extends Emitter {
    * @param {boolean} [o.spectate]  only watch, never take a seat
    * @param {string} [o.token]      this browser's identity: coming back with it gets your seat back
    * @param {Object} [o.knock]      { gid, key, addr }: knock first, hello only after a right proof
+   * @param {Object} [o.replay]     the page's replay store (src/net/replay.js), kept across sessions
    */
-  constructor(conn, { clock, name = '', spectate = false, token = '', knock = null } = {}) {
+  constructor(conn, { clock, name = '', spectate = false, token = '', knock = null, replay = null } = {}) {
     super();
     this.conn = conn;
     this.clock = clock;
+    this.replay = replay || createReplayStore();
+    /** The last round's end (0.1.00): { r, n, c, rh, ms, at }, or null. */
+    this.rend = null;
     this.status = 'joining';
     this.why = '';
     this.seat = -1;
@@ -217,6 +228,7 @@ export class ClientSession extends Emitter {
     this._skipNo = -1;
     this._skipOn = 0;
     this._skipAt = -Infinity;
+    this.rend = null;
     this.view.ready = false;
     this.view.hold = 0;
     this.view.resumeT = -1;
@@ -316,6 +328,15 @@ export class ClientSession extends Emitter {
         break;
       case 'snap': this._snap(m); break;
       case 'skip': this._skipMsg(m); break;
+      case 'mark':
+        // (0.1.00) A moment worth a highlight: its snapshots are kept (src/net/replay.js).
+        if (this.status === 'playing') storeMark(this.replay, m.c, this._have ? this._base.round : 0);
+        break;
+      case 'rend':
+        if (this.status !== 'playing' || (this._matchNo >= 0 && m.n !== this._matchNo)) break;
+        this.rend = { r: m.r, n: m.n, c: m.c, rh: m.rh, ms: m.ms, at: this.clock() };
+        this.emit('rend', this.rend);
+        break;
       case 'ev':
         for (const e of m.e) { this.fx.push(e); if (e.seat === this.seat && this.seat >= 0) this._ownEvent(e); }
         if (m.e.length) this.emit('fx', m.e);
@@ -388,6 +409,12 @@ export class ClientSession extends Emitter {
 
   /** The owner only (0.0.11): Last One Standing with only computer players still in the round: skip to its end. */
   skipRound() { return this._req({ t: 'skip' }); }
+
+  /** (0.1.00) This page has seen (or skipped) round r's highlights; go: and would go on now. */
+  seen(r, go = false) { return this._req(seenMsg(r, go)); }
+
+  /** The match this session's view belongs to (its number; -1 before the first snapshot). */
+  get matchNo() { return this._matchNo; }
 
   /** The checkpoint to take over from: only the heir's, and only of this generation; else null. */
   takeoverCheckpoint() {
@@ -672,6 +699,8 @@ export class ClientSession extends Emitter {
     list.splice(i, 0, { tick: m.k, t, s: m.s });
     if (list.length > NET.SNAP_KEEP) list.shift();
     this._fresh = true; // the interpolation buffer changed
+    // Kept for the highlights (0.1.00): the same array, not a copy.
+    storeAdd(this.replay, this._matchNo, m.k, m.s);
     if (this._have && m.k <= this._base.tick) return;
     this._z = Math.max(this._z, m.z);
     applySnapshot(this._base, m.s);

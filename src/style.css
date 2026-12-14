@@ -1378,3 +1378,193 @@ body.kbd .kc.kc-swap { right: -7px; bottom: auto; top: -2px; }
 }
 /* The view-turn icons' planet has a faint line across it (its horizon). */
 .ico .thin { stroke-width: 1.1; opacity: 0.6; }
+
+/* ======================================================================================
+   0.1.00: the end of a round as a sequence (src/ui/endshow.js): the winner, the highlights'
+   frame, the standings that become the final table; the round and its pips in the top bar.
+   ====================================================================================== */
+/* The round and what wins the match: "R2" and one pip per round win needed (the leader's filled), over
+   the round's clock in its chip. */
+.tm-col { display: inline-flex; flex-direction: column; align-items: flex-end; justify-content: center; line-height: 1; gap: 2px; }
+.rd-row { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; letter-spacing: 0.04em; }
+.rd-n { font-weight: 700; color: var(--text); }
+.rd-pips { display: inline-flex; gap: 2px; align-items: center; }
+.rd-pips b { width: 6px; height: 6px; border-radius: 50%; border: 1.25px solid var(--muted); }
+.rd-pips b.on { background: var(--amber); border-color: var(--amber); }
+.rd-row.point .rd-pips b.on:last-of-type { box-shadow: 0 0 5px rgba(255, 191, 60, 0.75); }
+#timer.with-round #timer-n { font-size: 12px; }
+@media (max-height: 500px), (max-width: 900px) {
+  .rd-row { font-size: 9px; gap: 3px; }
+  .rd-pips b { width: 5px; height: 5px; border-width: 1px; }
+  #timer.with-round #timer-n { font-size: 11px; }
+}
+
+/* While the sequence plays, the controls and the match's instruments step aside. */
+#hud.seq-winner #pad, #hud.seq-winner #stick, #hud.seq-winner #gauge, #hud.seq-winner #turn, #hud.seq-winner #feed,
+#hud.seq-winner #status-row, #hud.seq-winner #board, #hud.seq-winner #count, #hud.seq-winner #hitmark,
+#hud.seq-standings #pad, #hud.seq-standings #stick, #hud.seq-standings #gauge, #hud.seq-standings #turn, #hud.seq-standings #feed,
+#hud.seq-standings #status-row, #hud.seq-standings #board, #hud.seq-standings #hitmark, #hud.seq-standings #radar-wrap,
+#hud.seq-reel #players, #hud.seq-reel .chip.title, #hud.seq-reel #flying, #hud.seq-reel #timer, #hud.seq-reel #rtt,
+#hud.seq-reel #board, #hud.seq-reel #feed, #hud.seq-reel #radar-wrap, #hud.seq-reel #gauge, #hud.seq-reel #stick, #hud.seq-reel #pad,
+#hud.seq-reel #turn, #hud.seq-reel #status-row, #hud.seq-reel #count, #hud.seq-reel #hitmark, #hud.seq-reel #names, #hud.seq-reel #coach,
+#hud.seq-reel #edge { display: none !important; }
+
+/* The winner: his name large in his colour under a crown, the round small. */
+#winner {
+  position: absolute; left: 50%; top: calc(var(--top-h, 46px) + 18px); transform: translateX(-50%);
+  display: flex; flex-direction: column; align-items: center; gap: 2px; pointer-events: none; text-align: center;
+  max-width: calc(100vw - 2 * var(--pad)); animation: wnin 0.45s ease-out;
+}
+.wn-crown .ico.crown { width: 34px; height: 34px; stroke: var(--c); stroke-width: 1.4; filter: drop-shadow(0 0 8px rgba(11, 16, 32, 0.9)); }
+.ico .fill-soft { fill: var(--c); fill-opacity: 0.22; }
+#winner.draw .wn-crown { display: none; }
+.wn-line { display: flex; align-items: center; gap: 10px; }
+.wn-mark .tm { width: 16px; height: 16px; border-width: 2.5px; border-color: var(--c); }
+.wn-mark .tm.b { width: 13px; height: 13px; }
+.wn-name {
+  font-size: 40px; font-weight: 700; letter-spacing: 0.12em; color: var(--c); line-height: 1.1; white-space: nowrap;
+  text-shadow: 0 2px 16px rgba(11, 16, 32, 0.95), 0 0 2px rgba(11, 16, 32, 0.9);
+}
+.wn-mates { color: var(--c); font-size: 11px; letter-spacing: 0.12em; opacity: 0.85; text-shadow: 0 1px 8px rgba(11, 16, 32, 0.95); white-space: nowrap; }
+.wn-sub { color: var(--muted); font-size: 11px; letter-spacing: 0.24em; text-shadow: 0 1px 8px rgba(11, 16, 32, 0.95); }
+@keyframes wnin { 0% { opacity: 0; transform: translate(-50%, -8px); } 100% { opacity: 1; transform: translate(-50%, 0); } }
+/* A short screen: at the bottom (the controls step aside meanwhile), the crown beside the name, so the
+   winner's name stays clear of the winner himself, who stands mid-screen. */
+@media (max-height: 500px) {
+  #winner { top: auto; bottom: calc(var(--pad) + 4px); animation: none; display: grid; grid-template-columns: auto auto; column-gap: 8px; align-items: center; justify-items: start; text-align: left; }
+  #winner .wn-line, #winner .wn-mates, #winner .wn-sub { grid-column: 2; }
+  #winner .wn-crown { grid-row: 1 / span 3; }
+  .wn-crown .ico.crown { width: 28px; height: 28px; }
+  .wn-name { font-size: 26px; }
+  .wn-mates { font-size: 10px; }
+  .wn-sub { font-size: 9.5px; letter-spacing: 0.2em; }
+}
+
+/* The highlights' frame: thin bars top and bottom, a caption, a thin progress line, the skip. */
+#replay { position: absolute; inset: 0; pointer-events: none; }
+.rp-bar { position: absolute; left: 0; right: 0; height: 26px; background: rgba(5, 8, 16, 0.86); }
+.rp-bar.top { top: 0; }
+.rp-bar.bottom { bottom: 0; }
+.rp-progress { position: absolute; left: 0; right: 0; top: 0; height: 2px; background: rgba(255, 255, 255, 0.1); }
+.rp-progress i { display: block; height: 100%; background: var(--amber); transform-origin: 0 50%; transform: scaleX(0); }
+.rp-cap {
+  position: absolute; left: 50%; bottom: 34px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 7px; height: 32px; padding: 0 12px; border-radius: 10px;
+  background: rgba(19, 26, 43, 0.86); border: 1px solid var(--border); white-space: nowrap; font-size: 12px;
+}
+.rp-cap.rp-ring { border-color: rgba(255, 210, 122, 0.65); }
+.rp-cap .fm i { width: 13px; height: 13px; }
+.rp-cap .fm .tm { width: 10px; height: 10px; }
+.rp-cap .fm .tm.b { width: 8px; height: 8px; }
+.rp-name { color: var(--text); letter-spacing: 0.06em; }
+.rp-how { display: inline-flex; gap: 3px; padding: 0 3px; }
+.rp-how .fico { width: 22px; height: 22px; }
+.rp-cap.self .fm + .rp-name + .rp-how + .fm { display: none; }
+.rp-count { color: var(--muted); font-size: 10.5px; margin-left: 4px; letter-spacing: 0.06em; }
+.fico .i-dash { fill: none; stroke: var(--text); stroke-width: 1.4; stroke-linecap: round; stroke-dasharray: 2 2; }
+#hud #btn-seq-skip {
+  position: absolute; right: var(--pad); bottom: 34px; width: auto; height: 38px; padding: 0 12px; gap: 6px;
+  border-color: var(--amber); background: rgba(255, 191, 60, 0.16); letter-spacing: 0.14em; font-size: 12px; font-weight: 700;
+}
+#btn-seq-skip .ico { width: 18px; height: 18px; stroke: var(--amber); }
+#btn-seq-skip .ico .fill { fill: var(--amber); }
+body.kbd #btn-seq-skip .kc { position: static; margin-left: 2px; }
+#hud.seq-standings #btn-seq-skip, #hud.seq-winner #btn-seq-skip { bottom: var(--pad); }
+/* The top bar's buttons stay on the right while the chips step aside. */
+#hud.seq-reel .right-group { margin-left: auto; }
+@media (max-height: 500px) {
+  .rp-bar { height: 18px; }
+  .rp-cap { bottom: 24px; height: 28px; padding: 0 9px; gap: 5px; font-size: 11px; }
+  .rp-how .fico { width: 18px; height: 18px; }
+  #hud #btn-seq-skip { bottom: 24px; height: 34px; padding: 0 10px; font-size: 11px; }
+}
+
+/* The standings: rows placed by transform (they slide to their new order), built up in front of you. */
+/* Centred in the room under the top bar (its menu stays in reach). */
+#standings { text-align: center; min-width: 280px; max-width: calc(100vw - 2 * var(--pad)); top: calc((100% + var(--top-h, 46px)) / 2); max-height: calc(100% - var(--top-h, 46px) - 2 * var(--pad)); }
+#standings .end-sub { margin: 2px 0 10px; font-size: 11px; letter-spacing: 0.18em; }
+.st-list { --row-h: 26px; --col-w: 290px; position: relative; margin: 0 auto 2px; }
+#standings.final .st-list { margin-bottom: 12px; }
+.st-row {
+  position: absolute; left: 0; top: 0; width: var(--col-w); height: calc(var(--row-h) - 3px);
+  display: flex; align-items: center; gap: 7px; padding: 0 8px; border-radius: 7px;
+  color: var(--muted); font-size: 13px; text-align: left; background: rgba(11, 16, 32, 0.35);
+  border: 1px solid transparent; transition: transform 0.6s cubic-bezier(0.3, 0.9, 0.3, 1), background 0.3s, border-color 0.3s;
+  animation: strow 0.35s ease-out both;
+}
+.st-list.instant .st-row { transition: none; animation: none; }
+@keyframes strow { 0% { opacity: 0; } 100% { opacity: 1; } }
+.st-row.me { color: var(--text); font-weight: 700; }
+.st-row.lit { background: rgba(255, 191, 60, 0.13); border-color: rgba(255, 191, 60, 0.45); color: var(--text); }
+.st-row.st-team { color: var(--text); letter-spacing: 0.1em; font-size: 12px; }
+.st-place { width: 1.6ch; text-align: right; font-size: 11px; color: var(--muted); flex: none; }
+.st-row .swatch { width: 10px; height: 10px; border-radius: 2px; background: var(--c); flex: none; }
+.st-row .tm { border-color: var(--text); }
+.st-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-pips { display: inline-flex; gap: 4px; align-items: center; flex: none; }
+.st-pips b { width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid rgba(255, 255, 255, 0.28); }
+.st-pips b.on { background: var(--amber); border-color: var(--amber); }
+.st-pips b.pop { animation: pippop 0.55s cubic-bezier(0.3, 1.6, 0.5, 1); }
+.st-pips b.point { animation: pippoint 1.1s ease-in-out infinite; }
+@keyframes pippop { 0% { transform: scale(0.2); box-shadow: 0 0 0 0 rgba(255, 191, 60, 0.9); } 60% { transform: scale(1.5); box-shadow: 0 0 0 6px rgba(255, 191, 60, 0); } 100% { transform: scale(1); } }
+@keyframes pippoint { 0%, 100% { border-color: rgba(255, 191, 60, 0.4); box-shadow: none; } 50% { border-color: var(--amber); box-shadow: 0 0 7px rgba(255, 191, 60, 0.75); } }
+.st-plus { min-width: 2.4ch; text-align: right; color: var(--green); font-size: 11.5px; font-weight: 700; flex: none; }
+.st-pts { min-width: 3ch; text-align: right; color: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; flex: none; }
+.st-move { width: 9px; flex: none; display: inline-flex; }
+.st-move .mv-ico { width: 9px; height: 9px; }
+.st-move.up .mv-ico { fill: var(--green); }
+.st-move.down .mv-ico { fill: var(--coral); }
+.st-crown { width: 16px; flex: none; display: inline-flex; opacity: 0; transform: scale(0.5); transition: opacity 0.3s, transform 0.35s cubic-bezier(0.3, 1.6, 0.5, 1); }
+.st-crown .ico.crown { width: 16px; height: 16px; stroke: #FFD27A; --c: #FFD27A; }
+.st-row.crowned .st-crown { opacity: 1; transform: scale(1); }
+.st-row.crowned { border-color: rgba(255, 210, 122, 0.6); }
+.st-list.instant .st-crown { transition: none; }
+#standings .awards { margin: -2px auto 10px; }
+#standings.final .end-buttons { margin-top: 2px; }
+@media (max-height: 500px) {
+  .st-list { --row-h: 22px; --col-w: 270px; }
+  #standings.final .st-list { margin-bottom: 8px; }
+  .st-row { font-size: 12px; gap: 6px; padding: 0 7px; }
+  .st-pips b { width: 8px; height: 8px; }
+  #standings .end-title { font-size: 22px; }
+  #standings .end-sub { margin-bottom: 6px; }
+  #standings.final .btn.wide { height: 38px; }
+}
+@media (max-height: 420px) {
+  .st-list { --row-h: 20px; --col-w: 250px; }
+  .st-row { font-size: 11.5px; }
+  #standings { padding: 9px 12px; }
+  #standings .end-title { font-size: 19px; }
+  #standings .end-sub { margin: 1px 0 5px; font-size: 10px; }
+  #standings .awards { margin: -2px auto 6px; }
+  #standings .aw { height: 22px; }
+  #standings.final .st-list { margin-bottom: 6px; }
+  #standings.final .btn.wide { height: 32px; }
+}
+/* A big screen: the whole standings panel 1.4 times larger (the script reads --row-h and --col-w, so the rows slide to the right places). */
+@media (min-width: 1000px) and (min-height: 600px) {
+  #standings { min-width: 392px; padding: 22px 25px; }
+  #standings .end-title { font-size: 42px; }
+  #standings .end-sub { margin: 3px 0 14px; font-size: 15px; }
+  .st-list { --row-h: 36px; --col-w: 406px; margin-bottom: 3px; }
+  #standings.final .st-list { margin-bottom: 17px; }
+  .st-row { font-size: 18px; gap: 10px; padding: 0 11px; border-radius: 10px; height: calc(var(--row-h) - 4px); }
+  .st-row.st-team { font-size: 17px; }
+  .st-place { font-size: 15px; }
+  .st-row .swatch { width: 14px; height: 14px; }
+  .st-pips { gap: 6px; }
+  .st-pips b { width: 14px; height: 14px; border-width: 2px; }
+  .st-plus { font-size: 16px; }
+  .st-move { width: 13px; }
+  .st-move .mv-ico { width: 13px; height: 13px; }
+  .st-crown { width: 22px; }
+  .st-crown .ico.crown { width: 22px; height: 22px; }
+  #standings .awards { margin: -3px auto 14px; gap: 11px; }
+  #standings .aw { height: 39px; padding: 0 13px; gap: 7px; font-size: 18px; }
+  #standings .aw .aw-pic .fico { width: 25px; height: 25px; }
+  #standings.final .end-buttons { margin-top: 3px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .st-row, .st-crown { transition: none; animation: none; }
+  .st-pips b.pop, .st-pips b.point, #winner { animation: none; }
+}

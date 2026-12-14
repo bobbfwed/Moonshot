@@ -30,6 +30,10 @@
 //                    toLobby {}                           ends the match: everyone back to the lobby
 //                    skip {}                              Last One Standing, only computer players still in
 //                                                         the round: work the rest of it out now (0.0.11)
+//                  anyone (0.1.00):
+//                    seen {r, go}                         I have finished (or skipped) the highlights of round r
+//                                                         and see the standings; go: and I would go on now. It
+//                                                         only ever counts for the sender (src/net/host.js)
 //   host -> client   proof {mac} / not-room {}            the answer to a knock (src/net/knock.js)
 //                    welcome {v, ok, you, lobby, rules, started, chat, away, owner, gid, key}   gid, key: your
 //                                                         link key in this room (keep it; knock with it)
@@ -64,6 +68,10 @@
 //                                                         taken only for the current generation + 1 and the
 //                                                         next address the host announced
 //                    ev {k, e}                            the events of step k (reliable)
+//                    mark {c}                             (0.1.00) a moment worth a highlight just happened: c is a
+//                                                         clip (src/net/highlights.js); keep the snapshots in it
+//                    rend {r, n, c, rh, ms}               (0.1.00) round r of match n is over: the reel to play (clips,
+//                                                         in order), this round's hits per seat, the reel's length (ms)
 //                    pong {c, h, z}                       answer to ping: your time c, host time h ms
 //                    chat {line}                          one chat line (a person's, or the room's own)
 //                    nope {why}                           your last request was refused
@@ -81,6 +89,7 @@ import {
 } from '../sim/index.js';
 import { CHAT_RAW_MAX } from './chat.js';
 import { GID_RE, KEY_RE, NONCE_RE, MAC_RE } from './knock.js';
+import { isClip, HL } from './highlights.js';
 
 /**
  * Bumped whenever a message changes shape; host and client must match. 2: lobby, chat, tokens.
@@ -91,8 +100,10 @@ import { GID_RE, KEY_RE, NONCE_RE, MAC_RE } from './knock.js';
  * its answers (proof, not-room). 5 and 6 were versions of 0.0.08 never published. 8 (0.0.09): ring
  * shots (ring: true on a hit event), snapshot version 4 (the awards' counters once a match has ended).
  * 9 (0.0.11): the skip to the end of a round (skip both ways, q on snap, nope 'skip').
+ * 10 (0.1.00): the end of a round as a sequence: close calls (the near event), jump shots (air on thrown,
+ * jump on hit), the marks of moments, the round's end with its reel (rend), seen from players.
  */
-export const PROTOCOL = 9;
+export const PROTOCOL = 10;
 /** The highest generation a message may carry (a counter, not a limit on hand-overs). */
 export const GEN_MAX = 1e6;
 /** Longest address (a PeerJS id or a channel name; see src/net/transports.js). */
@@ -137,7 +148,9 @@ const MAX_EVENTS = 256, MAX_ROCKS = C.MAX_SEATS * 12;
 /** Most splitter parts in a snapshot (three for every rock, far more than ever fly). */
 const MAX_FRAGS = MAX_ROCKS * 3;
 const EVENT_TYPES = ['thrown', 'landed', 'hit', 'pickup', 'eliminated', 'respawn', 'sudden', 'meteorWarn', 'meteorLand', 'phase',
-  'jump', 'jumpLand', 'catchOpen', 'caught', 'catchMiss', 'knock', 'split', 'mineArm', 'blast'];
+  'jump', 'jumpLand', 'catchOpen', 'caught', 'catchMiss', 'knock', 'split', 'mineArm', 'blast', 'near'];
+/** Most clips in a round's reel (the host sends at most HL.REEL_MAX). */
+const REEL_MAX = HL.REEL_MAX;
 /** What caused a hit that was not a rock in flight. */
 const HIT_CAUSES = ['lava', 'mine'];
 /** The highest rock kind id. */
@@ -168,6 +181,12 @@ export const snapMsg = (k, a, at, z, s, n = 0, w = 0, q = 0) => {
 /** The skip (0.0.11): begun (no `k`), or done at step k with the host's clock moved on by j ms. */
 export const skipMsg = (q, k = -1, j = 0) => (k < 0 ? { t: 'skip', q, on: true } : { t: 'skip', q, k, j });
 export const ckptMsg = (ck) => ({ t: 'ckpt', ck });
+/** A moment worth a highlight (0.1.00): c is a clip array (src/net/highlights.js). */
+export const markMsg = (c) => ({ t: 'mark', c });
+/** A round's end (0.1.00): round r of match n, the reel's clips, this round's hits per seat, the reel's length (ms). */
+export const rendMsg = (r, n, c, rh, ms) => ({ t: 'rend', r, n, c, rh, ms });
+/** I have seen round r's highlights (0.1.00); go: and would go on now. */
+export const seenMsg = (r, go = false) => ({ t: 'seen', r, go: !!go });
 export const handoverMsg = (gen, addr) => ({ t: 'handover', gen, addr });
 export const evMsg = (k, e) => ({ t: 'ev', k, e });
 export const ping = (c) => ({ t: 'ping', c });
@@ -252,6 +271,7 @@ function fromClient(m) {
     case 'start': return { t: 'start' };
     case 'toLobby': return { t: 'toLobby' };
     case 'skip': return { t: 'skip' };
+    case 'seen': return isInt(m.r, 1, 1e6) ? { t: 'seen', r: m.r, go: m.go === true } : null;
     default: return null;
   }
 }
@@ -352,6 +372,12 @@ function fromHost(m) {
     case 'ckpt': return isObj(m.ck) && isInt(m.ck.gen, 0, GEN_MAX - 1) ? { t: 'ckpt', ck: m.ck } : null;
     case 'proof': return typeof m.mac === 'string' && MAC_RE.test(m.mac) ? { t: 'proof', mac: m.mac } : null;
     case 'not-room': return { t: 'not-room' };
+    case 'mark': return isClip(m.c) ? { t: 'mark', c: m.c.slice() } : null;
+    case 'rend': {
+      if (!isInt(m.r, 1, 1e6) || !isInt(m.n, 0, MAX_SEQ) || !Array.isArray(m.c) || m.c.length > REEL_MAX || !m.c.every(isClip)) return null;
+      if (!Array.isArray(m.rh) || m.rh.length > C.MAX_SEATS || !m.rh.every((x) => isInt(x, 0, 1e6)) || !isNum(m.ms, 0, 120000)) return null;
+      return { t: 'rend', r: m.r, n: m.n, c: m.c.map((c) => c.slice()), rh: m.rh.slice(), ms: m.ms };
+    }
     case 'handover': return isInt(m.gen, 1, GEN_MAX) && typeof m.addr === 'string' && ADDR_RE.test(m.addr) ? { t: 'handover', gen: m.gen, addr: m.addr } : null;
     case 'ev': {
       if (!isInt(m.k, 0, 2 ** 40) || !Array.isArray(m.e) || m.e.length > MAX_EVENTS) return null;
@@ -432,7 +458,8 @@ function checkEvent(ev) {
   if (ev.kind !== undefined) { if (!isInt(ev.kind, 0, KIND_MAX)) return null; c.kind = ev.kind; }
   if (ev.cause !== undefined) { if (!HIT_CAUSES.includes(ev.cause)) return null; c.cause = ev.cause; }
   if (ev.charge !== undefined) { if (!isNum(ev.charge, 0, 1)) return null; c.charge = ev.charge; }
-  for (const k of ['drop', 'frag', 'ring']) if (ev[k] !== undefined) c[k] = ev[k] === true;
+  for (const k of ['drop', 'frag', 'ring', 'jump', 'air']) if (ev[k] !== undefined) c[k] = ev[k] === true;
+  if (ev.d !== undefined) { if (!isNum(ev.d, 0, 10)) return null; c.d = ev.d; }
   if (ev.score !== undefined) { if (!isInt(ev.score, -1e6, 1e6)) return null; c.score = ev.score; }
   for (const k of ['speed', 'delay', 'back']) if (ev[k] !== undefined) { if (!isNum(ev[k], 0, 1e3)) return null; c[k] = ev[k]; }
   if (ev.at !== undefined) { c.at = vec3(ev.at, -1e3, 1e3); if (!c.at) return null; }

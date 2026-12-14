@@ -50,6 +50,19 @@
 //   comes back as a meteor 5 s after the last), mine (arms where it lands; goes off near anyone).
 //   What each does is in KIND_RULES below.
 //
+// The highlights at a round's end (0.1.00) read the events; for them the simulation also says:
+//   - whether a rock was thrown in the air (a jump shot): rock.air (0/1), `air: true` on its `thrown`
+//     event and `jump: true` on a `hit` it makes (a splitter's parts carry their splitter's);
+//   - close calls: `near` {seat, by, rock, d, air?} when a thrown rock's closest pass to a player in play
+//     was within C.NEAR_MISS of his body centre without hitting him (or being caught by him). Each
+//     player follows one passing rock at a time (pl.nearRock, pl.nearD: the closest so far): it starts
+//     when a rock coming closer is within reach, and ends, with the event, when it goes away again or
+//     stops flying (landed beside him, lost, split). At most one event per rock and player per pass;
+//     nothing is made in the step for it. A rock that hits or is caught by him is no close call.
+//   - setRoundEndTick(state, tick): the host decides when the pause after a round ends (it stretches
+//     it for the highlights and the standings, and cuts it once everyone has seen them); without it the
+//     pause is rules.roundEndPause as before.
+//
 // Ring shots and the awards' counters (0.0.09):
 //   Every thrown rock in flight sums the angle it turns about the world's centre, step by step
 //   (rock.sweep; a splitter's parts carry on from their splitter's). A hit on an opponent by a rock
@@ -167,6 +180,9 @@ function newPlayer(seat, kind, team = TEAM_NONE, level = DEFAULT_LEVEL) {
     catches: 0,            // rocks caught
     flightBest: 0,         // the longest flight (steps) of a thrown rock that hit an opponent
     aliveTicks: 0,         // steps of play spent in play (not out, not waiting to come back)
+    // A close call being followed (0.1.00): the rock passing near (-1 none) and its closest distance so far.
+    nearRock: -1,
+    nearD: 0,
     outAt: -1,
     place: 0,
     wins: 0,               // rounds won
@@ -177,12 +193,12 @@ function newPlayer(seat, kind, team = TEAM_NONE, level = DEFAULT_LEVEL) {
 /** A rock record. Rocks are never made or destroyed during a match; index = id. */
 function newRock(id) {
   return { id, mode: 'ground', p: [0, 0, 0], v: [0, 0, 0], owner: -1, holder: -1, releaseT: 0,
-    timer: 0, mp: null, meteor: false, seq: 0, buried: false, kind: KIND.PLAIN, armed: false, frag0: -1, sweep: 0 };
+    timer: 0, mp: null, meteor: false, seq: 0, buried: false, kind: KIND.PLAIN, armed: false, frag0: -1, sweep: 0, air: 0 };
 }
 
 /** A splitter's part (a slot of state.frags, belonging to rock `parent`): flying, or 'none'. */
 function newFrag(id, parent) {
-  return { id, parent, mode: 'none', p: [0, 0, 0], v: [0, 0, 0], owner: -1, seq: 0, releaseT: 0, meteor: false, kind: KIND.SPLITTER, frag: true, sweep: 0 };
+  return { id, parent, mode: 'none', p: [0, 0, 0], v: [0, 0, 0], owner: -1, seq: 0, releaseT: 0, meteor: false, kind: KIND.SPLITTER, frag: true, sweep: 0, air: 0 };
 }
 
 /**
@@ -349,6 +365,7 @@ function setGroundRock(W, rock, u) {
   rock.seq = 0;
   rock.armed = false;
   rock.sweep = 0;
+  rock.air = 0;
   rock.buried = zoneAt(W, u) === ZONE.DUST;
 }
 
@@ -383,6 +400,7 @@ function startRound(state) {
     pl.moveDir = null; pl.aiming = false; pl.aimPower = 0;
     pl.lives = r.lives; pl.invuln = 0; pl.carried = 0; pl.hand.length = 0; pl.alive = true; pl.respawnT = 0;
     pl.lastThrowT = -99; pl.pendingThrow = null; pl.outAt = -1; pl.place = 0; pl.digRock = -1; pl.digT = 0;
+    pl.nearRock = -1; pl.nearD = 0;
     pl.bot = pl.kind === 'bot' ? createBot(pl.seat, (state.seed + state.round * 7919) >>> 0, state.t, { level: pl.level }) : null;
   }
   for (const f of state.frags) f.mode = 'none';
@@ -471,6 +489,7 @@ function loseRock(state, W, rock) {
   rock.buried = false;
   rock.armed = false;
   rock.sweep = 0;
+  rock.air = 0;
   emit(state, { type: 'meteorWarn', rock: rock.id, at: rock.mp.slice(), delay: C.METEOR_DELAY });
 }
 
@@ -487,6 +506,7 @@ function takeOut(state, W, pl) {
   pl.aiming = false; pl.moveDir = null; pl.pendingThrow = null; pl.aimPower = 0;
   pl.vel[0] = 0; pl.vel[1] = 0; pl.vel[2] = 0;
   pl.digRock = -1; pl.digT = 0;
+  pl.nearRock = -1; pl.nearD = 0;
   pl.outAt = state.t;
   if (pl.air) { pl.air = false; pl.gh = height(W, pl.u); }
   resetMoves(pl);
@@ -610,6 +630,8 @@ function tryThrow(state, W, pl, dir, power, seq) {
   rock.buried = false;
   rock.armed = false;
   rock.sweep = 0;
+  // Thrown in the air (a jump shot, for the highlights; 0.1.00).
+  rock.air = pl.air ? 1 : 0;
   rock.seq = seq;
   pl.carried--;
   pl.lastThrowT = state.t;
@@ -618,7 +640,9 @@ function tryThrow(state, W, pl, dir, power, seq) {
   pl.aiming = false;
   pl.aimPower = 0;
   if (!pl.air) stopWalk(pl);
-  emit(state, { type: 'thrown', seat: pl.seat, rock: rock.id, seq, speed });
+  const ev = { type: 'thrown', seat: pl.seat, rock: rock.id, seq, speed };
+  if (rock.air) ev.air = true;
+  emit(state, ev);
   return 'ok';
 }
 
@@ -756,6 +780,7 @@ function hitEvent(state, pl, src, more) {
   if (src.kind) ev.kind = src.kind;
   if (src.frag) ev.frag = true;
   if (src.ring) ev.ring = true;
+  if (src.jump) ev.jump = true;
   emit(state, ev);
 }
 
@@ -807,22 +832,25 @@ const modeRules = (state) => MODE_RULES[modeOf(state.rules).id];
 /** A hit: the mode decides what it costs; a computer player remembers who threw it. */
 function hitPlayer(state, W, pl, src) {
   if (pl.bot && src.owner >= 0 && src.owner !== pl.seat) botWasHit(pl.bot, src.owner, state.t);
+  // A hit is no close call (0.1.00): a pass being followed ends without one.
+  pl.nearRock = -1; pl.nearD = 0;
   countHit(state, pl, src);
   modeRules(state).hit(state, W, pl, src);
 }
 
 /** A hit's description, made for each hit (they are rare). */
-const hitSrc = (owner, meteor, rock, at, cause = '', kind = 0, frag = false, ring = false, flight = -1) => ({ owner, meteor, rock, at, cause, kind, frag, ring, flight });
+const hitSrc = (owner, meteor, rock, at, cause = '', kind = 0, frag = false, ring = false, flight = -1, jump = false) => ({ owner, meteor, rock, at, cause, kind, frag, ring, flight, jump });
 
 /**
  * A thrown rock (or part) hitting `pl`: was it a ring shot (its sweep since the throw is from
- * C.RING_SHOT_MIN to C.RING_SHOT_MAX, and he is an opponent of its thrower), and how long it flew (steps; -1 for a meteor).
+ * C.RING_SHOT_MIN to C.RING_SHOT_MAX, and he is an opponent of its thrower), how long it flew (steps;
+ * -1 for a meteor), and was it thrown in the air (a jump shot, 0.1.00).
  */
 function rockHitSrc(state, pl, rock, isFrag) {
   const thrown = rock.owner >= 0 && !rock.meteor;
   const ring = thrown && isRingSweep(rock.sweep) && onOpponent(rock.owner, pl.seat, teamOfSeat(state));
   const flight = thrown ? Math.max(0, Math.round((state.t - rock.releaseT) / C.DT)) : -1;
-  return hitSrc(rock.owner, rock.meteor, isFrag ? rock.parent : rock.id, rock.p.slice(), '', rock.kind, isFrag, ring, flight);
+  return hitSrc(rock.owner, rock.meteor, isFrag ? rock.parent : rock.id, rock.p.slice(), '', rock.kind, isFrag, ring, flight, thrown && rock.air === 1);
 }
 
 /**
@@ -851,6 +879,7 @@ function knockBack(state, W, pl, vel) {
  */
 function catchRock(state, W, pl, rock, isFrag) {
   pl.catchGot = true;
+  pl.nearRock = -1; pl.nearD = 0; // a catch is no close call (0.1.00)
   pl.catchReady = Math.min(pl.catchReady, pl.catchFrom + C.CATCH_AGAIN);
   pl.catches++;
   const at = rock.p.slice();
@@ -859,7 +888,7 @@ function catchRock(state, W, pl, rock, isFrag) {
   let drop = false;
   if (isFrag) fragGone(state, W, rock);
   else if (pl.carried < C.MAX_CARRY) {
-    rock.mode = 'held'; rock.holder = pl.seat; rock.meteor = false; rock.buried = false; rock.mp = null; rock.armed = false; rock.sweep = 0;
+    rock.mode = 'held'; rock.holder = pl.seat; rock.meteor = false; rock.buried = false; rock.mp = null; rock.armed = false; rock.sweep = 0; rock.air = 0;
     pl.carried++;
     pl.hand.push(rock.id);
   } else {
@@ -921,7 +950,7 @@ function splitRock(state, W, rock, sp) {
     f.v[0] = v[0] * c + cx * s + ux * d * (1 - c);
     f.v[1] = v[1] * c + cy * s + uy * d * (1 - c);
     f.v[2] = v[2] * c + cz * s + uz * d * (1 - c);
-    f.owner = rock.owner; f.seq = rock.seq; f.releaseT = rock.releaseT; f.sweep = rock.sweep;
+    f.owner = rock.owner; f.seq = rock.seq; f.releaseT = rock.releaseT; f.sweep = rock.sweep; f.air = rock.air;
   }
   rock.mode = 'split';
   rock.sweep = 0;
@@ -932,6 +961,7 @@ function splitRock(state, W, rock, sp) {
 function fragGone(state, W, f) {
   f.mode = 'none';
   f.sweep = 0;
+  f.air = 0;
   const rock = state.rocks[f.parent];
   if (!rock || rock.mode !== 'split') return;
   const n = kindOf(rock.kind).split.parts;
@@ -1009,6 +1039,67 @@ function landedPlayer(state, W, pl, code) {
     const r = W.radius + pl.gh;
     hitPlayer(state, W, pl, hitSrc(pl.seat, false, -1, [pl.u[0] * r, pl.u[1] * r, pl.u[2] * r], 'lava'));
   }
+}
+
+// ---- Close calls (0.1.00) -------------------------------------------------------------------------
+
+/** C.NEAR_MISS squared. */
+const NEAR2 = C.NEAR_MISS * C.NEAR_MISS;
+
+/**
+ * A thrown rock in flight at p, checked against every player in play for a close call (see the top of
+ * this file): a pass starts when the rock, coming closer, is within C.NEAR_MISS of his body centre (not
+ * his own rock just thrown, not while he cannot be hurt), and ends, with a `near` event, at its closest.
+ * Makes no objects.
+ */
+function nearPass(state, W, rock) {
+  const players = state.players, p = rock.p, v = rock.v, R = W.radius;
+  for (let i = 0; i < players.length; i++) {
+    const pl = players[i];
+    if (!pl.alive) continue;
+    const following = pl.nearRock === rock.id;
+    if (!following && pl.nearRock >= 0) continue; // one pass at a time per player
+    const br = R + pl.gh + C.BODY_CENTRE_HEIGHT;
+    const dx = p[0] - pl.u[0] * br, dy = p[1] - pl.u[1] * br, dz = p[2] - pl.u[2] * br;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (!following) {
+      if (d2 >= NEAR2 || pl.invuln > 0) continue;
+      if (rock.owner === i && state.t - rock.releaseT < C.SELF_IMMUNE_TIME) continue;
+      // Only a rock still coming closer (not one moving away from him, as his own just thrown).
+      if (dx * v[0] + dy * v[1] + dz * v[2] >= 0) continue;
+      pl.nearRock = rock.id;
+      pl.nearD = Math.sqrt(d2);
+      continue;
+    }
+    const d = Math.sqrt(d2);
+    if (d < pl.nearD) { pl.nearD = d; continue; }
+    nearDone(state, pl);
+  }
+}
+
+/** A close call's pass is over: the event (its closest distance, whether he was in the air), and nothing followed. */
+function nearDone(state, pl) {
+  const rock = state.rocks[pl.nearRock];
+  if (rock && rock.owner >= 0) {
+    const ev = { type: 'near', seat: pl.seat, by: rock.owner, rock: rock.id, d: Math.round(pl.nearD * 100) / 100 };
+    if (rock.kind) ev.kind = rock.kind;
+    if (pl.air) ev.air = true;
+    emit(state, ev);
+  }
+  pl.nearRock = -1;
+  pl.nearD = 0;
+}
+
+/**
+ * The host decides when the pause after a round ends (0.1.00): the next round's countdown starts at
+ * step `tick` (never before the next step). Only in that pause; returns false otherwise. The host
+ * stretches the pause for the highlights and the standings and cuts it once everyone has seen them;
+ * the step it is set to travels in the state (so a new host after a hand-over keeps it).
+ */
+export function setRoundEndTick(state, tick) {
+  if (!state || state.phase !== 'roundEnd' || !Number.isFinite(tick)) return false;
+  state.phaseEndTick = Math.max(state.tick + 1, Math.round(tick));
+  return true;
 }
 
 /** What step() returns when nothing happened (shared, so a quiet step makes no new list). */
@@ -1100,6 +1191,8 @@ function stepInner(state, commands) {
       if (!rock.meteor) addSweep(rock, x0, y0, z0);
       // Hits (before landing, so a rock skimming into someone's feet still counts).
       if (play && meetPlayers(state, W, rock, false)) continue;
+      // Close calls (0.1.00): thrown rocks passing near someone.
+      if (play && !rock.meteor && rock.owner >= 0) nearPass(state, W, rock);
       const kd = kindOf(rock.kind), kr = rulesOf(kd);
       if (kr.inFlight && kr.inFlight(state, W, rock, kd)) continue;
       const c = rockContact(W, p, state.t + dt);
@@ -1125,6 +1218,7 @@ function stepInner(state, commands) {
         rock.v[0] = -mp[0] * C.METEOR_START_SPEED; rock.v[1] = -mp[1] * C.METEOR_START_SPEED; rock.v[2] = -mp[2] * C.METEOR_START_SPEED;
         rock.timer = 0;
         rock.sweep = 0;
+        rock.air = 0;
       }
     } else if (rock.mode === 'held') {
       const h = players[rock.holder];
@@ -1132,6 +1226,14 @@ function stepInner(state, commands) {
         const hr = R + h.gh + C.HAND_HEIGHT;
         rock.p[0] = h.u[0] * hr; rock.p[1] = h.u[1] * hr; rock.p[2] = h.u[2] * hr;
       }
+    }
+  }
+
+  // A close call followed whose rock is no longer flying (it landed beside him, was lost or split): its pass is over.
+  if (play) {
+    for (let i = 0; i < players.length; i++) {
+      const pl = players[i];
+      if (pl.nearRock >= 0 && (!state.rocks[pl.nearRock] || state.rocks[pl.nearRock].mode !== 'flying')) nearDone(state, pl);
     }
   }
 

@@ -305,7 +305,7 @@ test('skip: after a hand-over the new host can skip (not during its hold)', () =
 });
 
 test('skip: the messages are checked both ways', () => {
-  assert.equal(PROTOCOL, 9);
+  assert.ok(PROTOCOL >= 9, 'the skip came with protocol 9');
   assert.deepEqual(checkFromClient({ t: 'skip' }), { t: 'skip' });
   assert.deepEqual(checkFromClient({ t: 'skip', evil: 1 }), { t: 'skip' });
   assert.deepEqual(checkFromHost(skipMsg(2)), { t: 'skip', q: 2, on: true });

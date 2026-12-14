@@ -8,7 +8,8 @@
 //     travel as rows under one list of field names instead of repeating the names.
 //   - The room: seats with tokens, names, colours, teams and levels, the settings, the world
 //     choice, the chat lines the heir has not had yet, removed players' tokens, the match number,
-//     the lobby/started flags. HostSession builds it (checkpoint()) and rebuilds from it
+//     the lobby/started flags; since 0.1.00 the highlights' collector (the round's best moments so far,
+//     src/net/highlights.js) and the round's end once it has come. HostSession builds it (checkpoint()) and rebuilds from it
 //     (HostSession.fromCheckpoint), through cleanCheckpoint here, which refuses anything malformed.
 // Checkpoints hold other players' room tokens (good for this room only; src/net/roomcode.js): only
 // ever sent to the heir, never shown or logged.
@@ -18,7 +19,7 @@
 //   cleanCheckpoint(ck) -> a checked copy, or throws
 import { C, createMatch, makeRules, isLevel, DEFAULT_LEVEL, isWorldId, hasNaN } from '../sim/index.js';
 import { cleanName, CHAT_KEEP } from './chat.js';
-import { RANDOM_WORLD, PALETTE_SIZE, GEN_MAX, checkChatLine } from './protocol.js';
+import { RANDOM_WORLD, PALETTE_SIZE, GEN_MAX, checkChatLine, checkFromHost } from './protocol.js';
 import { GID_RE, KEY_RE } from './knock.js';
 
 /** Checkpoint format version (inside the protocol version). */
@@ -158,7 +159,15 @@ export function cleanCheckpoint(ck) {
     started: ck.started === true, matchNo: isInt(ck.matchNo, 0, 2 ** 31 - 1) ? ck.matchNo : 0,
     endIn: typeof ck.endIn === 'number' && Number.isFinite(ck.endIn) ? Math.min(60000, ck.endIn) : -1,
     state: null,
+    // The highlights (0.1.00): the collector (checked as it is unpacked: src/net/highlights.js) and the
+    // round's end, checked as any page checks it.
+    hl: ck.hl && typeof ck.hl === 'object' && !Array.isArray(ck.hl) ? ck.hl : null,
+    rend: null,
   };
+  if (ck.rend && typeof ck.rend === 'object') {
+    const r = checkFromHost({ ...ck.rend, t: 'rend' });
+    if (r) out.rend = r;
+  }
   if (!out.worldChoice) out.worldChoice = out.rules.world;
   if (out.started) {
     out.state = unpackState(ck.state);

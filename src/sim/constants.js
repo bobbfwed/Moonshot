@@ -80,6 +80,9 @@ export const C = Object.freeze({
   // for laps hit by luck, and counted that way they gave 38% of Respawn's points).
   RING_SHOT_MIN: 1.5 * Math.PI,   // 270 degrees
   RING_SHOT_MAX: 2.5 * Math.PI,   // 450 degrees
+  // Close calls (0.1.00, for the highlights at a round's end): a thrown rock whose closest pass to a
+  // player's body centre is within this, without hitting him (a hit is within HIT_RADIUS).
+  NEAR_MISS: 1.3,
 });
 
 /** Teams: -1 for free-for-all, else 0 (team A, the ring) or 1 (team B, the diamond). */

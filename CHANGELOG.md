@@ -1,7 +1,36 @@
-# Release history
+# Changelog
 
-One release per push of game code. Everything below 0.1.00 is the initial build; 0.1.00 will be the
-version in which all of the initial work in `PLAN.md` is complete.
+This is the list of changes to **Moonshot**, one entry per release, newest first. Each entry says what a player will notice.
+
+The version number is shown in the menu, in help and in the settings. It reads like "0.1.00": the last two digits count the releases.
+
+## 0.1.00 · 13 December 2026
+
+**New**
+- The end of a round is now one short show. First the winner: the view goes to the winner, whose name stands large in their colour under a crown, with the round's number under it. In teams it is the team's last player standing, with the team-mates named. A round that ends shared says DRAW.
+- Then the highlights: up to 15 seconds of the round's best moments, replayed from where they happened. Hits, ring shots, jump shots, catches, close calls (a rock that passed within a hand's width) and the hit that decided the round are chosen, and moments between people come first. The last half second before each moment plays slowly. Thin bars at the top and bottom show it is a replay, and a caption shows who did what to whom. Hit sounds play softly.
+- Then the standings, built up in front of you: the rows in the order before the round, the winner's row lights up and the new round win pops in, the rows slide to their new order with a mark for who went up or down, and the leader gets the crown. A player one win from the match has the last empty mark pulsing. In teams each team has a block with its members under it.
+- You can skip your own highlights with the SKIP button, Enter or Escape. You then see the standings while the others finish. The next round starts once everyone has seen the highlights and the standings have been up for 5 seconds, and never later than the full length, so someone who is away never holds the room up. Playing alone, skipping goes straight on to the next round once the standings are built (a second press skips the build-up too).
+- A setting "Highlights" (on by default). Off, you go from the winner straight to the standings.
+- After the last round the standings become the final table: MATCH WON or MATCH LOST, the winner crowned, the awards under it, and AGAIN or LOBBY. In Respawn, which has no rounds, the same show plays once at the end of the match, and the points count up before the rows settle.
+- The top bar shows which round it is and what wins the match: "R2" and one mark per round win needed, filled for the leader's wins.
+- In Last One Standing, once only computer players are left in a round, the host (playing alone, you) can skip to its end: a SKIP button beside "OUT · WATCHING", or Enter. The round is worked out at once exactly as it would have been played. Other players see a small mark that the host can skip.
+- Names float over the other players, with their colour, team mark and lives, but only while you can really see them: never for someone behind the horizon, a mountain, a boulder or a wall. The setting "Player names" turns them off.
+- Lives show on every player: the coloured ring at each player's feet is split into one part per life, dark for a life lost, blinking white as it is lost.
+- On a computer every button that has a key shows it in a small corner mark, and help lists every key in one table. Comma and full stop turn the view too, and a "watch the next player" button (V) appears while you are out.
+
+**Better**
+- The round-end and match-end panels are replaced by the standings above, which fit a phone held sideways with eight players.
+- After a match in a room, everyone goes back to the lobby 10 seconds after all have seen the highlights, not 10 seconds after the last hit.
+- If the host leaves during the end of a round, the new host carries on with the standings and the next round.
+
+**Fixed**
+- The buttons that turn the view looked like the restart button. They now show the planet under a curved arrow.
+
+## Before 0.1.00
+
+One release per push of game code. Everything below 0.1.00 was the initial build; 0.1.00 is the
+version in which all of the initial work in `PLAN.md` was complete.
 
 | Release | What it added | Pushed as |
 |---|---|---|
@@ -17,7 +46,7 @@ version in which all of the initial work in `PLAN.md` is complete.
 | 0.0.02 | The game rebuilt as a host part and client parts, 2 to 4 seats, rounds and matches; solo play through the same path. | 0.0.02 |
 | 0.0.01 | The single-device preview: you against three computer players. | 0.0.01 |
 
-## A note on the numbers
+### A note on the numbers
 
 Releases 0.0.03, 0.0.04 and 0.0.05 were first pushed under the numbers 0.1.00, 0.1.01 and 0.1.02.
 The owner then decided that all of the initial work stays below 0.1.00. The game's version and the

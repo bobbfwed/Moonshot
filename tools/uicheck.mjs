@@ -190,6 +190,8 @@ async function main() {
     if (ONLY.includes('match')) await match(browser, base, shot);
     // Feel and feedback (0.0.09): part of 'match'; 'feel' runs it alone.
     if (ONLY.includes('match') || ONLY.includes('feel')) await feelCheck(browser, base, shot);
+    // The end of a round (0.1.00): part of 'match' and 'feel'; 'endshow' runs it alone.
+    if (ONLY.includes('match') || ONLY.includes('feel') || ONLY.includes('endshow')) await endShowCheck(browser, base, shot);
   } catch (e) {
     check('the check ran', false, e.stack || e.message);
   } finally {
@@ -594,9 +596,10 @@ async function feelCheck(browser, base, shot) {
         await p.goto(`${base}?solo=1&seed=6&level=easy&players=8&world=giant&mode=respawn&teams=1`);
         await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.ready && __moonshot.view.phase === "play"', 15000);
         await p.eval(`(() => { const st = __moonshot.host.state; st.players.forEach((q, i) => { q.throws = 6 + i; q.hits = 2 + (i % 3); q.catches = i === 3 ? 2 : 0; q.rings = i === 5 ? 1 : 0; q.flightBest = 300 + 40 * i; }); st.phaseEndTick = st.tick + 2; st.players[0].score = 1; return true; })()`);
-        await p.waitFor('__moonshot.view.phase === "matchEnd" && !document.querySelector("#match-end").classList.contains("hidden")', 8000);
+        // (0.1.00: the end panel is the standings become the final table, once the sequence has built it.)
+        await p.waitFor('__moonshot.view.phase === "matchEnd" && __moonshot.seq().step === "standings" && __moonshot.seq().built && __moonshot.standings() && __moonshot.standings().stage === 4', 25000);
         await sleep(500);
-        const fit = JSON.parse(await p.eval(`(() => { const e = document.querySelector('#match-end'), a = document.querySelector('#match-end .awards'), b = document.querySelector('#match-end .end-buttons');
+        const fit = JSON.parse(await p.eval(`(() => { const e = document.querySelector('#standings'), a = document.querySelector('#standings .awards'), b = document.querySelector('#standings .end-buttons');
           const r = e.getBoundingClientRect(), ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
           return JSON.stringify({ top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right), w: innerWidth, h: innerHeight, scroll: e.scrollHeight > e.clientHeight + 1,
             awards: a.children.length, inPanel: ra.top >= r.top && ra.bottom <= r.bottom, clear: ra.bottom <= rb.top + 0.5 }); })()`));
@@ -607,6 +610,106 @@ async function feelCheck(browser, base, shot) {
   }
   const errs = await p.eval('__moonshot.errors');
   check('feel: no page errors', errs.length === 0, errs.slice(0, 2).join(' | '));
+  await p.close();
+}
+
+/**
+ * In a page (0.1.00): the boxes of the end-of-round sequence's pieces now (the winner shot, the replay's
+ * caption, bars and skip button, the standings panel), the top bar's chips and buttons, and what overlaps
+ * what or leaves the screen. `seat`: the player the camera follows (his pawn must stay clear of the winner's name).
+ */
+const SEQ_BOXES = `(async () => {
+  const sim = await import('./src/sim/index.js');
+  const box = (e) => { if (!e || getComputedStyle(e).display === 'none' || e.closest('.hidden')) return null; const r = e.getBoundingClientRect(); return r.width && r.height ? [r.left, r.top, r.right, r.bottom] : null; };
+  const q = (s) => box(document.querySelector(s));
+  const hit = (a, b) => a && b && a[0] < b[2] - 0.5 && b[0] < a[2] - 0.5 && a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5;
+  const out = (a) => a && (a[0] < -0.5 || a[1] < -0.5 || a[2] > innerWidth + 0.5 || a[3] > innerHeight + 0.5);
+  const step = __moonshot.seq().step;
+  const items = { winner: q('#winner'), caption: q('#replay .rp-cap'), skip: q('#btn-seq-skip'), standings: q('#standings') };
+  const chips = [...document.querySelectorAll('#players .pchip')].map(box).filter(Boolean);
+  const top = { right: q('#topbar .right-group'), title: q('#topbar .chip.title'), clock: q('#timer') };
+  const bars = { top: q('#replay .rp-bar.top'), bottom: q('#replay .rp-bar.bottom') };
+  let pawn = null;
+  if (step === 'winner') {
+    const v = __moonshot.view, s = __moonshot.seq().winner, W = __moonshot.render.world;
+    if (s >= 0 && v.players[s]) { const pl = v.players[s], g = W.radius + sim.height(W, pl.u);
+      const a = __moonshot.render.project(pl.u.map((x) => x * g), {}), b = __moonshot.render.project(pl.u.map((x) => x * (g + 1.4)), {});
+      const sz = a.y - b.y; pawn = [a.x - sz * 0.45, b.y, a.x + sz * 0.45, a.y]; }
+  }
+  const bad = [];
+  for (const [k, o] of Object.entries(items)) {
+    if (!o) continue;
+    if (out(o)) bad.push(k + ' off screen');
+    for (const [c, cb] of Object.entries(top)) if (hit(o, cb)) bad.push(k + '/top ' + c);
+    for (const cb of chips) if (hit(o, cb)) { bad.push(k + '/chip'); break; }
+    for (const [k2, o2] of Object.entries(items)) if (k2 > k && hit(o, o2)) bad.push(k + '/' + k2);
+    if (pawn && hit(o, pawn)) bad.push(k + '/the winner');
+  }
+  const st = document.querySelector('#standings');
+  const scroll = st && st.offsetParent !== null ? st.scrollHeight > st.clientHeight + 1 : false;
+  if (scroll) bad.push('standings scroll');
+  return JSON.stringify({ step, bad, has: Object.fromEntries(Object.entries(items).map(([k, o]) => [k, !!o])), bars: !!bars.top && !!bars.bottom, pawn: !!pawn });
+})()`;
+
+/**
+ * The end of a round (0.1.00) at 844x390, 740x360, 640x360 and 1280x720, with 4 players, 8 players and 8 in
+ * teams: the winner shot (clear of the top bar and of the winner himself), the replay's caption and skip
+ * button (clear of each other and the top bar's buttons), the standings (clear of the skip button and the top
+ * bar, on the screen whole, no scrolling) and, with 8 in teams, the final table with its awards.
+ */
+async function endShowCheck(browser, base, shot) {
+  const p = await browser.newPage();
+  const sizes = [[844, 390, true], [740, 360, true], [640, 360, true], [1280, 720, false]];
+  const configs = [['4', 'players=4&world=standard&mode=lms'], ['8', 'players=8&world=giant&mode=lms'], ['8-teams', 'players=8&world=giant&mode=lms&teams=1']];
+  // A moment for the reel: a rock of mine at seat 1's body; then the round ends on time (I keep the most lives).
+  const STAGE = `(async () => { const sim = await import('./src/sim/index.js'); const st = __moonshot.host.state, W = sim.getWorld(st.rules.world, st.rules.worldSeed), me = __moonshot.client.seat;
+    const v = st.players[me === 1 ? 2 : 1]; v.invuln = 0; const m = st.players[me];
+    sim.setSeatKind(st, v.seat, 'human'); // he stands still for it
+    let u = sim.slide(m.u, sim.anyPerp(m.u), 4 / W.radius)[0]; u = sim.freePoint(W, u, 0.5); v.u = u; v.gh = sim.height(W, u); v.target = null; v.path = null;
+    const c = W.radius + v.gh + 0.7, t = sim.tangentToward(u, m.u).map((x) => -x); /* along the ground at him, away from me */ const rk = st.rocks.find((r) => r.mode === 'ground');
+    rk.mode = 'flying'; rk.p = u.map((x, k) => x * c - t[k] * 2); rk.v = t.map((x) => x * 8); rk.owner = me; rk.releaseT = st.t; rk.meteor = false; return true; })()`;
+  const END = (final) => `(() => { const st = __moonshot.host.state, me = __moonshot.client.seat; ${final ? 'st.rules.roundWins = 1; st.players.forEach((q, i) => { q.throws = 6 + i; q.hits = 2 + (i % 3); q.catches = i === 3 ? 2 : 0; q.rings = i === 5 ? 1 : 0; q.flightBest = 300 + 40 * i; });' : ''}
+    for (const pl of st.players) { pl.lives = Math.min(pl.lives, 2); if (pl.bot) pl.bot.nextThink = st.t + 9; } st.players[me].lives = 3; st.players[me].invuln = 9; st.phaseEndTick = st.tick + 2; return true; })()`;
+  for (const size of sizes) {
+    await p.setSize(size[0], size[1], { touch: size[2] });
+    for (const [tag, cfg] of configs) {
+      const name = `${tag} ${size[0]}x${size[1]}`;
+      await p.goto(`${base}?solo=1&seed=6&level=easy&${cfg}`);
+      await p.waitFor('__moonshot.screen === "game" && __moonshot.view && __moonshot.view.ready && __moonshot.view.phase === "play"', 15000);
+      await p.eval('(() => { clearInterval(window.__keep); window.__keep = setInterval(() => { const st = __moonshot.host && __moonshot.host.state; if (!st || st.phase !== "play") return; const me = st.players[__moonshot.client.seat]; me.invuln = 9; me.lives = 3; }, 200); return true; })()');
+      await sleep(900);
+      await p.eval(STAGE);
+      await sleep(1800);
+      const final = tag === '8-teams';
+      await p.eval(END(final));
+      // The winner shot (looked at near its end, when the camera has swung to him).
+      await p.waitFor('__moonshot.seq().step === "winner"', 8000);
+      await sleep(1900);
+      const w = JSON.parse(await p.eval(SEQ_BOXES));
+      check(`end of a round, ${name}: the winner shot overlaps no chip, the top bar's buttons or the winner himself, and stays on the screen`, w.step === 'winner' && w.has.winner && w.bad.length === 0, JSON.stringify(w));
+      if ([844, 1280].includes(size[0])) await shot(p, `end-winner-${tag}-${size[0]}x${size[1]}`);
+      // The replay: its caption and skip button.
+      const reel = await p.waitFor('__moonshot.seq().step === "reel" || __moonshot.seq().step === "standings"', 6000).then(() => p.eval('__moonshot.seq().step'));
+      if (reel === 'reel') {
+        await sleep(700);
+        const r = JSON.parse(await p.eval(SEQ_BOXES));
+        check(`end of a round, ${name}: the replay's bars, caption and skip button show, overlap neither each other nor the top bar's buttons, on the screen`, r.step === 'reel' && r.bars && r.has.caption && r.has.skip && r.bad.length === 0, JSON.stringify(r));
+        if ([844, 1280].includes(size[0])) await shot(p, `end-replay-${tag}-${size[0]}x${size[1]}`);
+      } else check(`end of a round, ${name}: the replay`, false, 'no reel played (the staged hit was not chosen)');
+      // The standings, once built (alone in the room a skip would go on to the next round at once: none here).
+      await p.waitFor('__moonshot.standings() && __moonshot.standings().stage === 4', 15000, 100);
+      await sleep(final ? 600 : 100);
+      const s = JSON.parse(await p.eval(SEQ_BOXES));
+      const shown = JSON.parse(await p.eval('JSON.stringify(__moonshot.standings())'));
+      const awards = await p.eval('document.querySelectorAll("#standings .aw").length');
+      check(`end of a round, ${name}: the ${final ? 'final table with its awards' : 'standings'} on the screen whole, no scrolling, clear of the skip button and the top bar (${shown.title}; ${shown.order.length} rows${final ? `; ${awards} awards` : ''})`,
+        s.has.standings && s.bad.length === 0 && (!final || (shown.final && awards === 3)), JSON.stringify(s));
+      if ([844, 1280].includes(size[0])) await shot(p, `end-standings-${tag}-${size[0]}x${size[1]}`);
+      count('end of a round checked');
+    }
+  }
+  const errs = await p.eval('__moonshot.errors');
+  check('end of a round: no page errors', errs.length === 0, errs.slice(0, 2).join(' | '));
   await p.close();
 }
 
@@ -973,7 +1076,7 @@ async function skipCheck(browser, base, shot) {
   // The next round: both walk at walking speed; nobody drawn faster than walking.
   if (t.phase === 'roundEnd') {
     const ready = '__moonshot.view.phase === "play" && __moonshot.view.players[__moonshot.client.seat].alive && __moonshot.view.time - __moonshot.view.playStartTick / 120 > 0.6';
-    await host.waitFor(ready, 15000);
+    await host.waitFor(ready, 45000);
     await guest.waitFor(ready, 5000);
     await Promise.all([host.eval(WALK_AND_RECORD(3500)), guest.eval(WALK_AND_RECORD(3500))]);
     const others = await Promise.all([host.eval(OTHERS_SPEED(3500)), guest.eval(OTHERS_SPEED(3500))]);
@@ -1144,7 +1247,7 @@ const NAMES_WATCH = (ms) => `(async () => {
   const W = __moonshot.render.world, R = __moonshot.render;
   const P = [0, 0, 0], o = {};
   const onScreen = (x, y, z) => { P[0] = x; P[1] = y; P[2] = z; R.project(P, o); return o.z < 1 && o.z > -1 && o.x >= 0 && o.x <= R.width && o.y >= 0 && o.y <= R.height; };
-  const sel = '#topbar, #pad, #turn, #stick, #gauge, #radar-wrap, #board, #feed, #status-row, #count, #help, #round-end, #match-end, #game-menu, #coach-x';
+  const sel = '#topbar, #pad, #turn, #stick, #gauge, #radar-wrap, #board, #feed, #status-row, #count, #help, #standings, #winner, #btn-seq-skip, #game-menu, #coach-x';
   const res = { worst: 0, ctl: [], overlap: 0, hidden: {}, shown: {}, frames: 0 };
   const since = {};
   const t0 = performance.now();

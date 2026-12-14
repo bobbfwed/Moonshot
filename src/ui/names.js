@@ -42,7 +42,7 @@ export const NAMES = Object.freeze({
 });
 
 /** The HUD's parts a label must never cover (whatever of them shows). */
-const CONTROLS = '#topbar, #pad, #turn, #stick, #gauge, #radar-wrap, #board, #feed, #status-row, #count, #help, #round-end, #match-end, #game-menu, #coach-x, .chat-feed';
+const CONTROLS = '#topbar, #pad, #turn, #stick, #gauge, #radar-wrap, #board, #feed, #status-row, #count, #help, #standings, #winner, #btn-seq-skip, #game-menu, #coach-x, .chat-feed';
 
 export function createNames(layer, hudRoot) {
   const seats = [];

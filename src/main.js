@@ -39,13 +39,21 @@
 // it in a key cap on a device with a keyboard (body.kbd: a mouse that hovers, or once a key is pressed);
 // comma and full stop turn the view as Z and X do; names float over the other players while they are
 // truly in sight (src/ui/names.js; the setting "Player names"); lives show on every pawn.
+// 0.1.00 (the owner's two requests about the end of a round): every round's end plays as one sequence
+// (src/ui/sequence.js, drawn by src/ui/endshow.js): the winner (the camera on him), the highlights (the reel
+// the host chose, replayed from the snapshots this page kept, src/net/replay.js, through a playback view of
+// its own: the live client is never touched), the standings built up in front of you, then the next round
+// (or the final table). Skip (the button, Enter or Escape) skips your own highlights; the host starts the
+// next round once everyone has seen them (src/net/host.js). The setting "Highlights" turns them off; with
+// reduced motion there is no slow motion, no camera sweep and no build-up. The top bar shows the round and
+// the pips of round wins needed.
 // Sound: src/audio/sound.js plays, src/audio/hooks.js decides what (from the client's events and
 // view, the input, the lobby and the interface's buttons); this file only tells the hooks what
 // happened. The settings panel (src/ui/settings.js) holds the volumes, the render scale and
 // whether the screen is kept awake during a match (src/ui/wakelock.js).
 // window.__moonshot exposes the sessions for checks (and .audio: the sound's state and counters).
 import './ui/errors.js';
-import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, isModeId, isLevel, isWorldId, predictJump, makeWalker, kindOf, height, modeOf, hitPoints, skippable, moonAt } from './sim/index.js';
+import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED, LOST_SPEED, isModeId, isLevel, isWorldId, predictJump, makeWalker, kindOf, height, modeOf, hitPoints, skippable, moonAt, S_FIELDS, P_FIELDS } from './sim/index.js';
 import { HostSession } from './net/host.js';
 import { ClientSession } from './net/client.js';
 import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport, roomAddress } from './net/transports.js';
@@ -74,6 +82,10 @@ import { prefs as sharedPrefs, controlScheme, touchFirst, shakeOn, canVibrate } 
 import { createCoachLogic, createCoachView, coachDone, setCoachDone } from './ui/coach.js';
 import { createScreenKeeper, browserWakeRequest } from './ui/wakelock.js';
 import { watchInstall, registerServiceWorker } from './ui/install.js';
+import { createReplayStore, storeReset, storeCollect, storeStats, createPlayback } from './net/replay.js';
+import { CL, CLIP_KINDS, HOWS, CF } from './net/highlights.js';
+import { createSequence, seqBegin, seqTick, seqSkip, seqClip, seqSetReel, seqToStandings } from './ui/sequence.js';
+import { createEndShow, winnerSeat } from './ui/endshow.js';
 
 /** Frame-loop tuning. */
 const LOOP = Object.freeze({
@@ -340,6 +352,56 @@ hud.setMuted(sound ? sound.muted : true);
 if (sound) sound.onChange(() => hud.setMuted(sound.muted));
 const radar = createRadar(hud.radarCanvas);
 
+// ---- The end of a round as a sequence (0.1.00; see the top of this file) ------------------------------
+/** The page's pictures for the highlights (kept across client sessions: a new host keeps them), the playback, the sequence. */
+const replayStore = createReplayStore();
+const playback = createPlayback();
+const seq = createSequence();
+/** The client session the sequence was begun with (a new one mid-sequence: a hand-over or a reconnection). */
+let seqClient = null;
+/** The live phase and its round as last seen (a round's end seen happening plays the whole sequence). */
+let seenPhase = '', seenMatch = -1, seenRound = -1;
+/** The round's end the sequence is about (its match, round, and whether the match is over). */
+const seqAt = { on: false, match: -1, round: -1, final: false };
+const seqInfo = { clip: null, index: 0, T: 0, slowNow: false, progress: 0, fresh: false, no: -1 };
+/** The clip whose moment's sound has played (its number). */
+let seqSoundNo = -1;
+const endShow = createEndShow(hud.root, {
+  skip: () => seqPress(),
+  again: restart,
+  lobby: () => { if (client && client.owner) client.toLobby(); },
+  canAgain: () => !DEMO && !net,
+  sound: (name) => hooks.ui(name),
+});
+/** Forgets the sequence (a new room, solo match or match). */
+function resetSequence() {
+  seq.key = ''; seq.step = ''; seq.clips = []; seq.ci = -1;
+  seenPhase = ''; seenMatch = -1; seenRound = -1; seqAt.on = false; seqClient = null; seqSoundNo = -1;
+}
+/** True if nobody else is connected in this room (solo play, or a room left to this page): skipping may go on at once. */
+function aloneInRoom() {
+  if (!net) return true;
+  const l = client && client.lobby;
+  if (!l) return true;
+  let people = l.watchers || 0;
+  for (const s of l.seats) if (s.kind === 'human' && s.conn) people++;
+  return people <= 1;
+}
+/** A press of skip (the button, Enter, Escape): see seqSkip in src/ui/sequence.js. True if it did something. */
+function seqPress() {
+  if (!client || screen !== 'game' || DEMO) return false;
+  const r = seqSkip(seq, client.clock(), aloneInRoom());
+  if ((r === 'go' || seq.go) && seq.seen && !seq.goSent) { seq.goSent = true; client.seen(seq.round, true); }
+  return !!r;
+}
+debug.seq = () => ({ step: seq.step, key: seq.key, final: seq.final, ci: seq.ci, built: seq.built, seen: seq.seen, go: seq.go, stage: endShow.stage(),
+  clips: seq.clips.map((k) => [k.c[CL.ID], CLIP_KINDS[k.c[CL.KIND]], k.c[CL.A], k.c[CL.B], k.c[CL.F], k.c[CL.L], k.c[CL.M], k.c[CL.S], HOWS[k.c[CL.HOW]], k.c[CL.FLAGS], k.n]),
+  winner: client && client.view.ready ? winnerSeat(client.view) : -1 });
+debug.replay = (bytes = false) => storeStats(replayStore, bytes);
+debug.rend = () => (client && client.rend ? { r: client.rend.r, n: client.rend.n, c: client.rend.c, rh: client.rend.rh, ms: client.rend.ms } : null);
+debug.seqPress = seqPress;
+debug.standings = () => endShow.shown();
+
 const input = createInput({
   canvas,
   render,
@@ -375,6 +437,8 @@ const input = createInput({
       if (e.repeat && (code === 'KeyP' || code === 'KeyR' || code === 'KeyH' || code === 'KeyM')) return;
       if (code === 'Escape' && hud.menuOpen()) hud.setMenu(false);
       else if (code === 'Escape' && helpOpen) toggleHelp(false);
+      // The round's end (0.1.00): Escape or Enter skips your highlights (then the standings' build-up; alone, goes on).
+      else if ((code === 'Escape' || code === 'Enter' || code === 'NumpadEnter') && !e.repeat && seq.step && seqPress()) e.preventDefault();
       else if (code === 'KeyP' && !helpOpen && !net) setPaused(!paused);
       else if (code === 'KeyR' && !net) restart();
       else if (code === 'KeyH' || code === 'Slash') toggleHelp();
@@ -590,10 +654,12 @@ function startSolo() {
   setSeatColors(null);
   render.recolorPlayers();
   colorsKey++;
-  host = new HostSession({ clock: sched.now, seats: soloSetup.seats, seed, botsFill: true, rules: soloRules(), level: soloSetup.level, workClock: realNow });
+  host = new HostSession({ clock: sched.now, seats: soloSetup.seats, seed, botsFill: true, rules: soloRules(), level: soloSetup.level, workClock: realNow, endSequence: true });
   const [a, b] = link.pair();
   host.accept(a, { owner: true });
-  client = new ClientSession(b, { clock: sched.now, spectate: DEMO, name: myName });
+  storeReset(replayStore);
+  resetSequence();
+  client = new ClientSession(b, { clock: sched.now, spectate: DEMO, name: myName, replay: replayStore });
   if (DEMO) host.start();
   else host.on('lobby', (lobby) => { if (!host.started && lobby.seats.some((s) => s.kind === 'human')) host.start(); });
   follow = DEMO ? 0 : -1;
@@ -844,7 +910,7 @@ async function attempt(addr, timeoutMs = 0, { knock = true } = {}) {
   try { conn = await connectAddr(net.kind, addr, timeoutMs); } catch (e) { return done(e && e.kind ? e.kind : 'other', null); }
   log.connectMs = Math.round(performance.now() - t0);
   const k = knock && roomKey ? { gid: roomKey.gid, key: roomKey.key, addr } : null;
-  const s = new ClientSession(conn, { clock: realNow, name: myName, token: roomTok(), knock: k });
+  const s = new ClientSession(conn, { clock: realNow, name: myName, token: roomTok(), knock: k, replay: replayStore });
   trials.add(s);
   const result = await new Promise((resolve) => {
     const offs = [];
@@ -927,7 +993,7 @@ async function hostRoom(kind, fixedCode = null) {
   const gen = ++roomGen;
   overlay.show({ id: 'connecting', text: 'Opening a room...', spin: true, buttons: [{ id: 'back', label: 'BACK', onClick: () => { roomGen++; overlay.hide(); showMenu(); } }] });
   setScreen('none');
-  const h0 = new HostSession({ clock: realNow, seats: 4, seed, botsFill: true, lobbyAfterMs: ROOM.LOBBY_AFTER_MS });
+  const h0 = new HostSession({ clock: realNow, seats: 4, seed, botsFill: true, lobbyAfterMs: ROOM.LOBBY_AFTER_MS, endSequence: true });
   let code = fixedCode || makeRoomCode();
   let handle = null;
   for (let tries = 1; ; tries++) {
@@ -963,7 +1029,7 @@ function beHost(h0, handle) {
   host.on('dropped', onGuestDropped);
   const [a, b] = memoryPair();
   host.accept(a, { owner: true });
-  client = new ClientSession(b, { clock: realNow, name: myName, token: roomTok() });
+  client = new ClientSession(b, { clock: realNow, name: myName, token: roomTok(), replay: replayStore });
 }
 
 /**
@@ -1106,7 +1172,7 @@ function becomeHost(ck) {
   const g = roomGen;
   const port = heirPort;
   let h0 = null;
-  try { h0 = port ? HostSession.fromCheckpoint(ck, { clock: realNow, lobbyAfterMs: ROOM.LOBBY_AFTER_MS }) : null; } catch { h0 = null; }
+  try { h0 = port ? HostSession.fromCheckpoint(ck, { clock: realNow, lobbyAfterMs: ROOM.LOBBY_AFTER_MS, endSequence: true }) : null; } catch { h0 = null; }
   if (!h0) {
     // A checkpoint that cannot be used: the room ends here (it will be gone for the others too).
     dropHeirPort();
@@ -1233,6 +1299,8 @@ function teardownRoom() {
   lobbyUi = null;
   lobbyRoot.replaceChildren();
   names = null; namesKey = '';
+  storeReset(replayStore);
+  resetSequence();
   if (setSeatColors(null)) { render.recolorPlayers(); colorsKey++; }
   setPaused(false);
   input.releaseAll();
@@ -1455,7 +1523,7 @@ function updateNames(v, seat) {
   // While you watch, the player followed is in the middle of the screen: no label over him either.
   namesOpts.followSeat = seat !== mySeat() ? seat : -1;
   namesOpts.names = names;
-  namesOpts.enabled = prefs.get('names') !== false;
+  namesOpts.enabled = prefs.get('names') !== false && !namesOpts.hide;
   namesOpts.now = clock;
   if (W && W.moon) { moonAt(W, v.time, moonP); moonInfo.x = moonP[0]; moonInfo.y = moonP[1]; moonInfo.z = moonP[2]; moonInfo.r = W.moon.radius; namesOpts.moon = moonInfo; } else namesOpts.moon = null;
   namesUi.update(v, namesOpts);
@@ -1475,6 +1543,102 @@ const prof = { sim: 0, draw: 0, view: 0, gl: 0, hud: 0, own: 0, names: 0 };
 debug.prof = prof;
 const profAdd = (key, ms) => { prof[key] = +(prof[key] * 0.95 + ms * 0.05).toFixed(3); };
 
+/** The seat a replay's camera follows (see replayFollow). */
+let reelFollow = 0;
+/** Seat positions at a clip's moment, from its snapshots (unit vectors; made once). */
+const momentA = [0, 0, 1], momentB = [0, 0, 1];
+/**
+ * The seat a clip's camera follows: its main player (the thrower of a hit, the catcher, the one who escaped);
+ * for a hit thrown from far away (more than about 60 degrees round the world at its moment: a ring shot, a
+ * long lob) the one hit instead, or the moment itself would be out of sight.
+ */
+function replayFollow(k) {
+  const c = k.c, a = c[CL.A], b = c[CL.B];
+  if (CLIP_KINDS[c[CL.KIND]] !== 'hit' || b < 0 || b === a) return a;
+  let j = 0;
+  for (let i = 1; i < k.n; i++) if (Math.abs(k.list.t[i] - c[CL.M]) < Math.abs(k.list.t[j] - c[CL.M])) j = i;
+  const ps = k.list.s[j][S_FIELDS.PLAYERS], U = P_FIELDS.U;
+  if (!ps[a] || !ps[b]) return a;
+  for (let i = 0; i < 3; i++) { momentA[i] = ps[a][U + i]; momentB[i] = ps[b][U + i]; }
+  const dot = momentA[0] * momentB[0] + momentA[1] * momentB[1] + momentA[2] * momentB[2];
+  return dot < Math.cos(1.05) ? b : a;
+}
+/**
+ * Where a replay's camera looks: the clip's rock (the nearest flying rock of its thrower within
+ * REPLAY_FACE_R units of the followed player), else the other player of the clip; null for neither.
+ */
+const REPLAY_FACE_R = 14;
+function replayFace(c, followed) {
+  const pv = playback.view, kind = CLIP_KINDS[c[CL.KIND]];
+  const thrower = kind === 'catch' || kind === 'near' ? c[CL.B] : c[CL.A];
+  const me0 = pv.players[followed];
+  if (!me0) return null;
+  const R = worldOfRules(client.rules).radius;
+  let best = null, bd = REPLAY_FACE_R * REPLAY_FACE_R;
+  for (const rk of pv.rocks) {
+    if (rk.mode !== 'flying' || rk.owner !== thrower || rk.meteor) continue;
+    const dx = rk.p[0] - me0.u[0] * R, dy = rk.p[1] - me0.u[1] * R, dz = rk.p[2] - me0.u[2] * R;
+    const d = dx * dx + dy * dy + dz * dz;
+    if (d < bd && d > 1) { bd = d; best = rk.p; }
+  }
+  if (best) return best;
+  const other = followed === c[CL.A] ? c[CL.B] : c[CL.A];
+  return other >= 0 && other !== followed && pv.players[other] ? pv.players[other].u : null;
+}
+
+/** The camera was on the winner, or in a replay, last frame (it comes back from there). */
+let wasWinner = false, wasReel = false;
+/** What the end-of-round panels need each frame (filled, not made). */
+const endShowOpts = { mySeat: -1, names: null, online: false, owner: false, alone: true, demo: DEMO, now: 0, rend: null };
+const collectClip = (f, l, out) => storeCollect(replayStore, f, l, out);
+
+/**
+ * The round's end as a sequence (0.1.00): begun when a round's end (or the match's) is seen, the whole
+ * of it when this page saw it happen (else straight to the standings: it joined, or came back); the reel
+ * taken as soon as the host's round end is in; after a new client session in the middle of it (a
+ * hand-over, a reconnection) on to the standings, and the new host is told this page has seen them; over
+ * when the next round's countdown begins. The host hears 'seen' once the standings are up (and 'go' when,
+ * alone, the player asked to go on).
+ */
+function updateSequence(v) {
+  const now = client.clock();
+  const ph = v.phase;
+  const match = client.matchNo, round = v.round, final = ph === 'matchEnd';
+  const ended = ph === 'roundEnd' || final;
+  // (Compared as numbers: nothing is made on the frames where nothing changes.)
+  if (ended && !(seqAt.on && seqAt.match === match && seqAt.round === round && seqAt.final === final)) {
+    // A Last One Standing match's last round: the same round's standings go on as the final table.
+    const continuing = final && seqAt.on && seqAt.match === match && seqAt.round === round && seq.step;
+    const fresh = seenPhase === 'play' && seenMatch === match && seenRound === round;
+    seqAt.on = true; seqAt.match = match; seqAt.round = round; seqAt.final = final;
+    if (continuing) seq.final = true;
+    else {
+      seqBegin(seq, { key: `${match}/${round}${final ? '/end' : ''}`, round, final, now, rend: client.rend && client.rend.r === round ? client.rend : null,
+        highlights: prefs.get('highlights') !== false, reduced: reducedMotionNow, fresh, collect: collectClip, respawn: !modeOf(v.rules).lives });
+    }
+    seqClient = client;
+    seqSoundNo = -1;
+  } else if (!ended && seqAt.on) {
+    seqAt.on = false;
+    seq.step = '';
+    seq.key = '';
+  }
+  if (seq.step) {
+    if (seq.step === 'winner' && client.rend && client.rend.r === v.round) seqSetReel(seq, client.rend);
+    if (client !== seqClient) {
+      // A new client session mid-sequence (a new host): to the standings; the new host is told again.
+      seqToStandings(seq, now, true);
+      seq.seen = false;
+      seqClient = client;
+    }
+    seqTick(seq, now);
+    if (seq.step === 'standings' && !seq.seen) { seq.seen = true; client.seen(seq.round, seq.go); seq.goSent = seq.go; } else if (seq.seen && seq.go && !seq.goSent) { seq.goSent = true; client.seen(seq.round, true); }
+  }
+  seenPhase = ph;
+  seenMatch = match;
+  seenRound = round;
+}
+
 /** Draws one frame from the client's view. */
 function draw(now) {
   let dt = lastDraw < 0 ? 0 : (now - lastDraw) / 1000;
@@ -1487,23 +1651,38 @@ function draw(now) {
   const v = view();
   if (!v.ready) return;
   const tTop = performance.now();
-  const seat = followSeat();
-  // Back to you after watching someone (you came back, or a new round): the camera swings over.
+  // The round's end as a sequence (0.1.00): which step, and in the highlights the clip and its moment.
+  updateSequence(v);
+  const reel = seq.step === 'reel' ? seqClip(seq, client.clock(), seqInfo) : null;
+  const wSeat = seq.step === 'winner' ? winnerSeat(v) : -1;
+  let seat = followSeat();
+  if (wSeat >= 0) seat = wSeat;
+  // Back to you after watching someone (you came back, or a new round): the camera swings over; to the
+  // winner, and back from him, too (at once with reduced motion).
   const watching = seat !== mySeat() && mySeat() >= 0;
-  render.follow(seat, wasWatching && !watching);
+  if (!reel) {
+    if (wasReel) render.resetCamera();
+    render.follow(seat, ((wasWatching && !watching) || wSeat >= 0 || wasWinner) && !reducedMotionNow);
+  }
   wasWatching = watching;
-  fillSoundCtx(seat);
-  onEvents(client.drainFx(), v, seat);
+  wasWinner = wSeat >= 0;
+  wasReel = !!reel;
+  fillSoundCtx(reel ? reel.clip.c[CL.A] : seat);
+  // In the highlights the live events are not shown or heard (the replay is); they are still drained.
+  if (reel) { client.drainFx(); soundCtx.paused = true; } else onEvents(client.drainFx(), v, seat);
   hooks.frame(v, soundCtx);
   if (!playedMarked && !DEMO && v.phase === 'matchEnd' && mySeat() >= 0) { playedMarked = true; markPlayed(); }
-  if (DEMO && v.phase === 'matchEnd') {
+  // The demo plays its sequence too, then starts again a moment after the final table is up.
+  if (DEMO && v.phase === 'matchEnd' && (!seq.step || (seq.step === 'standings' && seq.built))) {
     if (demoEndAt < 0) demoEndAt = clock + LOOP.DEMO_RESTART;
     else if (clock >= demoEndAt) restart();
   }
-  threatTimer -= dt;
-  if (threatTimer <= 0) {
-    threatTimer = LOOP.THREAT_EVERY;
-    threats = findThreats(v, seat, LOOP.THREAT_HORIZON, LOOP.THREAT_RADIUS, threats);
+  if (!reel) {
+    threatTimer -= dt;
+    if (threatTimer <= 0) {
+      threatTimer = LOOP.THREAT_EVERY;
+      threats = findThreats(v, seat, LOOP.THREAT_HORIZON, LOOP.THREAT_RADIUS, threats);
+    }
   }
   const mineNow = me();
   hudOpts.speeds = worldSpeeds(mineNow && mineNow.hand && mineNow.hand.length ? mineNow.hand[0] : 0);
@@ -1523,7 +1702,29 @@ function draw(now) {
   movesUi.canAct = canAct(); movesUi.canJump = movesUi.canAct && client.canJump(); movesUi.charge = input.jumpCharge();
   movesUi.lockLeft = ci.lockLeft; movesUi.lockTotal = ci.lockTotal; movesUi.catchOpen = ci.open; movesUi.rooted = ci.rooted; movesUi.result = ci.result;
   hudOpts.moves = movesUi;
-  render.draw(v, drawOpts);
+  drawOpts.face = null; drawOpts.faceSnap = false;
+  if (reel) {
+    // The replay: its own view, the clip's main player followed, turned toward the rock or the other player.
+    const c = reel.clip.c;
+    if (reel.fresh) {
+      playback.start(reel.clip.list, reel.clip.n, client.rules, -1 - seq.clipNo);
+      reelFollow = replayFollow(reel.clip);
+      render.follow(reelFollow, false);
+      render.resetCamera();
+    }
+    playback.seek(reel.T);
+    playback.view.mySeat = mySeat();
+    drawOpts.followSeat = reelFollow; drawOpts.aim = null; drawOpts.jump = null; drawOpts.shake = 0; drawOpts.coachRing = false;
+    drawOpts.catchOpen = false; drawOpts.rooted = false; drawOpts.autoTurn = false; drawOpts.turn = 0; drawOpts.showMarker = false;
+    drawOpts.face = replayFace(c, reelFollow);
+    drawOpts.faceSnap = reel.fresh || reducedMotionNow;
+    // The moment's sound, quieter, as the replay reaches it.
+    if (seqSoundNo !== reel.no && reel.T >= c[CL.M] * C.DT) {
+      seqSoundNo = reel.no;
+      hooks.replayMoment(CLIP_KINDS[c[CL.KIND]], HOWS[c[CL.HOW]], !!(c[CL.FLAGS] & CF.RING));
+    }
+    render.draw(playback.view, drawOpts);
+  } else render.draw(v, drawOpts);
   const tHud = performance.now();
   hudOpts.mySeat = mySeat(); hudOpts.followSeat = seat; hudOpts.paused = paused; hudOpts.helpOpen = helpOpen;
   hudOpts.settingsOpen = settingsUi.isOpen; hudOpts.clock = clock;
@@ -1533,12 +1734,17 @@ function draw(now) {
   hudOpts.skip = skipShown();
   hudOpts.skipAgo = v.skippedAt > -1e8 ? (client.clock() - v.skippedAt) / 1000 : -1;
   hud.update(v, hudOpts);
+  endShowOpts.mySeat = mySeat(); endShowOpts.names = names; endShowOpts.online = !!net; endShowOpts.owner = !!net && client.owner;
+  endShowOpts.alone = aloneInRoom(); endShowOpts.demo = DEMO; endShowOpts.now = client.clock(); endShowOpts.rend = client.rend;
+  endShow.update(v, endShowOpts, seq, reel);
   const tNames = performance.now();
+  // (No names over the players in the replay: they belong to the live view.)
+  namesOpts.hide = !!reel;
   updateNames(v, seat);
   profAdd('names', performance.now() - tNames);
   updateCoach(coachStep, v);
   radarTimer -= dt;
-  if (radarTimer <= 0) {
+  if (radarTimer <= 0 && !reel) {
     radarTimer = LOOP.RADAR_EVERY;
     radar.draw(v, seat, render.cam, threats, render.path, render.aimOutcome, render.trail, clock);
   }
