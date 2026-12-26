@@ -1,5 +1,5 @@
 // Does our relay (relay.js) answer right now?
-// Copied from "No Receipt No Mercy" src/net/relaycheck.js (its 0.5.03).
+// Copied from "No Receipt No Mercy" src/net/relaycheck.js (of 26 December 2026).
 //
 // While it does, it is the only relay the game uses: the spare ones are far away, and beside it one of them would sometimes
 // win and make the whole game slow. While it does not (its free amount is used up, the network blocks it), the spare ones are

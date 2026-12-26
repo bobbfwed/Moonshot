@@ -1,5 +1,5 @@
 // The relay servers ("TURN servers"), for when two players cannot reach each other directly.
-// Copied from "No Receipt No Mercy" src/net/relay.js (its 0.5.03) with its settings unchanged: by the
+// Copied from "No Receipt No Mercy" src/net/relay.js (of 26 December 2026) with its settings unchanged: by the
 // owner's decision Moonshot uses the same relay accounts as his other games.
 //
 // Why: browsers in two houses usually find each other with the free public helper servers listed
