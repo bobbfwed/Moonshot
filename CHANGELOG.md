@@ -24,6 +24,8 @@ The version number is shown in the menu, in help and in the settings. It reads l
 - After a match in a room, everyone goes back to the lobby 10 seconds after all have seen the highlights, not 10 seconds after the last hit.
 - If the host leaves during the end of a round, the new host carries on with the standings and the next round.
 
+- Added on 26 December 2026: online games between players who cannot reach each other directly, as often on the same wifi, answer much faster. They now go through a relay close to the players; the relay used until now stays as a spare.
+
 **Fixed**
 - The buttons that turn the view looked like the restart button. They now show the planet under a curved arrow.
 

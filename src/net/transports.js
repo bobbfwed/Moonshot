@@ -39,7 +39,7 @@
 // across. From "Factory Spaghetti" src/net/peer.ts: the join error kinds and texts, the closing
 // with flush, the host's broker reconnection and its timeout. The fast lane (sendFast) and
 // memoryLink are new here.
-import { RELAY } from './relay.js';
+import { OWN_RELAY, SPARE, relayCheck } from './relaycheck.js';
 import { heartbeat } from './heartbeat.js';
 
 /** The biggest single message, in bytes of JSON, sent in one piece; anything bigger is cut up. */
@@ -447,50 +447,38 @@ function randomHex(bytes = 8) {
 }
 
 /**
- * Helper servers two browsers use to find a way to each other.
+ * The public helper servers two browsers use to find a way to each other.
  * STUN servers tell a browser its public address; that is enough for most home routers.
  * TURN servers relay the traffic when it is not (strict routers, some mobile and office
- * networks). tools/net-check.html reports which of these answer from a given computer.
+ * networks, two players on one wifi). tools/net-check.html reports which of these answer.
  */
-export const ICE_SERVERS = [
+export const PUBLIC_ICE_SERVERS = [
   { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
   { urls: 'stun:stun.cloudflare.com:3478' },
-  // The relays the PeerJS project runs for its users. Free, and not always up: the owner's own
-  // relay (src/net/relay.js) is put ahead of these below when it is filled in. These stay as a
-  // spare.
+  // The relays the PeerJS project runs for its users. Free, and not always up.
   { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' },
+];
+/** The address finders that go with our own relay: only two, because browsers slow down from five servers on. */
+export const STUN_SERVERS = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
 ];
 
 /**
- * What is wrong with the owner's relay settings in src/net/relay.js: null if they are complete,
- * 'empty' if nothing has been filled in, otherwise a sentence for tools/net-check.html. A relay
- * with no user name or password must never reach the browser: it refuses the whole list of
- * helper servers, which would stop online play altogether.
+ * Every helper server the game uses. While our own relay answers (relaycheck.js) it is the only relay
+ * in the list: a far one beside it could win and slow the whole game. Otherwise the spare relay and
+ * the public servers. (Both relays are filled in in relay.js.)
+ * @param {boolean} relayAnswers
  */
-export const OWN_RELAY_PROBLEM = relayProblem(RELAY);
-/** The owner's own relay, in the form browsers want, or null if it is not (fully) filled in. */
-export const OWN_RELAY = OWN_RELAY_PROBLEM ? null : {
-  urls: relayUrls(RELAY),
-  username: String(RELAY.username).trim(),
-  credential: String(RELAY.credential).trim(),
-};
-if (OWN_RELAY) ICE_SERVERS.unshift(OWN_RELAY);
-
-function relayUrls(r) {
-  return [].concat((r && r.urls) || []).map((u) => String(u).trim()).filter(Boolean);
+export function iceServers(relayAnswers, own = OWN_RELAY, spare = SPARE) {
+  if (own && relayAnswers) return [own, ...STUN_SERVERS];
+  return spare ? [spare, ...PUBLIC_ICE_SERVERS] : [...PUBLIC_ICE_SERVERS];
 }
 
-export function relayProblem(r) {
-  const urls = relayUrls(r);
-  if (!urls.length && !String((r && r.username) || '').trim() && !String((r && r.credential) || '').trim()) return 'empty';
-  if (!urls.length) return 'There is a user name or password but no addresses (urls).';
-  const odd = urls.find((u) => !/^turns?:/i.test(u));
-  if (odd) return `"${odd}" is not a relay address: each one starts with turn: or turns:`;
-  if (!String(r.username || '').trim()) return 'The user name is missing.';
-  if (!String(r.credential || '').trim()) return 'The password (credential) is missing.';
-  return null;
-}
-const PEER_OPTIONS = { debug: 0, config: { iceServers: ICE_SERVERS } };
+// PeerJS reads the list again for every player who joins. It is made anew each time, because a room
+// can be open for days and the relay may stop answering meanwhile. (The setter is there because
+// PeerJS writes the list back in Safari.)
+const PEER_OPTIONS = { debug: 0, config: { get iceServers() { return iceServers(relayCheck.answers()); }, set iceServers(_same) { /* stays ours */ } } };
 
 /**
  * Test only (the page option &relay=only): every online connection made after this goes through
@@ -738,7 +726,8 @@ function keepBroker(peer, wanted) {
  * @returns {Promise<{close: () => void}>} resolves once the room is registered (rejects with JoinError);
  *   close() lets what was sent leave (at most DRAIN_MS) before the peer is destroyed, which frees the code
  */
-export function hostOnline(code, onConnection, { Peer = null, timeoutMs = HOST_TIMEOUT_MS, heartbeat: hb = {} } = {}) {
+export async function hostOnline(code, onConnection, { Peer = null, timeoutMs = HOST_TIMEOUT_MS, heartbeat: hb = {} } = {}) {
+  if (!Peer) await relayCheck.ready();
   return new Promise((resolve, reject) => {
     let PeerClass;
     try { PeerClass = Peer || peerLibrary(); } catch (e) { reject(e); return; }
@@ -788,7 +777,9 @@ export function hostOnline(code, onConnection, { Peer = null, timeoutMs = HOST_T
  * @param {string} [o.addr]          the address to join instead of the room's public one
  * @returns {Promise<Object>} the connection to the host (rejects with JoinError)
  */
-export function joinOnline(code, { Peer = null, timeoutMs = JOIN_TIMEOUT_MS, fastLane = true, heartbeat: hb = {}, addr = null } = {}) {
+export async function joinOnline(code, { Peer = null, timeoutMs = JOIN_TIMEOUT_MS, fastLane = true, heartbeat: hb = {}, addr = null } = {}) {
+  // (Coming back to a host by his address, a hand-over for example, every moment counts: the last answer will do.)
+  if (!Peer && !addr) await relayCheck.ready();
   return new Promise((resolve, reject) => {
     let PeerClass;
     try { PeerClass = Peer || peerLibrary(); } catch (e) { reject(e); return; }
@@ -803,6 +794,7 @@ export function joinOnline(code, { Peer = null, timeoutMs = JOIN_TIMEOUT_MS, fas
       if (done) return;
       done = true;
       clearTimeout(timer);
+      if (kind === 'no-route' && answered()) relayCheck.linkFailed();
       netDebug.lastFailure = { kind, detail: String(detail || ''), asked, conns: iceStates(peer) };
       try { peer.destroy(); } catch { /* ignore */ }
       reject(new JoinError(kind, detail));

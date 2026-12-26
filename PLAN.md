@@ -31,6 +31,9 @@ Decisions by the owner are marked (owner). The rest are the maintainer's and may
   fit (`C:\Apps\No Receipt No Mercy`, `C:\Apps\Factory Spaghetti`), and the licence is the same:
   PolyForm Noncommercial 1.0.0 with a Required Notice crediting Brandon Nimon.
 - (owner) The same relay (TURN) account as the two earlier online games is used.
+  (owner, 2026-12-26) All his games move to a nearer relay, a free Metered account; the older one stays as
+  the spare. The free amount is small, probably 500 MB a month for all the games together, and is shown at
+  dashboard.metered.ca. It went into 0.1.00 without a new version number, by his decision.
 - (owner) Commits are authored as Brandon Nimon <bnimon@gmail.com>. Commit after every round of
   changes. Push after each significant update, so the owner can try the latest version on his
   phone while away.

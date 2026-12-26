@@ -22,16 +22,16 @@
            other player's is the strict kind)
     relay  an address on a TURN relay server (works through almost anything, if the relay is up)
   If a player gets no srflx and no relay, he cannot join or host online from that network.
-  It also says whether the owner's own relay (src/net/relay.js) is filled in, and if it is,
-  whether it answers.
+  For every relay it says whether it answers and how far away it is, and which one the game uses.
+  User names and passwords are never shown: players send pictures of this page around.
   Ported from "No Receipt No Mercy" tools/net-check.html (lines are added with textContent here).
 -->
 <h1>NETWORK CHECK FOR ONLINE PLAY</h1>
-<div id="out">Checking, about 8 seconds...</div>
+<div id="out">Checking, up to half a minute...</div>
 <script type="module">
-  import { ICE_SERVERS, OWN_RELAY, OWN_RELAY_PROBLEM } from '../src/net/transports.js';
+  import { PUBLIC_ICE_SERVERS, iceServers } from '../src/net/transports.js';
+  import { OWN_RELAY, OWN_RELAY_PROBLEM } from '../src/net/relaycheck.js';
   const out = document.getElementById('out');
-  out.textContent = '';
   const say = (t, cls = '') => {
     const line = document.createElement('div');
     if (cls) line.className = cls;
@@ -39,47 +39,136 @@
     out.append(line);
   };
 
-  async function probe(label, servers, relayOnly) {
+  const GATHER_MS = 7000;
+  const TRIP_MS = 5000;
+  const PINGS = 5;
+  const typeOf = (c) => c.type ?? / typ (\w+)/.exec(c.candidate)?.[1];
+  const messageOf = (e) => (e instanceof Error ? e.message : String(e));
+
+  /** Gather ICE candidates for up to 7 seconds; returns the candidate types found. */
+  async function probe(servers) {
     const found = new Set();
+    let pc = null;
     try {
-      const pc = new RTCPeerConnection({ iceServers: servers, iceTransportPolicy: relayOnly ? 'relay' : 'all' });
+      pc = new RTCPeerConnection({ iceServers: servers });
       pc.createDataChannel('probe');
-      pc.onicecandidate = (e) => { if (e.candidate && e.candidate.candidate) found.add(e.candidate.type || (/ typ (\w+)/.exec(e.candidate.candidate) || [])[1]); };
-      await pc.setLocalDescription(await pc.createOffer());
-      await new Promise((r) => { pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') r(); }; setTimeout(r, 7000); });
-      pc.close();
-    } catch (err) {
-      say(`${label}: error ${err.message}`, 'bad');
-      return found;
+      const conn = pc;
+      conn.onicecandidate = (e) => {
+        const type = e.candidate?.candidate ? typeOf(e.candidate) : undefined;
+        if (type) found.add(type);
+      };
+      await conn.setLocalDescription(await conn.createOffer());
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, GATHER_MS);
+        conn.onicegatheringstatechange = () => {
+          if (conn.iceGatheringState === 'complete') { clearTimeout(timer); resolve(); }
+        };
+      });
+      return { found, error: null };
+    } catch (e) {
+      return { found, error: messageOf(e) };
+    } finally {
+      pc?.close();
     }
-    const list = [...found].join(', ') || 'nothing';
-    const good = relayOnly ? found.has('relay') : found.has('srflx') || found.has('relay');
-    say(`${label}: ${list}`, good ? 'ok' : 'bad');
-    return found;
   }
 
+  /** Waits until the connection has an address on the relay (true), or has none after 7 seconds (false). */
+  function onRelay(pc) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), GATHER_MS);
+      const end = (yes) => { clearTimeout(timer); resolve(yes); };
+      pc.addEventListener('icecandidate', (e) => { if (e.candidate?.candidate && typeOf(e.candidate) === 'relay') end(true); });
+      pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') end(false); });
+    });
+  }
+
+  /**
+   * Links this page with itself through the relay and sends a few messages round. Each goes to the relay and back twice, so half
+   * of the quickest is the way from here to the relay and back in ms. `ms` is null if the relay answers but links nothing.
+   */
+  async function tryRelay(server) {
+    const both = [];
+    let answers = false;
+    try {
+      const config = { iceServers: [server], iceTransportPolicy: 'relay' };
+      const one = new RTCPeerConnection(config);
+      const two = new RTCPeerConnection(config);
+      both.push(one, two);
+      const channel = one.createDataChannel('trip');
+      two.ondatachannel = (e) => { e.channel.onmessage = (m) => e.channel.send(m.data); };
+
+      const first = onRelay(one);
+      await one.setLocalDescription(await one.createOffer());
+      if (!(await first)) return { answers, ms: null, error: null };
+      answers = true;
+      const second = onRelay(two);
+      await two.setRemoteDescription(one.localDescription);
+      await two.setLocalDescription(await two.createAnswer());
+      if (!(await second)) return { answers, ms: null, error: null };
+      await one.setRemoteDescription(two.localDescription);
+
+      const ms = await new Promise((resolve) => {
+        let best = Infinity;
+        let sent = 0;
+        let at = 0;
+        const send = () => { sent++; at = performance.now(); channel.send(String(sent)); };
+        const timer = setTimeout(() => resolve(Number.isFinite(best) ? best / 2 : null), TRIP_MS);
+        channel.onmessage = () => {
+          best = Math.min(best, performance.now() - at);
+          if (sent < PINGS) send(); else { clearTimeout(timer); resolve(best / 2); }
+        };
+        channel.onopen = send;
+      });
+      return { answers, ms, error: null };
+    } catch (e) {
+      return { answers, ms: null, error: messageOf(e) };
+    } finally {
+      for (const pc of both) pc.close();
+    }
+  }
+
+  const describeFound = (found) => (found.size ? [...found].sort().join(', ') : 'nothing');
+  const urlsOf = (s) => [s.urls].flat();
+  const isTurn = (s) => urlsOf(s).some((u) => /^turns?:/i.test(u));
+
+  /** Tries every address of these relays at the same time and writes a line for each; returns the fastest one's time. */
+  async function relayLines(label, servers) {
+    const each = servers.filter(isTurn).flatMap((s) => urlsOf(s).map((url) => ({ url, result: tryRelay({ ...s, urls: [url] }) })));
+    let answers = false;
+    let ms = null;
+    for (const { url, result } of each) {
+      const r = await result;
+      const text = r.ms !== null ? `${Math.round(r.ms)} ms from here to the relay and back`
+        : r.answers ? 'answers, but its speed could not be measured' : 'no answer';
+      say(`${label}  ${url}: ${text}${r.error ? ` (error: ${r.error})` : ''}`, r.answers ? 'ok' : 'bad');
+      answers ||= r.answers;
+      if (r.ms !== null) ms = Math.min(ms ?? Infinity, r.ms);
+    }
+    return { answers, ms };
+  }
+
+  out.textContent = '';
   say(`Browser: ${navigator.userAgent}`);
   say('');
-  if (OWN_RELAY) say(`Your own relay (src/net/relay.js): set up, ${OWN_RELAY.urls.length} address(es).`, 'ok');
-  else if (OWN_RELAY_PROBLEM === 'empty') say('Your own relay (src/net/relay.js): NOT SET UP. Only the free public relays below are tried.', 'bad');
-  else say(`Your own relay (src/net/relay.js): filled in, but NOT USED because something is wrong: ${OWN_RELAY_PROBLEM}`, 'bad');
+  if (OWN_RELAY_PROBLEM === 'empty') say('Our own relay (src/net/relay.js): NOT SET UP. Instructions are at the top of that file.', 'bad');
+  else if (OWN_RELAY_PROBLEM) say(`Our own relay (src/net/relay.js): filled in, but NOT USED because something is wrong: ${OWN_RELAY_PROBLEM}`, 'bad');
+  const own = await relayLines('our relay  ', OWN_RELAY ? [OWN_RELAY] : []);
+  say(own.answers ? 'The spare relays, used only while ours does not answer:' : 'The spare relays, in use now:');
+  const spare = await relayLines('spare relay', iceServers(false));
   say('');
-  const all = await probe('Everything the game uses', ICE_SERVERS, false);
-  let own = null;
-  for (const s of ICE_SERVERS) {
-    const urls = [].concat(s.urls);
-    const isTurn = urls.some((u) => u.startsWith('turn'));
-    const label = s === OWN_RELAY ? 'your relay' : isTurn ? 'relay     ' : 'stun      ';
-    const found = await probe(`  ${label} ${urls.join(' , ')}`, [s], isTurn);
-    if (s === OWN_RELAY) own = found;
+  const servers = iceServers(own.answers);
+  const all = await probe(servers);
+  say(`Everything the game uses together: ${describeFound(all.found)}${all.error ? ` (error: ${all.error})` : ''}`, all.found.has('srflx') || all.found.has('relay') ? 'ok' : 'bad');
+  for (const s of (own.answers ? servers : PUBLIC_ICE_SERVERS).filter((x) => !isTurn(x))) {
+    const got = await probe([s]);
+    say(`stun         ${urlsOf(s).join(' , ')}: ${describeFound(got.found)}`, got.found.has('srflx') ? 'ok' : 'bad');
   }
   say('');
-  if (OWN_RELAY && own) {
-    if (own.has('relay')) say('YOUR RELAY: answered. Players who cannot reach each other directly will go through it.', 'ok');
-    else say('YOUR RELAY: did not answer. Check the addresses, user name and password in src/net/relay.js against the provider\'s dashboard.', 'bad');
-  }
-  if (all.has('relay')) say('RESULT: this network can use a relay. Online play should work from here.', 'ok');
-  else if (all.has('srflx')) say('RESULT: no relay answered, but your public address was found. Online play works with most other players, not all.', 'ok');
+  const used = own.answers ? own : spare;
+  if (used.answers) {
+    say(`RELAY: the game uses ${own.answers ? 'our own relay' : 'a spare relay'} where there is no direct link, and it answers.${used.ms === null ? '' : ` A message from one player to another in this house takes about ${Math.round(used.ms)} ms through it.`}`, 'ok');
+    say('RESULT: this network can use a relay. Online play should work from here.', 'ok');
+  } else if (all.found.has('srflx')) say('RESULT: no relay answered, but your public address was found. Online play works with most other players, not all.', 'ok');
   else say('RESULT: nothing but local addresses. Online play will not work from this network (a firewall, VPN or browser setting is blocking it).', 'bad');
 </script>
 </body>

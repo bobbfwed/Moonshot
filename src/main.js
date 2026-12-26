@@ -57,6 +57,7 @@ import { C, findThreats, hasNaN, worldOfRules, CIRCULAR_SPEED, LAND_LIMIT_SPEED,
 import { HostSession } from './net/host.js';
 import { ClientSession } from './net/client.js';
 import { memoryLink, memoryPair, hostOnline, joinOnline, hostLocal, joinLocal, JoinError, JOIN_ERROR_TEXT, forceRelayOnly, iceReport, roomAddress } from './net/transports.js';
+import { keepRelayChecked } from './net/relaycheck.js';
 import { refuse } from './net/protocol.js';
 import { afterProbe, AFTER_PROBE, addressesToTry, attemptOutcome, heirMayTakeOver, lonelyChoice, rejoinAddresses, keepLastRoom } from './net/succession.js';
 import { makeRoomCode, normalizeCode, inviteLink, codeFromLocation, roomToken } from './net/roomcode.js';
@@ -169,6 +170,7 @@ const CODE_PARAM = normalizeCode(params.get('code') || '');
 const JOIN_CODE = codeFromLocation(location.search) || '';
 const SOUND_OFF = params.get('sound') === '0';
 if (params.get('relay') === 'only') forceRelayOnly();
+keepRelayChecked(); // quietly, so that hosting or joining later need not wait for it
 const TOKEN = loadToken();
 /** The name to play under: ?name= (for checks, not saved), else the saved one. */
 let myName = NAME_PARAM !== null ? cleanName(NAME_PARAM) : loadName();
